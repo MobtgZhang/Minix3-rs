@@ -1,0 +1,27 @@
+[package]
+name = "ucksum"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cksum"
+path = "src/main.rs"
+
+[[bin]]
+name = "md5sum"
+path = "src/main.rs"
+
+[[bin]]
+name = "sha256sum"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }
+ipc = { workspace = true }
+libsys = { workspace = true }
+log = { workspace = true }
+cfg-if = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

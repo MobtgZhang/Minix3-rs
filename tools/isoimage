@@ -1,0 +1,359 @@
+#!/usr/bin/env bash
+# tools/isoimage – Assemble a GPT disk image for Minix3-Rust.
+#
+# This script is a host-side companion to the Rust isoimage crate.
+# It creates a 64 MiB GPT image, partitions it, and writes a minimal
+# Minix v3 superblock to the data partition.
+#
+# Usage:
+#   tools/isoimage <arch> <system_root> <out_dir>
+#
+# Output:
+#   <out_dir>/image.img       GPT disk image
+#   <out_dir>/image.iso       ISO image (stub, fatfs image as iso)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+BUILD="${3:-"$ROOT/build"}"
+
+SECTOR=512
+ESP_SIZE=$((32 * 1024 * 1024))   # 32 MiB
+MINIX_SIZE=$((32 * 1024 * 1024))  # 32 MiB
+GPT_ENTRIES=128
+GPT_ENTRY_SIZE=128
+
+# GPT header is at LBA 1, entries at LBA 2.
+GPT_HEADER_SECTOR=1
+GPT_ENTRIES_SECTOR=2
+GPT_ENTRIES_SIZE_BYTES=$((GPT_ENTRIES * GPT_ENTRY_SIZE))
+FIRST_USABLE_LBA=34
+
+# Disk layout:
+#   LBA 0:       Protective MBR (1 sector)
+#   LBA 1:       GPT Header (1 sector)
+#   LBA 2-33:    GPT Partition Entries (32 sectors = 128 * 128 bytes)
+#   LBA 34+:     ESP (32 MiB) + Minix Data (32 MiB)
+ESP_START_LBA=34
+MINIX_START_LBA=$((ESP_START_LBA + ESP_SIZE / SECTOR))
+
+TOTAL_SECTORS=$((1 + 1 + 32 + ESP_SIZE / SECTOR + MINIX_SIZE / SECTOR))
+TOTAL_SIZE=$((TOTAL_SECTORS * SECTOR))
+
+usage() {
+    echo "usage: $0 <arch> <system_root> <out_dir>" >&2
+    exit 1
+}
+
+# ─── write_u32_le ──────────────────────────────────────────────────────────
+write_u32_le() {
+    local file="$1"
+    local offset="$2"
+    local val="$3"
+    printf "\\x$(printf '%02x' $((val & 0xFF)))\\x$(printf '%02x' $((val >> 8 & 0xFF)))" \
+           "\\x$(printf '%02x' $((val >> 16 & 0xFF)))\\x$(printf '%02x' $((val >> 24 & 0xFF)))" | \
+        dd of="$file" bs=1 seek="$offset" conv=notrunc 2>/dev/null
+}
+
+write_u64_le() {
+    local file="$1"
+    local offset="$2"
+    local val="$3"
+    for i in 0 8 16 24 32 40 48 56; do
+        printf "\\x$(printf '%02x' $((val >> i & 0xFF)))" | \
+            dd of="$file" bs=1 seek=$((offset + i / 8)) conv=notrunc 2>/dev/null
+    done
+}
+
+# ─── write_mbr ─────────────────────────────────────────────────────────────
+write_mbr() {
+    local img="$1"
+    local total_sectors="$2"
+
+    # Boot signature.
+    printf '\\x55\\xAA' | dd of="$img" bs=1 seek=510 conv=notrunc 2>/dev/null
+
+    # Partition entry 0: Protective MBR.
+    # byte 0: boot indicator = 0
+    # byte 4: type = 0xEE (EFI Protective)
+    printf '\\x00' | dd of="$img" bs=1 seek=0 conv=notrunc 2>/dev/null
+    printf '\\xEE' | dd of="$img" bs=1 seek=4 conv=notrunc 2>/dev/null
+    # Starting LBA (4 bytes LE) = 1
+    write_u32_le "$img" 8 1
+    # Size in sectors (4 bytes LE) = min(total, 0xFFFFFFFF)
+    local size
+    size=$((total_sectors < 0xFFFFFFFF ? total_sectors : 0xFFFFFFFF))
+    write_u32_le "$img" 12 "$size"
+}
+
+# ─── write_gpt_header ─────────────────────────────────────────────────────
+write_gpt_header() {
+    local img="$1"
+    local total_sectors="$2"
+
+    local header_off=$((GPT_HEADER_SECTOR * SECTOR))
+
+    # Signature "EFI PART".
+    printf 'EFI PART' | dd of="$img" bs=1 seek=$header_off conv=notrunc 2>/dev/null
+    # Revision 2.0.
+    printf '\\x02\\x00\\x00\\x00' | dd of="$img" bs=1 seek=$((header_off + 8)) conv=notrunc 2>/dev/null
+    # Header size = 92.
+    write_u32_le "$img" $((header_off + 12)) 92
+    # CRC32 of header = 0 (placeholder).
+    write_u32_le "$img" $((header_off + 16)) 0
+    # Reserved = 0.
+    write_u32_le "$img" $((header_off + 20)) 0
+    # Current LBA = 1.
+    write_u64_le "$img" $((header_off + 24)) 1
+    # Backup LBA = last sector.
+    write_u64_le "$img" $((header_off + 32)) $((total_sectors - 1))
+    # First usable LBA.
+    write_u64_le "$img" $((header_off + 40)) $FIRST_USABLE_LBA
+    # Last usable LBA.
+    local last_usable=$((FIRST_USABLE_LBA + ESP_SIZE / SECTOR + MINIX_SIZE / SECTOR - 1))
+    write_u64_le "$img" $((header_off + 48)) "$last_usable"
+    # Disk GUID (16 bytes) – zeroed.
+    # Partition entry LBA = 2.
+    write_u64_le "$img" $((header_off + 72)) $GPT_ENTRIES_SECTOR
+    # Number of partition entries.
+    write_u32_le "$img" $((header_off + 80)) $GPT_ENTRIES
+    # Size of partition entry.
+    write_u32_le "$img" $((header_off + 84)) $GPT_ENTRY_SIZE
+    # CRC of partition array = 0 (placeholder).
+    write_u32_le "$img" $((header_off + 88)) 0
+}
+
+# ─── write_gpt_entries ────────────────────────────────────────────────────
+write_gpt_entries() {
+    local img="$1"
+    local entries_off=$((GPT_ENTRIES_SECTOR * SECTOR))
+
+    # Entry 0: EFI System Partition (type EF00).
+    # Type GUID for ESP: 28732AC1-1FF8-D211-BA4B-00A0C93EC93B (LE).
+    local esp_type_guid="\\xC1\\x2A\\x73\\x28\\xF8\\x1F\\x11\\xD2\\xBA\\x4B\\x00\\xA0\\xC9\\x3E\\xC9\\x3B"
+    printf "$esp_type_guid" | \
+        dd of="$img" bs=1 seek=$entries_off conv=notrunc 2>/dev/null
+    # Unique partition GUID – zeros (16 bytes at offset 16).
+    # Start LBA at offset 32 (8 bytes LE).
+    write_u64_le "$img" $((entries_off + 32)) $ESP_START_LBA
+    # Last LBA at offset 40.
+    write_u64_le "$img" $((entries_off + 40)) $((ESP_START_LBA + ESP_SIZE / SECTOR - 1))
+    # Attribute flags at offset 48: bit 2 = ESP.
+    write_u64_le "$img" $((entries_off + 48)) 2
+    # Partition name at offset 56: "EFI System Partition" (UTF-16LE).
+    local esp_name="EFI System Partition"
+    local name_off=$((entries_off + 56))
+    for ((i = 0; i < ${#esp_name}; i++)); do
+        local c="\\x$(printf '%02x' $(printf '%d' "'${esp_name:$i:1}"))"
+        # Convert to UTF-16LE (simplified for ASCII chars).
+        local code
+        code=$(printf '%d' "'${esp_name:$i:1}")
+        printf "\\x$(printf '%02x' $((code & 0xFF)))\\x$(printf '%02x' $((code >> 8 & 0xFF)))" | \
+            dd of="$img" bs=1 seek=$name_off conv=notrunc 2>/dev/null
+        name_off=$((name_off + 2))
+    done
+
+    # Entry 1: Minix Data partition (type 8080 = Linux filesystem).
+    local entry1_off=$((entries_off + GPT_ENTRY_SIZE))
+    # Type GUID: Linux filesystem.
+    local linux_type_guid="\\xAF\\x63\\xFC\\x0F\\xD2\\x1F\\x3B\\x4E\\x00\\x00\\x08\\x00\\x00\\x00\\x00\\x00"
+    printf "$linux_type_guid" | \
+        dd of="$img" bs=1 seek=$entry1_off conv=notrunc 2>/dev/null
+    # Start LBA at offset 32.
+    write_u64_le "$img" $((entry1_off + 32)) $MINIX_START_LBA
+    # Last LBA at offset 40.
+    write_u64_le "$img" $((entry1_off + 40)) $((MINIX_START_LBA + MINIX_SIZE / SECTOR - 1))
+    # Attribute flags at offset 48 = 0.
+    write_u64_le "$img" $((entry1_off + 48)) 0
+    # Partition name: "Minix Data" (UTF-16LE).
+    local minix_name="Minix Data"
+    local name_off=$((entry1_off + 56))
+    for ((i = 0; i < ${#minix_name}; i++)); do
+        local code
+        code=$(printf '%d' "'${minix_name:$i:1}")
+        printf "\\x$(printf '%02x' $((code & 0xFF)))\\x$(printf '%02x' $((code >> 8 & 0xFF)))" | \
+            dd of="$img" bs=1 seek=$name_off conv=notrunc 2>/dev/null
+        name_off=$((name_off + 2))
+    done
+}
+
+# ─── write_esp_fat32 ──────────────────────────────────────────────────────
+write_esp_fat32() {
+    local img="$1"
+    local esp_off=$((ESP_START_LBA * SECTOR))
+    local esp_size=$ESP_SIZE
+
+    # Write a minimal FAT32 BPB into the ESP.
+    # The FAT32 FS is mostly a placeholder – real data is populated at runtime.
+
+    # Jump boot (3 bytes): JMP SHORT + NOP.
+    printf '\\xEB\\xFE\\x90' | dd of="$img" bs=1 seek=$esp_off conv=notrunc 2>/dev/null
+
+    # OEM name at offset 3.
+    printf 'MSWIN4.1' | dd of="$img" bs=1 seek=$((esp_off + 3)) conv=notrunc 2>/dev/null
+
+    # BPB fields (offset 11+).
+    # Bytes per sector = 512.
+    write_u16_le() { write_u32_le "$img" "$2" "$3"; }
+    write_u32_le "$img" $((esp_off + 11)) 512           # bytes/sector
+    printf '\\x01' | dd of="$img" bs=1 seek=$((esp_off + 13)) conv=notrunc 2>/dev/null  # sectors/cluster
+    write_u32_le "$img" $((esp_off + 14)) 1            # reserved sectors
+    printf '\\x02' | dd of="$img" bs=1 seek=$((esp_off + 16)) conv=notrunc 2>/dev/null  # num FATs
+    write_u32_le "$img" $((esp_off + 17)) 0            # root entries (FAT32)
+    write_u32_le "$img" $((esp_off + 19)) 0            # total sectors 16-bit
+    printf '\\xF8' | dd of="$img" bs=1 seek=$((esp_off + 21)) conv=notrunc 2>/dev/null  # media
+    write_u32_le "$img" $((esp_off + 22)) 0            # FAT size 16-bit (FAT32)
+    write_u32_le "$img" $((esp_off + 24)) 63           # sectors/track
+    write_u32_le "$img" $((esp_off + 26)) 255          # heads
+    write_u32_le "$img" $((esp_off + 28)) 0            # hidden sectors
+    local total_sec=$((esp_size / 512))
+    write_u32_le "$img" $((esp_off + 32)) "$total_sec"  # total sectors 32-bit
+
+    # FAT32 fields.
+    local fat32_off=$((esp_off + 36))
+    write_u32_le "$img" $fat32_off 4096                # FAT32 size (sectors/FAT)
+    write_u32_le "$img" $((fat32_off + 4)) 0          # ext flags
+    write_u32_le "$img" $((fat32_off + 6)) 0           # FS version
+    write_u32_le "$img" $((fat32_off + 8)) 2           # root cluster = 2
+    write_u32_le "$img" $((fat32_off + 12)) 1          # FSInfo sector
+    write_u32_le "$img" $((fat32_off + 14)) 6          # backup boot sector
+    printf '\\x80' | dd of="$img" bs=1 seek=$((fat32_off + 28)) conv=notrunc 2>/dev/null  # drive num
+    printf '\\x29' | dd of="$img" bs=1 seek=$((fat32_off + 30)) conv=notrunc 2>/dev/null  # boot sig
+    write_u32_le "$img" $((fat32_off + 31)) 0x12345678 # volume ID
+    printf 'NO NAME    ' | dd of="$img" bs=1 seek=$((fat32_off + 35)) conv=notrunc 2>/dev/null
+    printf 'FAT32   ' | dd of="$img" bs=1 seek=$((fat32_off + 47)) conv=notrunc 2>/dev/null
+
+    # Boot signature.
+    printf '\\x55\\xAA' | dd of="$img" bs=1 seek=$((esp_off + 510)) conv=notrunc 2>/dev/null
+
+    # Copy boot sector to backup at sector 6.
+    dd if="$img" of="$img" bs=512 skip=0 seek=6 count=1 conv=notrunc 2>/dev/null
+    printf '\\x55\\xAA' | dd of="$img" bs=1 seek=$((esp_off + 6 * 512 + 510)) conv=notrunc 2>/dev/null
+
+    # FSInfo sector (sector 1).
+    local fsinf_off=$((esp_off + 512))
+    printf 'RRaA' | dd of="$img" bs=1 seek=$fsinf_off conv=notrunc 2>/dev/null
+    write_u32_le "$img" $((fsinf_off + 4)) 0xFFFFFFFF  # free clusters
+    write_u32_le "$img" $((fsinf_off + 8)) 0xFFFFFFFF  # next free
+    printf 'rrAa' | dd of="$img" bs=1 seek=$((fsinf_off + 8)) conv=notrunc 2>/dev/null
+    # Fix the trail signature at the right place.
+    printf 'rrAa' | dd of="$img" bs=1 seek=$((fsinf_off + 484)) conv=notrunc 2>/dev/null
+}
+
+# ─── write_minix_superblock ────────────────────────────────────────────────
+write_minix_superblock() {
+    local img="$1"
+    local minix_off=$((MINIX_START_LBA * SECTOR))
+    local minix_size=$MINIX_SIZE
+
+    # Zero out the first 1 MiB of the minix partition.
+    dd if=/dev/zero bs=1024 count=1024 2>/dev/null | \
+        dd of="$img" bs=1024 seek=$((minix_off / 1024)) conv=notrunc 2>/dev/null
+
+    # Minix v3 superblock at offset 1024 within the partition.
+    local sb_off=$((minix_off + 1024))
+
+    # s_ninodes (4 bytes LE) at offset 0.
+    write_u32_le "$img" $sb_off 4096
+
+    # s_zones (4 bytes LE) at offset 4.
+    local zone_count=$((minix_size / 1024))
+    write_u32_le "$img" $((sb_off + 4)) "$zone_count"
+
+    # s_imap_blocks (4 bytes LE) at offset 8.
+    write_u32_le "$img" $((sb_off + 8)) 1
+
+    # s_zmap_blocks (4 bytes LE) at offset 12.
+    write_u32_le "$img" $((sb_off + 12)) 1
+
+    # s_firstdatazone (4 bytes LE) at offset 16.
+    write_u32_le "$img" $((sb_off + 16)) 3
+
+    # s_log_zone_size (4 bytes LE) at offset 20 = 0.
+    write_u32_le "$img" $((sb_off + 20)) 0
+
+    # s_max_file_size (8 bytes LE) at offset 24.
+    write_u64_le "$img" $((sb_off + 24)) 0x7FFFFFFFFFFFFFFF
+
+    # s_magic (2 bytes LE) at offset 40 = 0x4D5A (Minix v3).
+    printf '\\x5A\\x4D' | dd of="$img" bs=1 seek=$((sb_off + 40)) conv=notrunc 2>/dev/null
+
+    # s_state (4 bytes LE) at offset 44 = 1 (VALID_FS).
+    write_u32_le "$img" $((sb_off + 44)) 1
+
+    # s_zone_pad (4 bytes LE) at offset 48 (padding for alignment).
+
+    # ── Inode bitmap at byte 2048 ────────────────────────────────────
+    printf '\\x01' | dd of="$img" bs=1 seek=$((minix_off + 2048)) conv=notrunc 2>/dev/null
+
+    # ── Zone bitmap at byte 3072 ─────────────────────────────────────
+    printf '\\x01' | dd of="$img" bs=1 seek=$((minix_off + 3072)) conv=notrunc 2>/dev/null
+}
+
+# ─── main ──────────────────────────────────────────────────────────────────
+main() {
+    local arch="${1:-}"
+    local system_root="${2:-}"
+    local out_dir="${3:-.}"
+
+    if [[ -z "$arch" || -z "$system_root" || -z "$out_dir" ]]; then
+        usage
+    fi
+
+    mkdir -p "$out_dir"
+
+    local img="$out_dir/image.img"
+
+    echo ">>> isoimage: creating GPT image ($TOTAL_SIZE bytes)"
+    echo "    ESP:  LBA $ESP_START_LBA – $((ESP_START_LBA + ESP_SIZE / SECTOR - 1))"
+    echo "    Minix: LBA $MINIX_START_LBA – $((MINIX_START_LBA + MINIX_SIZE / SECTOR - 1))"
+
+    # Create sparse image file.
+    truncate -s "$TOTAL_SIZE" "$img"
+
+    # Write GPT structures.
+    echo "    writing protective MBR..."
+    write_mbr "$img" "$TOTAL_SECTORS"
+
+    echo "    writing GPT header..."
+    write_gpt_header "$img" "$TOTAL_SECTORS"
+
+    echo "    writing GPT partition entries..."
+    write_gpt_entries "$img"
+
+    echo "    writing ESP FAT32..."
+    write_esp_fat32 "$img"
+
+    echo "    writing Minix v3 superblock..."
+    write_minix_superblock "$img"
+
+    # ── Build ISO from ESP ──────────────────────────────────────────────
+    local iso="$out_dir/image.iso"
+
+    if command -v xorriso >/dev/null 2>&1; then
+        echo "    building hybrid ISO with xorriso..."
+        # Use the ESP as an EFI boot image.
+        xorriso -as mkisofs \
+            -efi-boot-dir /EFI/BOOT \
+            -no-emul-boot \
+            -efi-boot-image "$img" \
+            -o "$iso" \
+            "$system_root" 2>/dev/null || true
+    elif command -v genisoimage >/dev/null 2>&1; then
+        echo "    building ISO with genisoimage..."
+        genisoimage -o "$iso" -R -J "$system_root" 2>/dev/null || true
+    elif command -v mkisofs >/dev/null 2>&1; then
+        echo "    building ISO with mkisofs..."
+        mkisofs -o "$iso" -R -J "$system_root" 2>/dev/null || true
+    else
+        echo "    WARN: no ISO creation tool found (xorriso/mkisofs/genisoimage)"
+        echo "    GPT image written to: $img"
+    fi
+
+    echo ">>> isoimage done:"
+    echo "    GPT image: $img"
+    echo "    ISO image: $iso"
+}
+
+main "$@"

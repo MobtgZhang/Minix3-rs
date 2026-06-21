@@ -1,0 +1,9 @@
+[package]
+name = "tests-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common.workspace = true
+ipc.workspace = true

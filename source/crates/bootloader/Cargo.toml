@@ -1,0 +1,27 @@
+[package]
+name = "bootloader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bootloader"
+path = "src/main.rs"
+
+[dependencies]
+uefi = { workspace = true }
+uefi-macros = { workspace = true }
+common = { workspace = true }
+log = { workspace = true }
+spin = { workspace = true }
+bitflags = { workspace = true }
+cfg-if = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# Each architecture builds with its own UEFI target. The same source compiles
+# for all of them.
+
+[package.metadata.cargo-all-features]
+denylist = []

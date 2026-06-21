@@ -1,0 +1,13 @@
+[package]
+name = "usb_storage"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { path = "../../common" }
+servers-common = { path = "../../servers/common" }
+libsys = { path = "../../libsys" }
+
+[profile.release]
+opt-level = "z"
+lto = true

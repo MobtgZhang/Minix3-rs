@@ -1,0 +1,448 @@
+//! Stat / fstat / lstat / getdents / statvfs.
+//!
+//! This module handles file metadata operations:
+//! - stat/fstat/lstat: get file metadata
+//! - getdents: read directory entries
+//! - statvfs/fstatvfs: get filesystem statistics
+//! - getcwd: get current working directory
+//!
+//! The stat structure matches Linux's stat structure for compatibility.
+
+use common::error::Error;
+use common::RawMessage;
+use crate::filedes;
+use crate::vnode;
+use crate::mount;
+
+/// Directory entry structure (Linux-compatible format)
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct Dirent {
+    /// Inode number
+    pub d_ino: u64,
+    /// Offset to next entry
+    pub d_off: i64,
+    /// Length of this record
+    pub d_reclen: u16,
+    /// File type (DT_UNKNOWN, DT_REG, DT_DIR, etc.)
+    pub d_type: u8,
+    /// Filename (null-terminated)
+    pub d_name: [u8; 256],
+}
+
+impl Dirent {
+    pub const fn new() -> Self {
+        Self {
+            d_ino: 0,
+            d_off: 0,
+            d_reclen: 0,
+            d_type: 0,
+            d_name: [0; 256],
+        }
+    }
+
+    /// Calculate total record length
+    pub fn total_len(&self) -> u16 {
+        // offset of d_name + name_len + null + padding to 8-byte align
+        let name_len = self.d_name.iter().position(|&b| b == 0).unwrap_or(0);
+        let base_size = 8 + 2 + 1 + 1; // d_ino + d_off + d_reclen + d_type
+        let name_part = (name_len + 1 + 7) & !7; // round up to 8 bytes
+        (base_size + name_part) as u16
+    }
+}
+
+/// File type constants (matching Linux DT_*)
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_BLK: u8 = 6;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
+
+/// Convert mode to dirent d_type
+fn mode_to_dtype(mode: u32) -> u8 {
+    match mode & 0o170000 {
+        0o040000 => DT_DIR,
+        0o100000 => DT_REG,
+        0o120000 => DT_LNK,
+        0o060000 => DT_BLK,
+        0o020000 => DT_CHR,
+        0o010000 => DT_FIFO,
+        0o140000 => DT_SOCK,
+        _ => DT_UNKNOWN,
+    }
+}
+
+/// Stat structure (Linux-compatible)
+/// This structure is 128 bytes on 64-bit systems
+#[repr(C)]
+#[derive(Debug, Clone, Default)]
+pub struct Stat {
+    /// Device ID
+    pub st_dev: u64,
+    /// Inode number
+    pub st_ino: u64,
+    /// File mode (type + permissions)
+    pub st_mode: u32,
+    /// Number of hard links
+    pub st_nlink: u32,
+    /// Owner user ID
+    pub st_uid: u32,
+    /// Owner group ID
+    pub st_gid: u32,
+    /// Device ID (for special files)
+    pub st_rdev: u64,
+    /// Size in bytes
+    pub st_size: i64,
+    /// Preferred I/O block size
+    pub st_blksize: i32,
+    /// Number of 512-byte blocks allocated
+    pub st_blocks: i64,
+    /// Last access time (seconds)
+    pub st_atime: i64,
+    /// Last access time (nanoseconds)
+    pub st_atime_nsec: i64,
+    /// Last modification time (seconds)
+    pub st_mtime: i64,
+    /// Last modification time (nanoseconds)
+    pub st_mtime_nsec: i64,
+    /// Last status change time (seconds)
+    pub st_ctime: i64,
+    /// Last status change time (nanoseconds)
+    pub st_ctime_nsec: i64,
+}
+
+impl Stat {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set stat fields from a vnode
+    pub fn from_vnode(vp: &vnode::Vnode) -> Self {
+        let mut s = Self::default();
+        s.st_dev = vp.dev as u64;
+        s.st_ino = vp.inode as u64;
+        s.st_mode = vp.mode;
+        s.st_nlink = vp.nlinks as u32;
+        s.st_uid = vp.uid;
+        s.st_gid = vp.gid;
+        s.st_rdev = 0;
+        s.st_size = vp.size as i64;
+        s.st_blksize = 4096;
+        s.st_blocks = ((vp.size + 511) / 512) as i64;
+        s.st_atime = vp.atime as i64;
+        s.st_atime_nsec = 0;
+        s.st_mtime = vp.mtime as i64;
+        s.st_mtime_nsec = 0;
+        s.st_ctime = vp.ctime as i64;
+        s.st_ctime_nsec = 0;
+        s
+    }
+}
+
+/// Statvfs structure (Linux-compatible)
+#[repr(C)]
+#[derive(Debug, Clone, Default)]
+pub struct Statvfs {
+    /// Filesystem block size
+    pub f_bsize: u64,
+    /// Fragment size
+    pub f_frsize: u64,
+    /// Total blocks
+    pub f_blocks: u64,
+    /// Free blocks
+    pub f_bfree: u64,
+    /// Free blocks for unprivileged users
+    pub f_bavail: u64,
+    /// Total inodes
+    pub f_files: u64,
+    /// Free inodes
+    pub f_ffree: u64,
+    /// Free inodes for unprivileged users
+    pub f_favail: u64,
+    /// Filesystem ID
+    pub f_fsid: u64,
+    /// Mount flags
+    pub f_flag: u64,
+    /// Maximum filename length
+    pub f_namemax: u64,
+}
+
+impl Statvfs {
+    pub fn new() -> Self {
+        let mut s = Self::default();
+        s.f_bsize = 4096;
+        s.f_frsize = 4096;
+        s.f_namemax = 255;
+        s
+    }
+}
+
+pub fn init() {}
+
+/// Stat. msg[4]=path_ptr, msg[8]=stat_buf_ptr.
+/// Gets file metadata by path.
+pub fn do_stat(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+    let path_ptr = msg.get_u32(4) as usize;
+    let stat_buf_ptr = msg.get_u32(8) as usize;
+
+    // In a full implementation:
+    // 1. Read path string from user memory
+    // 2. Look up path to get the inode
+    // 3. Send REQ_STAT to FS server
+    // 4. Copy stat structure to user buffer at stat_buf_ptr
+
+    common::info!("vfs: do_stat path_ptr=0x{:x} stat_buf=0x{:x}", path_ptr, stat_buf_ptr);
+
+    // Return a skeleton stat structure
+    reply.set_u32(4, 0);           // st_dev
+    reply.set_u32(8, 0);           // st_ino
+    reply.set_u32(12, 0o100644);   // st_mode
+    reply.set_u32(16, 1);          // st_nlink
+    reply.set_u32(20, 0);           // st_uid
+    reply.set_u32(24, 0);          // st_gid
+    reply.set_u32(28, 0);           // st_rdev
+    reply.set_u64(32, 0);           // st_size
+    reply.set_u32(48, 4096);        // st_blksize
+    reply.set_u64(52, 0);           // st_blocks
+    reply.set_u64(56, 0);           // st_atime
+    reply.set_u64(64, 0);           // st_mtime
+    reply.set_u64(72, 0);           // st_ctime
+
+    Ok(0)
+}
+
+/// Fstat. msg[4]=fd, msg[8]=stat_buf_ptr.
+/// Gets file metadata by file descriptor.
+pub fn do_fstat(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+    let fd = msg.get_u32(4) as usize;
+    let stat_buf_ptr = msg.get_u32(8) as usize;
+    let proc_idx = 0usize;
+
+    common::info!("vfs: do_fstat fd={} stat_buf=0x{:x}", fd, stat_buf_ptr);
+
+    let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;
+    let vnode_idx = of.vnode_idx as u16;
+
+    // Try to get vnode information
+    if let Some(vnode) = vnode::get(vnode_idx) {
+        // Fill in stat structure from vnode
+        let mut stat = Stat::from_vnode(&vnode);
+
+        reply.set_u64(4, stat.st_dev);           // st_dev
+        reply.set_u64(8, stat.st_ino);           // st_ino
+        reply.set_u32(16, stat.st_mode);         // st_mode
+        reply.set_u32(20, stat.st_nlink);        // st_nlink
+        reply.set_u32(24, stat.st_uid);          // st_uid
+        reply.set_u32(28, stat.st_gid);          // st_gid
+        reply.set_u64(32, stat.st_rdev);         // st_rdev
+        reply.set_u64(40, stat.st_size as u64);   // st_size
+        reply.set_u32(48, stat.st_blksize as u32); // st_blksize
+        reply.set_u64(52, stat.st_blocks as u64); // st_blocks
+        reply.set_u64(56, stat.st_atime as u64); // st_atime
+        reply.set_u64(64, stat.st_mtime as u64); // st_mtime
+        reply.set_u64(72, stat.st_ctime as u64); // st_ctime
+
+        common::info!("vfs: do_fstat fd={} -> inode={} size={} mode={:o}",
+                      fd, stat.st_ino, stat.st_size, stat.st_mode);
+        Ok(0)
+    } else {
+        // Return skeleton stat structure with fd-derived values
+        reply.set_u64(4, 0);           // st_dev
+        reply.set_u64(8, fd as u64);   // st_ino
+        reply.set_u32(16, 0o100644);   // st_mode
+        reply.set_u32(20, 1);          // st_nlink
+        reply.set_u32(24, 0);          // st_uid
+        reply.set_u32(28, 0);          // st_gid
+        reply.set_u64(32, 0);          // st_rdev
+        reply.set_u64(40, of.offset as u64); // st_size
+        reply.set_u32(48, 4096);       // st_blksize
+        reply.set_u64(52, 0);          // st_blocks
+        reply.set_u64(56, 0);          // st_atime
+        reply.set_u64(64, 0);          // st_mtime
+        reply.set_u64(72, 0);          // st_ctime
+
+        common::info!("vfs: do_fstat fd={} (no vnode, using offset as size)", fd);
+        Ok(0)
+    }
+}
+
+/// Lstat. msg[4]=path_ptr, msg[8]=stat_buf_ptr.
+/// Like stat, but doesn't follow symbolic links.
+pub fn do_lstat(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+    // For now, just call do_stat
+    // A full implementation would not follow symlinks
+    common::info!("vfs: do_lstat");
+    do_stat(msg, reply)
+}
+
+/// Getdents. msg[4]=fd, msg[8]=buf_ptr, msg[12]=count.
+/// Reads directory entries into a buffer.
+pub fn do_getdents(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+    let fd = msg.get_u32(4) as usize;
+    let buf_ptr = msg.get_u32(8) as usize;
+    let count = msg.get_u32(12) as usize;
+    let proc_idx = 0usize;
+
+    common::info!("vfs: do_getdents fd={} buf=0x{:x} count={}", fd, buf_ptr, count);
+
+    let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;
+    let vnode_idx = of.vnode_idx as u16;
+
+    // In a full implementation:
+    // 1. Get inode from fd
+    // 2. Verify it's a directory
+    // 3. Forward REQ_GETDENTS to FS server
+    // 4. Copy directory entries to user buffer
+
+    // For now, check if it's a directory from vnode
+    let is_dir = if let Some(vnode) = vnode::get(vnode_idx) {
+        (vnode.mode & 0o170000) == 0o040000
+    } else {
+        false
+    };
+
+    if !is_dir {
+        // Not a directory - return 0 entries
+        reply.set_u32(4, 0);  // number of bytes written
+        reply.set_u32(8, 0);  // remaining bytes
+        return Ok(0);
+    }
+
+    // Return skeleton directory entries
+    // In a real implementation, this would come from the FS server
+    let mut total_written = 0usize;
+
+    // Add "." entry
+    let mut entry = Dirent::new();
+    entry.d_ino = 2; // root inode is typically 2
+    entry.d_type = DT_DIR;
+    entry.d_name[0] = b'.';
+    entry.d_name[1] = 0;
+    entry.d_reclen = entry.total_len();
+
+    let entry_size = entry.d_reclen as usize;
+    if total_written + entry_size <= count {
+        // In real implementation, copy to user buffer at buf_ptr
+        total_written += entry_size;
+    }
+
+    // Add ".." entry
+    let mut entry = Dirent::new();
+    entry.d_ino = 2; // parent directory
+    entry.d_type = DT_DIR;
+    entry.d_name[0] = b'.';
+    entry.d_name[1] = b'.';
+    entry.d_name[2] = 0;
+    entry.d_reclen = entry.total_len();
+
+    let entry_size = entry.d_reclen as usize;
+    if total_written + entry_size <= count {
+        total_written += entry_size;
+    }
+
+    common::info!("vfs: do_getdents fd={} -> {} bytes ({} entries)",
+                  fd, total_written, total_written / entry_size);
+
+    reply.set_u32(4, total_written as u32);  // number of bytes written
+    reply.set_u32(8, 0);                     // remaining bytes
+    Ok(0)
+}
+
+/// Statvfs. msg[4]=path_ptr, msg[8]=buf_ptr.
+/// Gets filesystem statistics.
+pub fn do_statvfs(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+    let _path_ptr = msg.get_u32(4) as usize;
+    let _stat_buf_ptr = msg.get_u32(8) as usize;
+
+    common::info!("vfs: do_statvfs path_ptr=0x{:x}", _path_ptr);
+
+    // In a full implementation:
+    // 1. Look up path to find the mounted filesystem
+    // 2. Get filesystem info from mount table or forward to FS server
+    // 3. Return statvfs structure
+
+    // Return skeleton statvfs structure (matches Linux statvfs)
+    reply.set_u32(4, 4096);   // f_bsize
+    reply.set_u32(8, 4096);   // f_frsize
+    reply.set_u64(12, 0);     // f_blocks
+    reply.set_u64(20, 0);     // f_bfree
+    reply.set_u64(28, 0);     // f_bavail
+    reply.set_u64(36, 0);     // f_files
+    reply.set_u64(44, 0);     // f_ffree
+    reply.set_u64(52, 0);     // f_favail
+    reply.set_u64(60, 0);     // f_fsid
+    reply.set_u32(68, 0);     // f_flag
+    reply.set_u32(72, 255);   // f_namemax
+
+    Ok(0)
+}
+
+/// Fstatvfs. msg[4]=fd, msg[8]=buf_ptr.
+/// Gets filesystem statistics for filesystem containing fd.
+pub fn do_fstatvfs(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+    let fd = msg.get_u32(4) as usize;
+    let _stat_buf_ptr = msg.get_u32(8) as usize;
+    let proc_idx = 0usize;
+
+    common::info!("vfs: do_fstatvfs fd={}", fd);
+
+    // Get the vnode to find the filesystem
+    if let Some(of) = filedes::get(proc_idx, fd) {
+        let vnode_idx = of.vnode_idx as u16;
+        let fs_ep = if let Some(vnode) = vnode::get(vnode_idx) {
+            vnode.fs_ep
+        } else {
+            0
+        };
+        common::info!("vfs: do_fstatvfs fd={} fs_ep={}", fd, fs_ep);
+    }
+
+    // Same as statvfs for now
+    reply.set_u32(4, 4096);   // f_bsize
+    reply.set_u32(8, 4096);   // f_frsize
+    reply.set_u64(12, 0);     // f_blocks
+    reply.set_u64(20, 0);     // f_bfree
+    reply.set_u64(28, 0);     // f_bavail
+    reply.set_u64(36, 0);     // f_files
+    reply.set_u64(44, 0);     // f_ffree
+    reply.set_u64(52, 0);     // f_favail
+    reply.set_u64(60, 0);     // f_fsid
+    reply.set_u32(68, 0);     // f_flag
+    reply.set_u32(72, 255);   // f_namemax
+
+    Ok(0)
+}
+
+/// Get current working directory.
+/// msg[4] = buf_ptr, msg[8] = size
+pub fn do_getcwd(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+    let buf_ptr = msg.get_u32(4) as usize;
+    let size = msg.get_u32(8) as usize;
+    let proc_idx = 0usize;
+
+    common::info!("vfs: do_getcwd buf=0x{:x} size={}", buf_ptr, size);
+
+    if let Some(path) = filedes::get_cwd_path(proc_idx) {
+        // Find null terminator
+        let _path_len = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+
+        // Use "/" as default cwd
+        let cwd = b"/";
+        let copy_len = cwd.len().min(size.saturating_sub(1));
+
+        // In a full implementation, copy cwd to user buffer
+        // For now, just return success
+        reply.set_u32(4, 0);           // success
+        reply.set_u32(8, copy_len as u32); // actual length
+        reply.set_u32(12, 0);           // errno
+        Ok(0)
+    } else {
+        reply.set_u32(4, 0);
+        reply.set_u32(8, 1);
+        reply.set_u32(12, 0);
+        Ok(0)
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "build-orchestrator"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }
+ipc = { workspace = true }
+log = "0.4"

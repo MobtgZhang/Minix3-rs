@@ -1,0 +1,139 @@
+//! AArch64 inline-assembly primitives. Concentrating every `asm!`
+//! invocation for this ISA here keeps the rest of the codebase clean.
+
+
+use core::arch::asm;
+
+use crate::context::Context;
+
+/// Enable IRQs at EL1 by clearing the `I` bit of `DAIF`.
+#[inline(always)]
+pub unsafe fn enable_irqs() {
+    asm!("msr daifclr, #0xF", options(nomem, nostack, preserves_flags));
+}
+
+/// Disable IRQs at EL1 by setting the `I` bit of `DAIF`.
+#[inline(always)]
+pub unsafe fn disable_irqs() {
+    asm!("msr daifset, #0xF", options(nomem, nostack, preserves_flags));
+}
+
+/// Save the current `I` bit of `DAIF` and disable IRQs.
+/// Returns `true` if IRQs were enabled before.
+#[inline(always)]
+pub unsafe fn save_and_disable_irqs() -> bool {
+    let daif: u64;
+    asm!(
+        "mrs {v}, daif",
+        "msr daifset, #0xF",
+        v = out(reg) daif,
+        options(nomem, nostack, preserves_flags)
+    );
+    (daif & 0x80) == 0
+}
+
+/// `WFI` – wait for interrupt. Used by the idle loop.
+#[inline(always)]
+pub fn wfi() { unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) } }
+
+/// `ISB` – instruction synchronization barrier.
+#[inline(always)]
+pub fn isb() { unsafe { asm!("isb", options(nostack, preserves_flags)) } }
+
+/// Read `CNTPCT_EL0` – physical counter value.
+#[inline(always)]
+pub unsafe fn read_cntpct() -> u64 {
+    let v: u64;
+    asm!("mrs {v}, cntpct_el0", v = out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+/// Read `CNTFRQ_EL0` – frequency of the system counter (Hz).
+#[inline(always)]
+pub unsafe fn read_cntfrq() -> u32 {
+    let v: u32;
+    asm!("mrs {v}, cntfrq_el0", v = out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+/// Write `VBAR_EL1` – vector base address for EL1.
+#[inline(always)]
+pub unsafe fn write_vbar(addr: u64) {
+    asm!("msr vbar_el1, {v}", v = in(reg) addr, options(nomem, nostack, preserves_flags));
+}
+
+/// Read `ELR_EL1` – exception link register.
+#[inline(always)]
+pub unsafe fn read_elr() -> u64 {
+    let v: u64;
+    asm!("mrs {v}, elr_el1", v = out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+/// Write `ELR_EL1`.
+#[inline(always)]
+pub unsafe fn write_elr(v: u64) {
+    asm!("msr elr_el1, {v}", v = in(reg) v, options(nomem, nostack, preserves_flags));
+}
+
+/// Read `SP_EL0`.
+#[inline(always)]
+pub unsafe fn read_sp() -> u64 {
+    let v: u64;
+    asm!("mrs {v}, sp_el0", v = out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+/// Write `SP_EL0`.
+#[inline(always)]
+pub unsafe fn write_sp(v: u64) {
+    asm!("msr sp_el0, {v}", v = in(reg) v, options(nomem, nostack, preserves_flags));
+}
+
+/// `TLBI VMALLE1IS` – invalidate entire TLB at EL1.
+#[inline(always)]
+pub unsafe fn flush_tlb() {
+    asm!("tlbi vmalle1is", options(nomem, nostack, preserves_flags));
+    isb();
+}
+
+/// Switch CPU contexts.
+///
+/// On entry, we save the outgoing GPRs into `*prev` and restore from
+/// `*next`. The float/SIMD state is not saved by this routine – in
+/// Minix3-Rust the kernel uses no FPU until user mode requires it.
+#[inline(never)]
+pub unsafe fn switch_context(prev: *mut Context, next: *const Context) {
+    asm!(
+        "sub sp, sp, #0x40",
+        "stp x29, x30, [sp, #0x30]",
+        "stp x27, x28, [sp, #0x20]",
+        "stp x25, x26, [sp, #0x10]",
+        "stp x23, x24, [sp, #0x00]",
+        "mov x9, sp",
+        "stp x19, x20, [{p}, #0x00]",
+        "stp x21, x22, [{p}, #0x10]",
+        "stp x23, x24, [{p}, #0x20]",
+        "stp x25, x26, [{p}, #0x30]",
+        "stp x27, x28, [{p}, #0x40]",
+        "stp x29, x30, [{p}, #0x50]",
+        "str x9,  [{p}, #0x60]",
+        "ldp x19, x20, [{n}, #0x00]",
+        "ldp x21, x22, [{n}, #0x10]",
+        "ldp x23, x24, [{n}, #0x20]",
+        "ldp x25, x26, [{n}, #0x30]",
+        "ldp x27, x28, [{n}, #0x40]",
+        "ldp x29, x30, [{n}, #0x50]",
+        "ldr x9,  [{n}, #0x60]",
+        "mov sp, x9",
+        "ldp x23, x24, [sp, #0x00]",
+        "ldp x25, x26, [sp, #0x10]",
+        "ldp x27, x28, [sp, #0x20]",
+        "ldp x29, x30, [sp, #0x30]",
+        "add sp, sp, #0x40",
+        "ret",
+        p = in(reg) prev,
+        n = in(reg) next,
+        options(noreturn)
+    );
+}

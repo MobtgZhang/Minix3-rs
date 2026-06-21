@@ -1,0 +1,140 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/arch",
+    "crates/bootloader",
+    "crates/kernel",
+    "crates/ipc",
+    "crates/libsys",
+    "crates/common",
+    "crates/servers/ds",
+    "crates/servers/rs",
+    "crates/servers/pm",
+    "crates/servers/sched",
+    "crates/servers/vfs",
+    "crates/servers/mib",
+    "crates/servers/vm",
+    "crates/servers/init",
+    "crates/servers/is",
+    "crates/servers/common",
+    "crates/servers/ipc",
+    "crates/servers/devman",
+    "crates/servers/input",
+    "crates/fs/ext2",
+    "crates/fs/isofs",
+    "crates/fs/mfs",
+    "crates/fs/pfs",
+    "crates/fs/procfs",
+    "crates/drivers/pci",
+    "crates/drivers/ata",
+    "crates/drivers/tty",
+    "crates/drivers/clock",
+    "crates/drivers/net",
+    "crates/drivers/input",
+    "crates/drivers/random",
+    "crates/drivers/klog",
+    "crates/userspace/init",
+    "crates/userspace/sh",
+    "crates/userspace/coreutils",
+    "crates/userspace/login",
+    "crates/userspace/getty",
+    "crates/userspace/su",
+    "crates/userspace/passwd",
+    "crates/userspace/shutdown",
+    "crates/userspace/env",
+    "crates/userspace/whoami",
+    "crates/userspace/id",
+    "crates/userspace/uname",
+    "crates/userspace/hostname",
+    "crates/userspace/sync",
+    "crates/userspace/lib",
+    "crates/userspace/sleep",
+    "crates/userspace/date",
+    "crates/userspace/which",
+    "crates/userspace/testutil",
+    "crates/userspace/nice",
+    "crates/userspace/nohup",
+    "crates/userspace/umount",
+    "crates/userspace/grep",
+    "crates/userspace/sortutil",
+    "crates/userspace/uniq",
+    "crates/userspace/cut",
+    "crates/userspace/tr",
+    "crates/userspace/tee",
+    "crates/userspace/printfutil",
+    "crates/userspace/chown",
+    "crates/userspace/statutil",
+    "crates/userspace/od",
+    "crates/userspace/hexdump",
+    "crates/userspace/cksumutil",
+    "crates/userspace/netstatutil",
+    "crates/userspace/arputil",
+    "crates/userspace/ncutil",
+    "crates/userspace/fdiskutil",
+    "crates/userspace/mkfsutil",
+    "crates/userspace/fsckutil",
+    "crates/userspace/useradm",
+    "crates/userspace/freeutil",
+    "crates/userspace/dfutil",
+    "crates/userspace/duutil",
+    "crates/userspace/dmesgutil",
+    "crates/userspace/uptimeutil",
+    "crates/userspace/lspciutil",
+    "crates/userspace/manutil",
+    "crates/userspace/miscutil",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+authors = ["Minix3-Rust Contributors"]
+
+[workspace.dependencies]
+# UEFI
+uefi = { version = "0.37", features = ["alloc"] }
+uefi-macros = "0.18"
+
+# Memory & paging
+page_table_multiarch = "0.6"
+page_table_entry = "0.6"
+memory_addr = "0.4"
+bitmap-allocator = "0.4"
+linked_list_allocator = "0.10"
+
+# Concurrency / utils
+spin = "0.10"
+bitflags = { version = "2", features = ["serde"] }
+log = { version = "=0.4.32", default-features = false, features = ["max_level_info"] }
+cfg-if = "1"
+
+# Net
+smoltcp = { version = "0.13", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp", "async"] }
+
+# Image building
+isobemak = "0.3"
+gpt = "3"
+fatfs = "0.4"
+
+# ELF parsing (used by bootloader)
+xmas-elf = "0.10"
+
+# Local
+arch = { path = "crates/arch" }
+ipc = { path = "crates/ipc" }
+common = { path = "crates/common" }
+libsys = { path = "crates/libsys" }
+servers-common = { path = "crates/servers/common" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
+debug = true
+panic = "abort"

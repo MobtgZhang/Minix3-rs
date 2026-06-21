@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "common",
+    "ipc",
+    "kernel",
+    "proc",
+    "mm",
+    "fs",
+    "vm-testing",
+    "integration",
+    "bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT"
+authors = ["Minix3-Rust Contributors"]
+
+[workspace.dependencies]
+spin = "0.10"
+common = { path = "../source/crates/common" }
+ipc = { path = "../source/crates/ipc" }
+kernel = { path = "../source/crates/kernel" }
+
+# Test framework dependencies
+proptest = "1.5"
+trybuild = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+opt-level = 0
+debug = true

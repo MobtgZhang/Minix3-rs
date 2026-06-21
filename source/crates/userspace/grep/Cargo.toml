@@ -1,0 +1,27 @@
+[package]
+name = "ugrep"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "grep"
+path = "src/main.rs"
+
+[[bin]]
+name = "egrep"
+path = "src/main.rs"
+
+[[bin]]
+name = "fgrep"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }
+ipc = { workspace = true }
+libsys = { workspace = true }
+log = { workspace = true }
+cfg-if = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

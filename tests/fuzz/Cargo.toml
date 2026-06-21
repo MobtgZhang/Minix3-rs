@@ -1,0 +1,19 @@
+[package]
+name = "tests-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common.workspace = true
+ipc.workspace = true
+kernel.workspace = true
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+panic = "unwind"

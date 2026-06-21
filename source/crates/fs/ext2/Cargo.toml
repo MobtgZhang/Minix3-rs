@@ -1,0 +1,18 @@
+[package]
+name = "ext2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ext2"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }
+libsys = { workspace = true }
+servers-common = { workspace = true }
+spin = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

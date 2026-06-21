@@ -1,0 +1,15 @@
+[package]
+name = "arch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+common = { workspace = true }
+spin = { workspace = true }
+bitflags = { workspace = true }
+cfg-if = { workspace = true }
+log = { workspace = true }
+page_table_multiarch = { workspace = true }
+page_table_entry = { workspace = true }
+memory_addr = { workspace = true }

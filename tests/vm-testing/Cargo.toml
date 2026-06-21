@@ -1,0 +1,13 @@
+[package]
+name = "vm-testing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common.workspace = true
+proptest = { workspace = true, optional = true }
+
+[features]
+default = []
+proptest = ["dep:proptest"]

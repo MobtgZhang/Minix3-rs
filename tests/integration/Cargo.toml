@@ -1,0 +1,14 @@
+[package]
+name = "tests-integration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common.workspace = true
+ipc.workspace = true
+kernel.workspace = true
+vm-testing = { path = "../vm-testing" }
+
+[dev-dependencies]
+proptest.workspace = true

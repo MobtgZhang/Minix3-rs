@@ -1,0 +1,31 @@
+# Image layout configuration.
+
+# UEFI: at least 32 MiB for ESP. Keep modest.
+ESP_SIZE_MB = 32
+
+# Root partition – holds MFS filesystem with all userland.
+ROOT_SIZE_MB = 1024
+
+# ISO 9660: rockridge on, no Joliet for now.
+ISO_LABEL = "MINIX3RUST"
+ISO_VOLUME_ID = "MINIX3RUST_0.1.0"
+
+# Boot order (matches Minix3 mod numbers).
+# Loaded by the bootloader in order, then init takes over.
+BOOT_MODULES = [
+    "mod01_ds",
+    "mod02_rs",
+    "mod03_pm",
+    "mod04_sched",
+    "mod05_vfs",
+    "mod06_mib",
+    "mod07_vm",
+    "mod08_tty",
+    "mod09_memory",
+    "mod10_pfs",
+    "mod11_mfs",
+    "mod12_init",
+]
+
+# Default kernel command line.
+KERNEL_CMDLINE = "minix3-rust init=/sbin/init loglevel=4"

@@ -1,0 +1,8 @@
+[package]
+name = "tests-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "nettools"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+common = { workspace = true }
+ipc = { workspace = true }
+libsys = { workspace = true }
+log = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

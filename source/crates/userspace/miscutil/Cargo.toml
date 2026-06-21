@@ -1,0 +1,31 @@
+[package]
+name = "umisc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seq"
+path = "src/main.rs"
+
+[[bin]]
+name = "yes"
+path = "src/main.rs"
+
+[[bin]]
+name = "true"
+path = "src/true.rs"
+
+[[bin]]
+name = "false"
+path = "src/false.rs"
+
+[dependencies]
+common = { workspace = true }
+ipc = { workspace = true }
+libsys = { workspace = true }
+log = { workspace = true }
+cfg-if = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

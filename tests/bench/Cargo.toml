@@ -1,0 +1,25 @@
+[package]
+name = "tests-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+common.workspace = true
+ipc.workspace = true
+kernel.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "syscall_bench"
+harness = false
+
+[[bench]]
+name = "mm_bench"
+harness = false
+
+[[bench]]
+name = "schedule_bench"
+harness = false

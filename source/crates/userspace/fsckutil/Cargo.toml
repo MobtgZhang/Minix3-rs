@@ -1,0 +1,23 @@
+[package]
+name = "ufsck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fsck"
+path = "src/main.rs"
+
+[[bin]]
+name = "fsck_ext2"
+path = "src/main.rs"
+
+[dependencies]
+common = { workspace = true }
+ipc = { workspace = true }
+libsys = { workspace = true }
+log = { workspace = true }
+cfg-if = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
