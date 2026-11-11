@@ -1,0 +1,75 @@
+[package]
+name = "rapplets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ls"
+path = "src/bin/ls.rs"
+[[bin]]
+name = "cat"
+path = "src/bin/cat.rs"
+[[bin]]
+name = "ps"
+path = "src/bin/ps.rs"
+[[bin]]
+name = "mkdir"
+path = "src/bin/mkdir.rs"
+[[bin]]
+name = "rm"
+path = "src/bin/rm.rs"
+[[bin]]
+name = "uname"
+path = "src/bin/uname.rs"
+[[bin]]
+name = "uptime"
+path = "src/bin/uptime.rs"
+[[bin]]
+name = "sleep"
+path = "src/bin/sleep.rs"
+[[bin]]
+name = "cp"
+path = "src/bin/cp.rs"
+[[bin]]
+name = "mv"
+path = "src/bin/mv.rs"
+[[bin]]
+name = "chmod"
+path = "src/bin/chmod.rs"
+[[bin]]
+name = "touch"
+path = "src/bin/touch.rs"
+[[bin]]
+name = "head"
+path = "src/bin/head.rs"
+[[bin]]
+name = "tail"
+path = "src/bin/tail.rs"
+[[bin]]
+name = "wc"
+path = "src/bin/wc.rs"
+[[bin]]
+name = "stat"
+path = "src/bin/stat.rs"
+[[bin]]
+name = "ln"
+path = "src/bin/ln.rs"
+[[bin]]
+name = "echo"
+path = "src/bin/echo.rs"
+[[bin]]
+name = "pwd"
+path = "src/bin/pwd.rs"
+[[bin]]
+name = "rmdir"
+path = "src/bin/rmdir.rs"
+[[bin]]
+name = "kill"
+path = "src/bin/kill.rs"
+
+[dependencies]
+ulib = { path = "../ulib" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "allow"
