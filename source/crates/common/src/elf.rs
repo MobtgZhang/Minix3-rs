@@ -8,7 +8,7 @@
 //!
 //! Used by PM during execve() to load programs from the filesystem.
 
-#![no_std]
+
 
 /// ELF magic number
 pub const ELFMAG: [u8; 4] = [0x7F, b'E', b'L', b'F'];

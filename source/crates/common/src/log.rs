@@ -61,13 +61,50 @@ pub fn with_sink<F: FnOnce(&dyn Sink)>(f: F) {
     f(sink);
 }
 
+/// Fixed-capacity buffer used to render formatted log messages without
+/// allocation (`format_args!` cannot be turned into `&str` directly).
+pub struct LogBuf {
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl LogBuf {
+    pub const fn new() -> Self {
+        Self { buf: [0; 512], len: 0 }
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only complete UTF-8 sequences are written by `write_str`, so
+        // this is always valid; truncation happens at char boundaries.
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for LogBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let space = self.buf.len() - self.len;
+        let n = bytes.len().min(space);
+        // Do not split a UTF-8 sequence.
+        let mut n = n;
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
 #[macro_export]
 macro_rules! __minix_log {
     ($lvl:expr, $($arg:tt)+) => {{
         let lvl: $crate::log::Level = $lvl;
         if lvl as u32 <= $crate::log::MAX_LEVEL as u32 {
+            let mut __buf = $crate::log::LogBuf::new();
+            let _ = core::fmt::write(&mut __buf, core::format_args!($($arg)+));
             $crate::log::with_sink(|s| {
-                s.write(lvl, core::format_args!($($arg)+).as_str().unwrap_or(""));
+                s.write(lvl, __buf.as_str());
             });
         }
     }};

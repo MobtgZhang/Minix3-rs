@@ -51,6 +51,7 @@ pub enum Error {
     BadMsg = 74,
     ConnReset = 104,
     NoBufS = 105,
+    NotConn = 107,
     TimedOut = 110,
     ConnRefused = 111,
     HostDown = 112,
@@ -63,6 +64,7 @@ pub enum Error {
     NotBusy = 48,   // ENOTBUSY - Resource is not busy
     NoLock = 77,    // ENOLCK - No locks available
     Cancel = 125,   // ECANCELLED - Operation cancelled
+    Intr = 4,       // EINTR - Interrupted system call
     /// IPC failure: destination endpoint is invalid.
     BadEndpoint = 1000,
     /// IPC failure: source is not allowed to send.
@@ -125,6 +127,7 @@ impl Error {
             104 => Self::ConnReset,
             105 => Self::NoBufS,
             106 => Self::Prototype,
+            107 => Self::NotConn,
             108 => Self::NotSock,
             109 => Self::DstAddrReq,
             110 => Self::TimedOut,
@@ -134,6 +137,7 @@ impl Error {
             115 => Self::InProgress,
             122 => Self::Msgsize,
             125 => Self::Cancel,
+            4 => Self::Intr,
             1000 => Self::BadEndpoint,
             1001 => Self::NoPriv,
             1002 => Self::Ipctimedout,

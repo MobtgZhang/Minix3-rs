@@ -5,7 +5,7 @@
 //! the need for the bootloader to depend on the kernel crate, and
 //! the kernel to depend on the bootloader.
 
-#![no_std]
+
 
 /// One entry from the UEFI memory map.
 #[derive(Copy, Clone, Debug)]
@@ -47,6 +47,8 @@ pub struct BootInfo {
     pub kernel_entry: u64,
     /// First byte past the loaded kernel image.
     pub kernel_load_end: u64,
+    /// First byte of the loaded kernel image (physically reserved, executable).
+    pub kernel_load_start: u64,
     /// Pointer to the start of the initrd (cpio archive) if any.
     pub initrd_addr: u64,
     /// Size of the initrd in bytes.
@@ -64,6 +66,12 @@ pub struct BootInfo {
     /// Reserved area the kernel may use for its own allocations.
     pub kernel_free_start: u64,
     pub kernel_free_end: u64,
+    /// Bootloader scratch pool holding the kernel ELF and initrd.
+    pub boot_pool_start: u64,
+    pub boot_pool_end: u64,
+    /// BootInfo structure allocation (must not be reused by the kernel allocator).
+    pub bootinfo_start: u64,
+    pub bootinfo_end: u64,
 }
 
 impl BootInfo {
@@ -76,6 +84,7 @@ impl BootInfo {
             version: Self::VERSION,
             kernel_entry: 0,
             kernel_load_end: 0,
+            kernel_load_start: 0,
             initrd_addr: 0,
             initrd_size: 0,
             memory_map_len: 0,
@@ -90,6 +99,10 @@ impl BootInfo {
             cmdline_addr: 0,
             kernel_free_start: 0,
             kernel_free_end: 0,
+            boot_pool_start: 0,
+            boot_pool_end: 0,
+            bootinfo_start: 0,
+            bootinfo_end: 0,
         }
     }
 

@@ -4,13 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
-bitflags = { workspace = true }
-log = { workspace = true }
-cfg-if = { workspace = true }
-linked_list_allocator = { workspace = true }
-spin = { workspace = true }
-
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "allow"
