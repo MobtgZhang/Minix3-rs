@@ -9,7 +9,21 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -67,18 +81,21 @@ fn print_dec(mut n: i32) {
 fn get_mounts() -> usize {
     let mut m = RawMessage::zeroed();
     m.set_m_type(callnr::VFS_STATVFS);
-    m.set_u32(4, 0); // root
-    m.set_u32(8, 0); // buffer placeholder
-    
+    m.set_u32(4, 0); // root path pointer (unused by the stub)
+
+    // Pass a real fs-specific buffer for the statvfs reply.
+    let mut buf = [0u8; 128];
+    m.set_u32(8, buf.as_ptr() as u32);
+
     if libsys::ipc::sendrec(VFS, &mut m).is_err() {
         return 0;
     }
-    
+
     let errno = m.get_u32(4) as i32;
     if errno < 0 {
         return 0;
     }
-    
+
     // Just return 1 to indicate we have mounts
     1
 }
@@ -260,6 +277,20 @@ pub extern "C" fn _start() -> ! {
     }
 
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }

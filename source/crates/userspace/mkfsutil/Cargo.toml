@@ -10,11 +10,11 @@ path = "src/main.rs"
 
 [[bin]]
 name = "mkfs_ext2"
-path = "src/main.rs"
+path = "src/bin/mkfs_ext2/main.rs"
 
 [[bin]]
 name = "mke2fs"
-path = "src/main.rs"
+path = "src/bin/mke2fs/main.rs"
 
 [dependencies]
 common = { workspace = true }

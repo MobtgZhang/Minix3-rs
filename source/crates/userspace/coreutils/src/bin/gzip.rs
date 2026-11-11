@@ -2,11 +2,151 @@
 //!
 //! Compression/decompression utility using LZ77 algorithm.
 
+#![no_std]
+#![no_main]
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
+
 use core::ffi::CStr;
-use libsys::error::Errno;
-use libsys::{open, close, read, write};
-use libsys::fcntl::OFlag;
+use common::message::callnr;
+use common::{Endpoint, RawMessage};
 use log::{error, info};
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::{format, vec::Vec};
+
+const VFS: Endpoint = Endpoint::new(0x14);
+const TTY: Endpoint = Endpoint::new(0x32);
+
+// POSIX open(2) flag bits (fcntl.h); O_RDONLY is zero.
+const O_RDONLY: u32 = 0x0000;
+const O_WRONLY: u32 = 0x0001;
+const O_CREAT: u32 = 0x0200;
+const O_TRUNC: u32 = 0x0800;
+
+fn vfs_open(path: &str, flags: u32, mode: u32) -> Option<u32> {
+    let mut msg = RawMessage::zeroed();
+    msg.set_m_type(callnr::VFS_OPEN);
+    let mut buf = [0u8; 48];
+    let path_bytes = path.as_bytes();
+    let n = path_bytes.len().min(47);
+    buf[..n].copy_from_slice(&path_bytes[..n]);
+    msg.write_bytes(0, &buf);
+    msg.set_u32(48, flags);
+    msg.set_u32(52, mode);
+    if libsys::ipc::sendrec(VFS, &mut msg).is_err() {
+        return None;
+    }
+    let result = msg.get_u32(4) as i32;
+    if result < 0 {
+        return None;
+    }
+    Some(result as u32)
+}
+
+fn vfs_close(fd: u32) {
+    let mut msg = RawMessage::zeroed();
+    msg.set_m_type(callnr::VFS_CLOSE);
+    msg.set_u32(4, fd);
+    let _ = libsys::ipc::sendrec(VFS, &mut msg);
+}
+
+fn vfs_read(fd: u32, buf: &mut [u8]) -> Option<usize> {
+    let mut msg = RawMessage::zeroed();
+    msg.set_m_type(callnr::VFS_READ);
+    msg.set_u32(4, fd);
+    msg.set_u32(8, buf.len() as u32);
+    if libsys::ipc::sendrec(VFS, &mut msg).is_err() {
+        return None;
+    }
+    let n = msg.get_u32(4) as i32;
+    if n < 0 {
+        return None;
+    }
+    Some(n as usize)
+}
+
+fn vfs_write(fd: u32, buf: &[u8]) -> Option<usize> {
+    let mut msg = RawMessage::zeroed();
+    msg.set_m_type(callnr::VFS_WRITE);
+    msg.set_u32(4, fd);
+    msg.set_u32(8, buf.len() as u32);
+    msg.write_bytes(16, &buf[..buf.len().min(48)]);
+    if libsys::ipc::sendrec(VFS, &mut msg).is_err() {
+        return None;
+    }
+    let n = msg.get_u32(4) as i32;
+    if n < 0 {
+        return None;
+    }
+    Some(n as usize)
+}
+
+fn write_byte(b: u8) {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(0x0004);
+    m.set_u32(4, 1);
+    m.set_u32(8, 1);
+    m.set_u32(12, 0);
+    m.write_bytes(16, &[b]);
+    let _ = libsys::ipc::sendrec(TTY, &mut m);
+}
+
+fn write_str(s: &str) {
+    for b in s.bytes() {
+        write_byte(b);
+    }
+}
+
+fn print_line(s: &str) {
+    write_str(s);
+    write_byte(b'\n');
+}
+
+fn exit(code: i32) -> ! {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::PM_EXIT);
+    m.set_u32(4, code as u32);
+    let _ = libsys::ipc::sendrec(Endpoint::new(0x12), &mut m);
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
 
 /// gzip operation mode
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -185,7 +325,7 @@ mod huffman {
     ];
     
     /// Static literal/length tree
-    pub const LIT_DEFLATE: [u16; 288] = [
+    pub const LIT_DEFLATE: [u16; 304] = [
         0x0300, 0x0400, 0x0500, 0x0600, 0x0700, 0x0800, 0x0900, 0x0A00,
         0x0B00, 0x0C00, 0x0D00, 0x0E00, 0x0F00, 0x1000, 0x1100, 0x1200,
         0x1300, 0x1400, 0x1500, 0x1600, 0x1700, 0x1800, 0x1900, 0x1A00,
@@ -331,11 +471,15 @@ impl Lz77Compressor {
 /// Compress file
 fn gzip_compress(input_path: &[u8], output_path: &[u8], options: &GzipOptions) -> i32 {
     // Open input file
-    let fd_in = match open(input_path.as_ptr() as usize, OFlag::O_RDONLY, 0) {
-        Ok(f) => f as i32,
-        Err(e) => {
-            error!("gzip: cannot open '{}': {:?}", 
-                unsafe { core::str::from_utf8_unchecked(input_path) }, e);
+    let fd_in = match vfs_open(
+        core::str::from_utf8(input_path).unwrap_or(""),
+        O_RDONLY,
+        0,
+    ) {
+        Some(f) => f as i32,
+        None => {
+            error!("gzip: cannot open '{}'",
+                unsafe { core::str::from_utf8_unchecked(input_path) });
             return 1;
         }
     };
@@ -345,14 +489,14 @@ fn gzip_compress(input_path: &[u8], output_path: &[u8], options: &GzipOptions) -
     let mut buf = [0u8; 8192];
     
     loop {
-        match read(fd_in, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => data.extend_from_slice(&buf[..n]),
-            Err(_) => break,
+        match vfs_read(fd_in as u32, &mut buf) {
+            Some(0) => break,
+            Some(n) => data.extend_from_slice(&buf[..n]),
+            None => break,
         }
     }
     
-    let _ = close(fd_in);
+    vfs_close(fd_in as u32);
     
     // Compress
     let compressor = Lz77Compressor::new();
@@ -364,18 +508,26 @@ fn gzip_compress(input_path: &[u8], output_path: &[u8], options: &GzipOptions) -
         // Add .gz suffix
         let mut out_name = input_path.to_vec();
         out_name.extend_from_slice(b".gz");
-        match open(out_name.as_ptr() as usize, OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC, 0o644) {
-            Ok(f) => f as i32,
-            Err(e) => {
-                error!("gzip: cannot create output: {:?}", e);
+        match vfs_open(
+            core::str::from_utf8(&out_name).unwrap_or(""),
+            O_CREAT | O_WRONLY | O_TRUNC,
+            0o644,
+        ) {
+            Some(f) => f as i32,
+            None => {
+                error!("gzip: cannot create output");
                 return 1;
             }
         }
     } else {
-        match open(output_path.as_ptr() as usize, OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC, 0o644) {
-            Ok(f) => f as i32,
-            Err(e) => {
-                error!("gzip: cannot create output: {:?}", e);
+        match vfs_open(
+            core::str::from_utf8(output_path).unwrap_or(""),
+            O_CREAT | O_WRONLY | O_TRUNC,
+            0o644,
+        ) {
+            Some(f) => f as i32,
+            None => {
+                error!("gzip: cannot create output");
                 return 1;
             }
         }
@@ -386,17 +538,17 @@ fn gzip_compress(input_path: &[u8], output_path: &[u8], options: &GzipOptions) -
     let header_bytes = unsafe {
         core::slice::from_raw_parts(&header as *const GzipHeader as *const u8, 10)
     };
-    let _ = write(fd_out, header_bytes);
+    let _ = vfs_write(fd_out as u32, header_bytes);
     
     // Write compressed data
-    let _ = write(fd_out, &compressed);
+    let _ = vfs_write(fd_out as u32, &compressed);
     
     // Write Adler-32 checksum
     let adler = adler32(&data, 1);
     let adler_bytes = adler.to_be_bytes();
-    let _ = write(fd_out, &adler_bytes);
+    let _ = vfs_write(fd_out as u32, &adler_bytes);
     
-    let _ = close(fd_out);
+    vfs_close(fd_out as u32);
     
     if options.verbose {
         let in_size = data.len();
@@ -406,9 +558,10 @@ fn gzip_compress(input_path: &[u8], output_path: &[u8], options: &GzipOptions) -
         } else {
             0
         };
-        println!("{}: {:.}% - replaced with {}",
+        print_line(&format!("{}: {:.}% - replaced with {}",
             unsafe { core::str::from_utf8_unchecked(input_path) },
-            ratio, output_path);
+            ratio,
+            unsafe { core::str::from_utf8_unchecked(output_path) }));
     }
     
     0
@@ -417,11 +570,15 @@ fn gzip_compress(input_path: &[u8], output_path: &[u8], options: &GzipOptions) -
 /// Decompress file
 fn gzip_decompress(input_path: &[u8], output_path: &[u8], options: &GzipOptions) -> i32 {
     // Open input file
-    let fd_in = match open(input_path.as_ptr() as usize, OFlag::O_RDONLY, 0) {
-        Ok(f) => f as i32,
-        Err(e) => {
-            error!("gzip: cannot open '{}': {:?}", 
-                unsafe { core::str::from_utf8_unchecked(input_path) }, e);
+    let fd_in = match vfs_open(
+        core::str::from_utf8(input_path).unwrap_or(""),
+        O_RDONLY,
+        0,
+    ) {
+        Some(f) => f as i32,
+        None => {
+            error!("gzip: cannot open '{}'",
+                unsafe { core::str::from_utf8_unchecked(input_path) });
             return 1;
         }
     };
@@ -431,14 +588,14 @@ fn gzip_decompress(input_path: &[u8], output_path: &[u8], options: &GzipOptions)
     let mut buf = [0u8; 8192];
     
     loop {
-        match read(fd_in, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => compressed.extend_from_slice(&buf[..n]),
-            Err(_) => break,
+        match vfs_read(fd_in as u32, &mut buf) {
+            Some(0) => break,
+            Some(n) => compressed.extend_from_slice(&buf[..n]),
+            None => break,
         }
     }
     
-    let _ = close(fd_in);
+    vfs_close(fd_in as u32);
     
     // Verify gzip header
     if compressed.len() < 18 || compressed[0] != GZIP_MAGIC[0] || compressed[1] != GZIP_MAGIC[1] {
@@ -456,29 +613,38 @@ fn gzip_decompress(input_path: &[u8], output_path: &[u8], options: &GzipOptions)
         let out_name = input_path.strip_suffix(b".gz")
             .map(|s| s.to_vec())
             .unwrap_or_else(|| input_path.to_vec());
-        match open(out_name.as_ptr() as usize, OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC, 0o644) {
-            Ok(f) => f as i32,
-            Err(e) => {
-                error!("gzip: cannot create output: {:?}", e);
+        match vfs_open(
+            core::str::from_utf8(&out_name).unwrap_or(""),
+            O_CREAT | O_WRONLY | O_TRUNC,
+            0o644,
+        ) {
+            Some(f) => f as i32,
+            None => {
+                error!("gzip: cannot create output");
                 return 1;
             }
         }
     } else {
-        match open(output_path.as_ptr() as usize, OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC, 0o644) {
-            Ok(f) => f as i32,
-            Err(e) => {
-                error!("gzip: cannot create output: {:?}", e);
+        match vfs_open(
+            core::str::from_utf8(output_path).unwrap_or(""),
+            O_CREAT | O_WRONLY | O_TRUNC,
+            0o644,
+        ) {
+            Some(f) => f as i32,
+            None => {
+                error!("gzip: cannot create output");
                 return 1;
             }
         }
     };
     
     // Write decompressed data
-    let _ = write(fd_out, data);
-    let _ = close(fd_out);
+    let _ = vfs_write(fd_out as u32, data);
+    vfs_close(fd_out as u32);
     
     if options.verbose {
-        println!("{}: decompressed", output_path);
+        print_line(&format!("{}: decompressed",
+            core::str::from_utf8(output_path).unwrap_or("")));
     }
     
     0
@@ -486,18 +652,18 @@ fn gzip_decompress(input_path: &[u8], output_path: &[u8], options: &GzipOptions)
 
 /// Show usage information
 fn show_usage() {
-    println!("gzip: usage: gzip [OPTIONS] [FILE]...");
-    println!("");
-    println!("Options:");
-    println!("  -d, --decompress   Decompress");
-    println!("  -t, --test        Test compressed file integrity");
-    println!("  -l, --list        List compressed file information");
-    println!("  -c, --stdout      Write to standard output");
-    println!("  -f, --force       Force overwrite");
-    println!("  -k, --keep        Keep original file");
-    println!("  -v, --verbose     Verbose mode");
-    println!("  -N                Compress with original filename");
-    println!("  -[1-9]            Compression level");
+    print_line("gzip: usage: gzip [OPTIONS] [FILE]...");
+    print_line("");
+    print_line("Options:");
+    print_line("  -d, --decompress   Decompress");
+    print_line("  -t, --test        Test compressed file integrity");
+    print_line("  -l, --list        List compressed file information");
+    print_line("  -c, --stdout      Write to standard output");
+    print_line("  -f, --force       Force overwrite");
+    print_line("  -k, --keep        Keep original file");
+    print_line("  -v, --verbose     Verbose mode");
+    print_line("  -N                Compress with original filename");
+    print_line("  -[1-9]            Compression level");
 }
 
 /// Parse arguments
@@ -590,5 +756,5 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
         }
     }
     
-    unsafe { libc::exit(exit_code) }
+    exit(exit_code)
 }

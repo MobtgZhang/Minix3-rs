@@ -9,11 +9,30 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
 use common::{Endpoint, RawMessage};
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::vec::Vec;
 
 const NET: Endpoint = Endpoint::new(0x35);
 const TTY: Endpoint = Endpoint::new(0x32);
@@ -214,41 +233,6 @@ fn format_bytes(bytes: u64) {
     }
 }
 
-/// Display interface info
-fn show_interface(iface: &str) {
-    write_str(iface);
-    write_str(": ");
-    
-    let (link_up, rx_bytes, tx_bytes) = get_link_state();
-    
-    if link_up {
-        write_str("flags=UP");
-    } else {
-        write_str("flags=UP"); // Still show as UP even if link is down
-    }
-    
-    write_line("");
-    
-    // Show MAC address
-    if let Some(mac) = get_mac() {
-        write_str("  ether ");
-        format_mac(&mac);
-        write_byte(' ');
-        format_mac(&mac);
-        write_line("");
-    }
-    
-    // Show IP (placeholder - would need actual IP config)
-    write_line("  inet addr: 192.168.1.100  Mask: 255.255.255.0  Broadcast: 192.168.1.255");
-    
-    // Show statistics
-    write_str("  RX packets: 0  bytes: ");
-    format_bytes(rx_bytes);
-    write_line("");
-    write_str("  TX packets: 0  bytes: ");
-    format_bytes(tx_bytes);
-    write_line("");
-}
 
 /// Set interface up/down
 fn set_interface(iface: &str, up: bool) {
@@ -427,7 +411,21 @@ pub extern "C" fn _start() -> ! {
     if payload.starts_with(b"-h") || payload.starts_with(b"--help") {
         show_usage();
         loop {
-            unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
         }
     }
 
@@ -453,6 +451,20 @@ pub extern "C" fn _start() -> ! {
     }
 
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }

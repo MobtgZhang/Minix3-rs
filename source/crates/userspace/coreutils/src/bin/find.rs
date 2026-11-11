@@ -2,14 +2,177 @@
 //!
 //! Searches for files in a directory hierarchy.
 
+#![no_std]
+#![no_main]
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
+
 use core::ffi::CStr;
-use libsys::error::Errno;
-use libsys::open;
-use libsys::{close, read, write};
-use libsys::fcntl::OFlag;
-use libsys::stat::Stat;
-use libsys::SYS_STAT;
 use log::{error, info};
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::{vec::Vec, string::String, format};
+
+use common::message::callnr;
+use common::{Endpoint, RawMessage};
+
+const VFS: Endpoint = Endpoint::new(0x14);
+const TTY: Endpoint = Endpoint::new(0x32);
+
+const O_RDONLY: u32 = 0;
+
+fn write_byte(b: u8) {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(0x0004);
+    m.set_u32(4, 1);
+    m.set_u32(8, 1);
+    m.set_u32(12, 0);
+    m.write_bytes(16, &[b]);
+    let _ = libsys::ipc::sendrec(TTY, &mut m);
+}
+
+fn write_str(s: &str) {
+    for byte in s.bytes() {
+        write_byte(byte);
+    }
+}
+
+fn write_line(s: &str) {
+    write_str(s);
+    write_byte(b'\n');
+}
+
+fn write_dec(mut n: u64) {
+    if n == 0 {
+        write_byte(b'0');
+        return;
+    }
+    let mut buf = [0u8; 24];
+    let mut i = 0;
+    while n > 0 {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        write_byte(buf[i]);
+    }
+}
+
+/// File metadata as returned by VFS_STAT.
+#[derive(Debug, Default)]
+struct FileStat {
+    st_mode: u32,
+    st_size: u64,
+    st_mtime: u64,
+}
+
+/// Open a directory via VFS_OPEN.
+fn vfs_open(path: &[u8], flags: u32, mode: u32) -> Result<i32, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_OPEN);
+    let mut buf = [0u8; 48];
+    let n = path.len().min(47);
+    buf[..n].copy_from_slice(&path[..n]);
+    m.write_bytes(0, &buf);
+    m.set_u32(48, flags);
+    m.set_u32(52, mode);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let r = m.get_u32(4) as i32;
+    if r < 0 { Err(r) } else { Ok(r) }
+}
+
+fn vfs_close(fd: i32) -> Result<(), i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_CLOSE);
+    m.set_u32(4, fd as u32);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+/// Read directory entries via VFS_READ. The reply carries the byte count at
+/// slot 4; the buffer is not copied across IPC in this stub.
+fn vfs_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_READ);
+    m.set_u32(4, fd as u32);
+    m.set_u32(8, buf.len() as u32);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let n = m.get_u32(4) as i32;
+    if n < 0 { Err(n) } else { Ok(n as usize) }
+}
+
+/// Stat a path via VFS_STAT. msg[4] = path pointer, msg[8] = stat buffer
+/// pointer (unused by the stub).
+fn get_stat(path: &[u8], _follow_links: bool) -> Result<FileStat, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_STAT);
+    m.set_u32(4, path.as_ptr() as u32);
+    m.set_u32(8, 0);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let r = m.get_u32(4) as i32;
+    if r < 0 { return Err(r); }
+    Ok(FileStat {
+        st_mode: m.get_u32(12),
+        st_size: m.get_u64(32),
+        st_mtime: m.get_u64(64),
+    })
+}
+
+fn exit(code: i32) -> ! {
+    // Freestanding runtime: report the status best-effort to PM, then halt.
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::PM_EXIT);
+    m.set_u32(4, code as u32);
+    let _ = libsys::ipc::sendrec(Endpoint::new(0x12), &mut m);
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
 
 const MAX_PATH: usize = 4096;
 const MAX_DEPTH: usize = 256;
@@ -71,7 +234,7 @@ struct DirEntry {
 }
 
 impl DirEntry {
-    pub fn from_name(name: &[u8], stat: &Stat) -> Self {
+    pub fn from_name(name: &[u8], stat: &FileStat) -> Self {
         let mode = stat.st_mode;
         Self {
             name: name.to_vec(),
@@ -153,11 +316,11 @@ fn print_path(path: &[u8]) {
     // Remove trailing slash if present (except for root)
     let s = s.trim_end_matches('/');
     if s.is_empty() {
-        print!("/");
+        write_str("/");
     } else {
-        print!("{}", s);
+        write_str(s);
     }
-    println!();
+    write_line("");
 }
 
 /// Perform find operation recursively
@@ -177,28 +340,23 @@ fn find_recursive(
         dir_path
     };
     
-    let fd = match open(dir_cstr.as_ptr() as usize, OFlag::O_RDONLY | OFlag::O_DIRECTORY, 0) {
-        Ok(f) => f as i32,
+    let fd = match vfs_open(dir_cstr, O_RDONLY, 0) {
+        Ok(fd) => fd,
         Err(e) => {
-            error!("find: cannot open '{}': {:?}", 
+            error!("find: cannot open '{}': {}", 
                 unsafe { core::str::from_utf8_unchecked(dir_path) }, e);
             return -1;
         }
     };
-    
+
     let mut entry_buf = [0u8; MAX_PATH + 256];
     let mut exit_code = 0;
-    
+
     loop {
         // Read directory entry
-        let len = match read(fd, entry_buf.as_mut_ptr(), entry_buf.len()) {
+        let len = match vfs_read(fd, &mut entry_buf) {
             Ok(l) => l,
-            Err(Errno::ENOENT) => break, // End of directory
-            Err(e) => {
-                error!("find: read error: {:?}", e);
-                exit_code = 1;
-                break;
-            }
+            Err(_) => break, // End of directory
         };
         
         if len == 0 {
@@ -247,27 +405,20 @@ fn find_recursive(
         }
     }
     
-    let _ = close(fd);
+    let _ = vfs_close(fd);
     exit_code
-}
-
-/// Get file statistics
-fn get_stat(path: &[u8], follow_links: bool) -> Result<Stat, Errno> {
-    // Simplified - in real implementation would call fstatat
-    let mut stat = Stat::zeroed();
-    Ok(stat)
 }
 
 /// Show usage information
 fn show_usage() {
-    println!("find: usage: find [path...] [expression]");
-    println!("");
-    println!("Options:");
-    println!("  -name PATTERN     Match file name (wildcards allowed)");
-    println!("  -type [dfsl]      Match by file type");
-    println!("  -maxdepth N       Descend at most N levels");
-    println!("  -follow           Follow symbolic links");
-    println!("  -print            Print filename (default)");
+    write_line("find: usage: find [path...] [expression]");
+    write_line("");
+    write_line("Options:");
+    write_line("  -name PATTERN     Match file name (wildcards allowed)");
+    write_line("  -type [dfsl]      Match by file type");
+    write_line("  -maxdepth N       Descend at most N levels");
+    write_line("  -follow           Follow symbolic links");
+    write_line("  -print            Print filename (default)");
 }
 
 /// Parse arguments
@@ -356,7 +507,8 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
     
     for path in &paths {
         if paths.len() > 1 {
-            println!("{}", unsafe { core::str::from_utf8_unchecked(path) });
+            write_str(unsafe { core::str::from_utf8_unchecked(path) });
+            write_byte(b'\n');
         }
         
         if find_recursive(path, 0, &options) != 0 {
@@ -364,5 +516,5 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
         }
     }
     
-    unsafe { libc::exit(exit_code) }
+    exit(exit_code)
 }

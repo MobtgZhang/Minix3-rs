@@ -10,11 +10,11 @@ path = "src/main.rs"
 
 [[bin]]
 name = "egrep"
-path = "src/main.rs"
+path = "src/bin/egrep/main.rs"
 
 [[bin]]
 name = "fgrep"
-path = "src/main.rs"
+path = "src/bin/fgrep/main.rs"
 
 [dependencies]
 common = { workspace = true }

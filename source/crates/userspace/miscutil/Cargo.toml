@@ -10,15 +10,15 @@ path = "src/main.rs"
 
 [[bin]]
 name = "yes"
-path = "src/main.rs"
+path = "src/bin/yes/main.rs"
 
 [[bin]]
 name = "true"
-path = "src/true.rs"
+path = "src/bin/true/main.rs"
 
 [[bin]]
 name = "false"
-path = "src/false.rs"
+path = "src/bin/false/main.rs"
 
 [dependencies]
 common = { workspace = true }

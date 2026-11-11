@@ -11,9 +11,28 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::{vec::Vec, format};
 
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
@@ -48,8 +67,11 @@ fn write_err(s: &str) {
 }
 
 fn lookup(path: &str) -> Option<u32> {
+    // VFS_LOOKUP is not part of the public callnr set; mirror the local
+    // convention used by ls.rs (see its definition there).
+    const VFS_LOOKUP: u32 = 0x0009;
     let mut m = RawMessage::zeroed();
-    m.set_m_type(callnr::VFS_LOOKUP);
+    m.set_m_type(VFS_LOOKUP);
     m.set_u32(4, 1);
     m.set_u32(8, path.len() as u32);
     
@@ -121,7 +143,7 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
         let reclen = u16::from_le_bytes([data[pos+12], data[pos+13]]);
         let name_len = data[pos+14];
         
-        if reclen as usize > 15 && name_len > 0 && name_len < 256 {
+        if reclen as usize > 15 && name_len > 0 && (name_len as usize) < 256 {
             let mut entry = DirEntry {
                 inode,
                 reclen,
@@ -451,7 +473,21 @@ pub extern "C" fn _start() -> ! {
             write_line("    symbolic mode (e.g., u+x, go=rx, a+rwx)");
             write_line("  -R    change files and directories recursively");
             loop {
-                unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
             }
         }
     };
@@ -459,7 +495,21 @@ pub extern "C" fn _start() -> ! {
     if files.is_empty() {
         write_line("chmod: missing operand");
         loop {
-            unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
         }
     }
     
@@ -477,6 +527,20 @@ pub extern "C" fn _start() -> ! {
     }
     
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }

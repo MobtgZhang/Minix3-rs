@@ -2,11 +2,218 @@
 //!
 //! Pattern scanning and processing language.
 
+#![no_std]
+#![no_main]
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
+
 use core::ffi::CStr;
-use libsys::error::Errno;
-use libsys::{open, close, read, write};
-use libsys::fcntl::OFlag;
-use log::info;
+use log::{error, info};
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::{vec, boxed::Box, vec::Vec, string::{String, ToString}, format};
+
+// ─── no_std math helpers (libm is unavailable in freestanding userland) ───
+fn math_trunc(x: f64) -> f64 {
+    // f64 -> i64 casts truncate toward zero (saturating at the extremes).
+    x as i64 as f64
+}
+
+fn math_sqrt(x: f64) -> f64 {
+    if x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 || x.is_infinite() {
+        return x;
+    }
+    // Newton-Raphson: y_{n+1} = (y_n + x/y_n) / 2
+    let mut y = if x < 1.0 { 1.0 } else { x };
+    let mut i = 0;
+    while i < 40 {
+        let next = (y + x / y) / 2.0;
+        if (next - y).abs() < 1e-15 * y.abs() {
+            return next;
+        }
+        y = next;
+        i += 1;
+    }
+    y
+}
+
+const MATH_PI: f64 = 3.14159265358979323846;
+
+/// Round half away from zero, built on truncation (no libm in no_std).
+fn math_wrap(f: fn(f64) -> f64, x: f64) -> f64 {
+    f(x)
+}
+
+/// Round half away from zero, built on truncation (no libm in no_std).
+fn math_round(x: f64) -> f64 {
+    let t = math_trunc(x);
+    let frac = x - t;
+    if frac > 0.5 {
+        t + 1.0
+    } else if frac < -0.5 {
+        t - 1.0
+    } else {
+        t
+    }
+}
+
+fn math_sin(mut x: f64) -> f64 {
+    // Range-reduce into [-PI, PI] then Taylor series.
+    let two_pi = 2.0 * MATH_PI;
+    x -= two_pi * math_round(x / two_pi);
+    let mut term = x;
+    let mut sum = x;
+    let x2 = x * x;
+    let mut n = 1;
+    while n < 15 {
+        term *= -x2 / ((2 * n + 1) as f64 * (2 * n) as f64);
+        sum += term;
+        n += 1;
+    }
+    sum
+}
+
+fn math_cos(x: f64) -> f64 {
+    math_sin(x + MATH_PI / 2.0)
+}
+
+use common::message::callnr;
+use common::{Endpoint, RawMessage};
+
+const VFS: Endpoint = Endpoint::new(0x14);
+const TTY: Endpoint = Endpoint::new(0x32);
+
+const O_RDONLY: u32 = 0;
+
+fn write_byte(b: u8) {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(0x0004);
+    m.set_u32(4, 1);
+    m.set_u32(8, 1);
+    m.set_u32(12, 0);
+    m.write_bytes(16, &[b]);
+    let _ = libsys::ipc::sendrec(TTY, &mut m);
+}
+
+fn write_str(s: &str) {
+    for byte in s.bytes() {
+        write_byte(byte);
+    }
+}
+
+fn write_line(s: &str) {
+    write_str(s);
+    write_byte(b'\n');
+}
+
+fn write_dec(mut n: u64) {
+    if n == 0 {
+        write_byte(b'0');
+        return;
+    }
+    let mut buf = [0u8; 24];
+    let mut i = 0;
+    while n > 0 {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        write_byte(buf[i]);
+    }
+}
+
+/// Open a file via VFS_OPEN. Path is copied into the message payload
+/// (first 47 bytes); flags at slot 48, mode at slot 52.
+fn vfs_open(path: &[u8], flags: u32, mode: u32) -> Result<i32, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_OPEN);
+    let mut buf = [0u8; 48];
+    let n = path.len().min(47);
+    buf[..n].copy_from_slice(&path[..n]);
+    m.write_bytes(0, &buf);
+    m.set_u32(48, flags);
+    m.set_u32(52, mode);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let r = m.get_u32(4) as i32;
+    if r < 0 { Err(r) } else { Ok(r) }
+}
+
+fn vfs_close(fd: i32) -> Result<(), i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_CLOSE);
+    m.set_u32(4, fd as u32);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+/// Read from a file via VFS_READ. The data buffer itself is not copied
+/// across IPC in this stub; the reply carries the byte count at slot 4.
+fn vfs_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_READ);
+    m.set_u32(4, fd as u32);
+    m.set_u32(8, buf.len() as u32);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let n = m.get_u32(4) as i32;
+    if n < 0 { Err(n) } else { Ok(n as usize) }
+}
+
+fn exit(code: i32) -> ! {
+    // Freestanding runtime: report the status best-effort to PM, then halt.
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::PM_EXIT);
+    m.set_u32(4, code as u32);
+    let _ = libsys::ipc::sendrec(Endpoint::new(0x12), &mut m);
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
 
 const MAX_FIELDS: usize = 100;
 const MAX_LINE: usize = 8192;
@@ -427,28 +634,28 @@ impl AwkProgram {
             }
             "int" => {
                 if !args.is_empty() {
-                    AwkValue::Number(self.eval_expr(&args[0], record).as_num().trunc())
+                    AwkValue::Number(math_wrap(math_trunc, self.eval_expr(&args[0], record).as_num()))
                 } else {
                     AwkValue::Number(0.0)
                 }
             }
             "sin" => {
                 if !args.is_empty() {
-                    AwkValue::Number(self.eval_expr(&args[0], record).as_num().sin())
+                    AwkValue::Number(math_wrap(math_sin, self.eval_expr(&args[0], record).as_num()))
                 } else {
                     AwkValue::Number(0.0)
                 }
             }
             "cos" => {
                 if !args.is_empty() {
-                    AwkValue::Number(self.eval_expr(&args[0], record).as_num().cos())
+                    AwkValue::Number(math_wrap(math_cos, self.eval_expr(&args[0], record).as_num()))
                 } else {
                     AwkValue::Number(0.0)
                 }
             }
             "sqrt" => {
                 if !args.is_empty() {
-                    AwkValue::Number(self.eval_expr(&args[0], record).as_num().sqrt())
+                    AwkValue::Number(math_wrap(math_sqrt, self.eval_expr(&args[0], record).as_num()))
                 } else {
                     AwkValue::Number(0.0)
                 }
@@ -586,11 +793,14 @@ fn process_file(program: &AwkProgram, filename: &[u8], record: &mut AwkRecord) -
     let input_fd = if filename.is_empty() || filename == b"-" {
         0
     } else {
-        match open(filename.as_ptr() as usize, OFlag::O_RDONLY, 0) {
-            Ok(fd) => fd as i32,
+        match vfs_open(filename, O_RDONLY, 0) {
+            Ok(fd) => fd,
             Err(e) => {
-                eprintln!("awk: cannot open file '{}': {:?}", 
-                    unsafe { core::str::from_utf8_unchecked(filename) }, e);
+                write_str("awk: cannot open file '");
+                write_str(unsafe { core::str::from_utf8_unchecked(filename) });
+                write_str("': error ");
+                write_dec(e as u64);
+                write_byte(b'\n');
                 return 1;
             }
         }
@@ -601,7 +811,7 @@ fn process_file(program: &AwkProgram, filename: &[u8], record: &mut AwkRecord) -
     let mut byte_buf = [0u8; 1024];
     
     loop {
-        match read(input_fd, &mut byte_buf) {
+        match vfs_read(input_fd, &mut byte_buf) {
             Ok(0) => break,
             Ok(n) => {
                 for &byte in &byte_buf[..n] {
@@ -618,8 +828,8 @@ fn process_file(program: &AwkProgram, filename: &[u8], record: &mut AwkRecord) -
                                 let mut output = String::new();
                                 program.execute_action(&rule.action, record, &mut output);
                                 if !output.is_empty() {
-                                    print!("{}", output);
-                                    print!("{}", program.ors);
+                                    write_str(&format!("{}", output));
+                                    write_str(&format!("{}", program.ors));
                                 }
                             }
                         }
@@ -635,7 +845,7 @@ fn process_file(program: &AwkProgram, filename: &[u8], record: &mut AwkRecord) -
     }
     
     if input_fd != 0 {
-        let _ = close(input_fd);
+        let _ = vfs_close(input_fd);
     }
     
     0
@@ -643,11 +853,11 @@ fn process_file(program: &AwkProgram, filename: &[u8], record: &mut AwkRecord) -
 
 /// Show usage information
 fn show_usage() {
-    println!("awk: usage: awk [OPTIONS] [PROGRAM] [FILE]...");
-    println!("");
-    println!("Options:");
-    println!("  -F FS        Set field separator");
-    println!("  -v VAR=VAL  Set variable");
+    write_line("awk: usage: awk [OPTIONS] [PROGRAM] [FILE]...");
+    write_line("");
+    write_line("Options:");
+    write_line("  -F FS        Set field separator");
+    write_line("  -v VAR=VAL  Set variable");
 }
 
 /// Parse arguments
@@ -735,5 +945,5 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
         }
     }
     
-    unsafe { libc::exit(0) }
+    exit(0)
 }

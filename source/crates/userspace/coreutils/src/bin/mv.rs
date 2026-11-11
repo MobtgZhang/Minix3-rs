@@ -14,15 +14,37 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::{vec::Vec, format};
 
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
 
 const VFS: Endpoint = Endpoint::new(0x14);
 const TTY: Endpoint = Endpoint::new(0x32);
+
+// VFS_LOOKUP is not part of the public callnr set.
+const VFS_LOOKUP: u32 = 0x0009;
 
 const O_RDONLY: u32 = 0;
 const O_WRONLY: u32 = 1;
@@ -112,7 +134,7 @@ fn parse_args(payload: &[u8]) -> (MvConfig, Vec<&str>) {
 
 fn lookup(path: &str) -> Option<u32> {
     let mut m = RawMessage::zeroed();
-    m.set_m_type(callnr::VFS_LOOKUP);
+    m.set_m_type(VFS_LOOKUP);
     m.set_u32(4, 1);
     m.set_u32(8, path.len() as u32);
     
@@ -184,7 +206,7 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
         let reclen = u16::from_le_bytes([data[pos+12], data[pos+13]]);
         let name_len = data[pos+14];
         
-        if reclen as usize > 15 && name_len > 0 && name_len < 256 {
+        if reclen as usize > 15 && name_len > 0 && (name_len as usize) < 256 {
             let mut entry = DirEntry {
                 inode,
                 reclen,
@@ -700,7 +722,21 @@ pub extern "C" fn _start() -> ! {
         write_line("  -i    prompt before overwrite");
         write_line("  -n    do not overwrite an existing file");
         loop {
-            unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
         }
     }
     
@@ -714,7 +750,24 @@ pub extern "C" fn _start() -> ! {
                 // Destination is a directory - move into it
                 let filename = src.rsplit('/').next().unwrap_or(src);
                 let final_dst = format!("{}/{}", dst, filename);
-                return move_single(src, &final_dst, &config);
+                let _success = move_single(src, &final_dst, &config);
+                loop {
+                    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+                }
             }
         }
     }
@@ -723,6 +776,20 @@ pub extern "C" fn _start() -> ! {
     move_single(src, dst, &config);
     
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }

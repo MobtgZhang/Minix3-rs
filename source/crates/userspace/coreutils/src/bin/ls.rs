@@ -15,15 +15,38 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::{vec::Vec, format};
 
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
 
 const VFS: Endpoint = Endpoint::new(0x14);
 const TTY: Endpoint = Endpoint::new(0x32);
+
+// VFS_LOOKUP is not part of the public callnr set; mirror the local convention
+// used by other userspace utilities.
+const VFS_LOOKUP: u32 = 0x0009;
 
 const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
@@ -34,6 +57,7 @@ const S_IFIFO: u32 = 0o010000;
 const S_IFLNK: u32 = 0o120000;
 const S_IFSOCK: u32 = 0o140000;
 
+#[allow(dead_code)]
 const S_IRWXU: u32 = 0o700;
 const S_IRUSR: u32 = 0o400;
 const S_IWUSR: u32 = 0o200;
@@ -177,7 +201,7 @@ fn write_line(s: &str) {
 
 fn lookup(path: &str) -> Option<u32> {
     let mut m = RawMessage::zeroed();
-    m.set_m_type(callnr::VFS_LOOKUP);
+    m.set_m_type(VFS_LOOKUP);
     m.set_u32(4, 1);
     m.set_u32(8, path.len() as u32);
     
@@ -212,10 +236,13 @@ fn do_stat(inode: u32) -> Option<FileStat> {
         return None;
     }
     
+    // The VFS stat reply skeleton stores: st_mode u32(12), st_nlink u32(16),
+    // st_size u64(32), st_mtime u64(64).  Parse st_nlink from the reply.
     Some(FileStat {
         mode: m.get_u32(12),
-        size: m.get_u64(16),
-        mtime: m.get_u32(20),
+        nlink: m.get_u32(16),
+        size: m.get_u64(32),
+        mtime: m.get_u64(64),
     })
 }
 
@@ -250,7 +277,7 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
         let reclen = u16::from_le_bytes([data[pos+12], data[pos+13]]);
         let name_len = data[pos+14];
         
-        if reclen as usize > 15 && name_len > 0 && name_len < 256 {
+        if reclen as usize > 15 && name_len > 0 && (name_len as usize) < 256 {
             let mut entry = DirEntry {
                 inode,
                 reclen,
@@ -273,8 +300,10 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
 #[derive(Debug)]
 struct FileStat {
     mode: u32,
+    /// Link count, parsed from the VFS stat reply (st_nlink).
+    nlink: u32,
     size: u64,
-    mtime: u32,
+    mtime: u64,
 }
 
 impl FileStat {
@@ -355,6 +384,7 @@ impl FileStat {
 
 struct DirEntry {
     inode: u32,
+    #[allow(dead_code)]
     reclen: u16,
     name_len: u8,
     name: [u8; 256],
@@ -362,6 +392,7 @@ struct DirEntry {
 
 struct EntryInfo<'a> {
     name: &'a str,
+    #[allow(dead_code)]
     inode: u32,
     stat: Option<FileStat>,
 }
@@ -418,7 +449,6 @@ fn format_size(size: u64, human: bool) -> [u8; 8] {
         let mut pos = 7;
         if n == 0 {
             s[pos] = b'0';
-            pos -= 1;
         } else {
             while n > 0 && pos > 0 {
                 s[pos] = b'0' + (n % 10) as u8;
@@ -455,8 +485,8 @@ fn print_entry_long(name: &str, stat: &FileStat, config: &LsConfig) {
     }
     write_str("  ");
     
-    // Number of links (placeholder)
-    let links = format_dec(1);
+    // Number of links, from the stat reply.
+    let links = format_dec(stat.nlink);
     for b in &links {
         if *b != b' ' {
             write_byte(*b);
@@ -592,7 +622,7 @@ fn list_dir(path: &str, config: &LsConfig) {
         let cols = 3u32;
         
         for info in &infos {
-            print_name(info.name, info.stat.as_ref().unwrap_or(&FileStat { mode: 0, size: 0, mtime: 0 }), config);
+            print_name(info.name, info.stat.as_ref().unwrap_or(&FileStat { mode: 0, size: 0, mtime: 0, nlink: 1 }), config);
             
             if config.classify {
                 if let Some(ref stat) = info.stat {
@@ -666,7 +696,7 @@ fn list_path(path: &str, config: &LsConfig) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 512];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
     
     let (config, paths) = parse_args(&payload);
@@ -689,6 +719,20 @@ pub extern "C" fn _start() -> ! {
     }
     
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }

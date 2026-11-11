@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "xxd"
-path = "src/main.rs"
+path = "src/bin/xxd/main.rs"
 
 [dependencies]
 common = { workspace = true }

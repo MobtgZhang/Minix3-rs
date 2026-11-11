@@ -8,9 +8,28 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::vec::Vec;
 
 use common::{Endpoint, RawMessage};
 
@@ -259,11 +278,11 @@ fn send_ping(dst_ip: &[u8; 4], id: u16, seq: u16) -> bool {
     // Actual sending would require more sophisticated network stack integration
     write_str("ping: sendto(");
     write_dec(dst_ip[0] as u64);
-    write_byte('.');
+    write_byte(b'.');
     write_dec(dst_ip[1] as u64);
-    write_byte('.');
+    write_byte(b'.');
     write_dec(dst_ip[2] as u64);
-    write_byte('.');
+    write_byte(b'.');
     write_dec(dst_ip[3] as u64);
     write_str(") ");
     
@@ -323,11 +342,11 @@ pub extern "C" fn _start() -> ! {
             write_dec(56);
             write_str(" bytes from ");
             write_dec(dst[0] as u64);
-            write_byte('.');
+            write_byte(b'.');
             write_dec(dst[1] as u64);
-            write_byte('.');
+            write_byte(b'.');
             write_dec(dst[2] as u64);
-            write_byte('.');
+            write_byte(b'.');
             write_dec(dst[3] as u64);
             write_str(": icmp_seq=");
             write_dec(seq as u64);
@@ -351,6 +370,20 @@ pub extern "C" fn _start() -> ! {
     }
 
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }

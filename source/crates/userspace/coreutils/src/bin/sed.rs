@@ -2,11 +2,142 @@
 //!
 //! Stream editor for filtering and transforming text.
 
+#![no_std]
+#![no_main]
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
+
 use core::ffi::CStr;
-use libsys::error::Errno;
-use libsys::{open, close, read, write};
-use libsys::fcntl::OFlag;
 use log::info;
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::{vec::Vec, string::String, format};
+use alloc::string::ToString;
+
+use common::message::callnr;
+use common::{Endpoint, RawMessage};
+
+const VFS: Endpoint = Endpoint::new(0x14);
+const TTY: Endpoint = Endpoint::new(0x32);
+
+const O_RDONLY: u32 = 0;
+
+fn write_byte(b: u8) {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(0x0004);
+    m.set_u32(4, 1);
+    m.set_u32(8, 1);
+    m.set_u32(12, 0);
+    m.write_bytes(16, &[b]);
+    let _ = libsys::ipc::sendrec(TTY, &mut m);
+}
+
+fn write_str(s: &str) {
+    for byte in s.bytes() {
+        write_byte(byte);
+    }
+}
+
+fn write_line(s: &str) {
+    write_str(s);
+    write_byte(b'\n');
+}
+
+fn vfs_open(path: &[u8], flags: u32, mode: u32) -> Result<i32, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_OPEN);
+    let mut buf = [0u8; 48];
+    let n = path.len().min(47);
+    buf[..n].copy_from_slice(&path[..n]);
+    m.write_bytes(0, &buf);
+    m.set_u32(48, flags);
+    m.set_u32(52, mode);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let r = m.get_u32(4) as i32;
+    if r < 0 { Err(r) } else { Ok(r) }
+}
+
+fn vfs_close(fd: i32) -> Result<(), i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_CLOSE);
+    m.set_u32(4, fd as u32);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+fn vfs_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_READ);
+    m.set_u32(4, fd as u32);
+    m.set_u32(8, buf.len() as u32);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let n = m.get_u32(4) as i32;
+    if n < 0 { Err(n) } else { Ok(n as usize) }
+}
+
+fn vfs_write(fd: i32, data: &[u8]) -> Result<usize, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_WRITE);
+    m.set_u32(4, fd as u32);
+    m.set_u32(8, data.len() as u32);
+    m.write_bytes(12, data);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let n = m.get_u32(4) as i32;
+    if n < 0 { Err(n) } else { Ok(n as usize) }
+}
+
+fn exit(code: i32) -> ! {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::PM_EXIT);
+    m.set_u32(4, code as u32);
+    let _ = libsys::ipc::sendrec(Endpoint::new(0x12), &mut m);
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
 
 const MAX_PATTERN: usize = 4096;
 const MAX_BUFFER: usize = 8192;
@@ -134,12 +265,22 @@ impl SedState {
         self.pattern_space = line.to_vec();
         self.line_num += 1;
         
-        for cmd in &mut self.commands {
-            if let Some(ref mut result) = self.execute_command(cmd) {
+        // Take the command list out so `self` can be borrowed mutably inside
+        // the loop (execute_command mutates pattern_space); put it back after.
+        let cmds = core::mem::take(&mut self.commands);
+        let mut out: Option<Vec<u8>> = None;
+        for cmd in &cmds {
+            if let Some(result) = self.execute_command(cmd) {
                 if !result.is_empty() {
-                    return result.clone();
+                    out = Some(result.clone());
+                    break;
                 }
             }
+        }
+        self.commands = cmds;
+        
+        if let Some(r) = out {
+            return r;
         }
         
         // Default: print if no delete
@@ -217,12 +358,12 @@ impl SedState {
     }
     
     /// Read from file
-    fn read_file(&self, _filename: &[u8]) -> Result<Vec<u8>, Errno> {
+    fn read_file(&self, _filename: &[u8]) -> Result<Vec<u8>, i32> {
         Ok(Vec::new())
     }
     
     /// Write to file
-    fn write_file(&self, _filename: &[u8], _data: &[u8]) -> Result<(), Errno> {
+    fn write_file(&self, _filename: &[u8], _data: &[u8]) -> Result<(), i32> {
         Ok(())
     }
 }
@@ -419,14 +560,14 @@ fn process_stream(input_fd: i32, output_fd: i32, state: &mut SedState) {
     let mut byte_buf = [0u8; 1024];
     
     loop {
-        match read(input_fd, &mut byte_buf) {
+        match vfs_read(input_fd, &mut byte_buf) {
             Ok(0) => {
                 // Process last line
                 if !line_buf.is_empty() {
                     let output = state.process_line(&line_buf);
                     if !output.is_empty() {
-                        let _ = write(output_fd, &output);
-                        let _ = write(output_fd, b"\n");
+                        let _ = vfs_write(output_fd, &output);
+                        let _ = vfs_write(output_fd, b"\n");
                     }
                     line_buf.clear();
                 }
@@ -437,8 +578,8 @@ fn process_stream(input_fd: i32, output_fd: i32, state: &mut SedState) {
                     if byte == b'\n' {
                         let output = state.process_line(&line_buf);
                         if !output.is_empty() {
-                            let _ = write(output_fd, &output);
-                            let _ = write(output_fd, b"\n");
+                            let _ = vfs_write(output_fd, &output);
+                            let _ = vfs_write(output_fd, b"\n");
                         }
                         line_buf.clear();
                     } else {
@@ -453,13 +594,13 @@ fn process_stream(input_fd: i32, output_fd: i32, state: &mut SedState) {
 
 /// Show usage information
 fn show_usage() {
-    println!("sed: usage: sed [OPTIONS] [SCRIPT] [FILE]...");
-    println!("");
-    println!("Options:");
-    println!("  -n, --quiet        Suppress automatic printing");
-    println!("  -e SCRIPT          Add SCRIPT to commands");
-    println!("  -i                 Edit files in place");
-    println!("  -e EXPRESSION      Add EXPRESSION to commands");
+    write_line("sed: usage: sed [OPTIONS] [SCRIPT] [FILE]...");
+    write_line("");
+    write_line("Options:");
+    write_line("  -n, --quiet        Suppress automatic printing");
+    write_line("  -e SCRIPT          Add SCRIPT to commands");
+    write_line("  -i                 Edit files in place");
+    write_line("  -e EXPRESSION      Add EXPRESSION to commands");
 }
 
 /// Parse arguments
@@ -523,7 +664,7 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
     
     if commands.is_empty() {
         show_usage();
-        unsafe { libc::exit(1) };
+        exit(1);
     }
     
     let mut state = SedState::new();
@@ -539,8 +680,8 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
             let input_fd = if file == b"-" {
                 0 // stdin
             } else {
-                match open(file.as_ptr() as usize, OFlag::O_RDONLY, 0) {
-                    Ok(fd) => fd as i32,
+                match vfs_open(&file, O_RDONLY, 0) {
+                    Ok(fd) => fd,
                     Err(_) => continue,
                 }
             };
@@ -548,10 +689,10 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
             process_stream(input_fd, output_fd, &mut state);
             
             if input_fd != 0 {
-                let _ = close(input_fd);
+                let _ = vfs_close(input_fd);
             }
         }
     }
     
-    unsafe { libc::exit(0) }
+    exit(0)
 }

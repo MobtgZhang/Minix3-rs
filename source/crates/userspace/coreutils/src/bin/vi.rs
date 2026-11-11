@@ -8,7 +8,21 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -134,6 +148,21 @@ fn write_str(s: &str) {
 fn write_line(s: &str) {
     write_str(s);
     write_byte(b'\n');
+}
+
+fn write_dec(mut n: u64) {
+    if n == 0 {
+        write_byte(b'0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    while n > 0 {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    write_str(core::str::from_utf8(&digits[i..]).unwrap_or(""));
 }
 
 fn read_byte() -> u8 {
@@ -421,7 +450,9 @@ fn run_editor(filename: Option<&str>) {
                 }
             }
             "w" | "write" => {
-                let name = core::str::from_utf8(&editor.filename.unwrap_or(&[0u8; 64])).unwrap_or("a.txt");
+                let default_name = [0u8; 64];
+                let fname = editor.filename.unwrap_or(default_name);
+                let name = core::str::from_utf8(&fname).unwrap_or("a.txt");
                 if save_file(name.trim_end_matches('\0'), &mut editor) {
                     write_line("File saved.");
                 } else {
@@ -429,7 +460,9 @@ fn run_editor(filename: Option<&str>) {
                 }
             }
             "wq" | "x" => {
-                let name = core::str::from_utf8(&editor.filename.unwrap_or(&[0u8; 64])).unwrap_or("a.txt");
+                let default_name = [0u8; 64];
+                let fname = editor.filename.unwrap_or(default_name);
+                let name = core::str::from_utf8(&fname).unwrap_or("a.txt");
                 if save_file(name.trim_end_matches('\0'), &mut editor) {
                     write_line("File saved.");
                 }
@@ -492,6 +525,20 @@ pub extern "C" fn _start() -> ! {
     run_editor(filename);
 
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }

@@ -2,11 +2,118 @@
 //!
 //! Build and execute command lines from standard input.
 
+#![no_std]
+#![no_main]
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
+
 use core::ffi::CStr;
-use libsys::error::Errno;
-use libsys::{close, read, write, fork, execve, waitpid};
-use libsys::SYS_OPEN;
 use log::info;
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::{vec::Vec, string::String, format};
+
+use common::message::callnr;
+use common::{Endpoint, RawMessage};
+
+const TTY: Endpoint = Endpoint::new(0x32);
+
+fn write_byte(b: u8) {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(0x0004);
+    m.set_u32(4, 1);
+    m.set_u32(8, 1);
+    m.set_u32(12, 0);
+    m.write_bytes(16, &[b]);
+    let _ = libsys::ipc::sendrec(TTY, &mut m);
+}
+
+fn write_str(s: &str) {
+    for byte in s.bytes() {
+        write_byte(byte);
+    }
+}
+
+fn write_line(s: &str) {
+    write_str(s);
+    write_byte(b'\n');
+}
+
+fn write_dec(mut n: u64) {
+    if n == 0 {
+        write_byte(b'0');
+        return;
+    }
+    let mut buf = [0u8; 24];
+    let mut i = 0;
+    while n > 0 {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        write_byte(buf[i]);
+    }
+}
+
+/// Read from stdin (fd 0) via VFS_READ.
+fn vfs_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_READ);
+    m.set_u32(4, fd as u32);
+    m.set_u32(8, buf.len() as u32);
+    if libsys::ipc::sendrec(Endpoint::new(0x14), &mut m).is_err() {
+        return Err(-5);
+    }
+    let n = m.get_u32(4) as i32;
+    if n < 0 { Err(n) } else { Ok(n as usize) }
+}
+
+fn exit(code: i32) -> ! {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::PM_EXIT);
+    m.set_u32(4, code as u32);
+    let _ = libsys::ipc::sendrec(Endpoint::new(0x12), &mut m);
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
 
 const MAX_ARGS: usize = 256;
 const MAX_LINE: usize = 4096;
@@ -117,12 +224,12 @@ fn execute_command(args: &[Vec<u8>]) -> i32 {
     }
     
     // For now, just print what would be executed
-    print!("xargs: executing: ");
+    write_str("xargs: executing: ");
     for arg in args {
         let s = unsafe { core::str::from_utf8_unchecked(arg) };
-        print!("{} ", s);
+        write_str(&format!("{} ", s));
     }
-    println!();
+    write_line("");
     
     // In a full implementation, this would:
     // 1. Fork a child process
@@ -147,11 +254,13 @@ fn run_xargs(
     let mut buf = [0u8; 1024];
     
     loop {
-        let len = match read(fd, &mut buf) {
+        let len = match vfs_read(fd, &mut buf) {
             Ok(l) => l,
-            Err(Errno::EBADF) => break, // stdin not available
+            Err(_) => break, // stdin not available
             Err(e) => {
-                eprintln!("xargs: read error: {:?}", e);
+                write_str("xargs: read error: ");
+                write_dec(e as u64);
+                write_byte(b'\n');
                 return 1;
             }
         };
@@ -219,17 +328,17 @@ fn run_xargs(
 
 /// Show usage information
 fn show_usage() {
-    println!("xargs: usage: xargs [options] [command [initial-arguments]]");
-    println!("");
-    println!("Options:");
-    println!("  -n N         Use at most N arguments per command");
-    println!("  -s N         Use at most N characters per command line");
-    println!("  -e EOF       Set EOF string");
-    println!("  -p           Prompt before execution");
-    println!("  -t           Print commands to stderr");
-    println!("  -x           Exit if command line exceeds maximum");
-    println!("  -0           Input items are separated by null character");
-    println!("  -r           Don't run command if input is empty");
+    write_line("xargs: usage: xargs [options] [command [initial-arguments]]");
+    write_line("");
+    write_line("Options:");
+    write_line("  -n N         Use at most N arguments per command");
+    write_line("  -s N         Use at most N characters per command line");
+    write_line("  -e EOF       Set EOF string");
+    write_line("  -p           Prompt before execution");
+    write_line("  -t           Print commands to stderr");
+    write_line("  -x           Exit if command line exceeds maximum");
+    write_line("  -0           Input items are separated by null character");
+    write_line("  -r           Don't run command if input is empty");
 }
 
 /// Parse arguments
@@ -330,5 +439,5 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
     
     let exit_code = run_xargs(&options, &initial_args);
     
-    unsafe { libc::exit(exit_code) }
+    exit(exit_code)
 }

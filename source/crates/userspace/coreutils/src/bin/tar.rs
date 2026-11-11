@@ -2,12 +2,189 @@
 //!
 //! Archive utility for creating and extracting tar archives.
 
+#![no_std]
+#![no_main]
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
+
 use core::ffi::CStr;
-use libsys::error::Errno;
-use libsys::{open, close, read, write};
-use libsys::fcntl::OFlag;
-use libsys::stat::Stat;
 use log::{error, info};
+
+extern crate alloc;
+// Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
+extern crate ucoreutils;
+use alloc::{vec::Vec, string::String, format};
+
+use common::message::callnr;
+use common::{Endpoint, RawMessage};
+
+const VFS: Endpoint = Endpoint::new(0x14);
+const TTY: Endpoint = Endpoint::new(0x32);
+
+const O_RDONLY: u32 = 0;
+const O_WRONLY: u32 = 1;
+const O_CREAT: u32 = 0o100;
+const O_TRUNC: u32 = 0o200;
+
+fn write_byte(b: u8) {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(0x0004);
+    m.set_u32(4, 1);
+    m.set_u32(8, 1);
+    m.set_u32(12, 0);
+    m.write_bytes(16, &[b]);
+    let _ = libsys::ipc::sendrec(TTY, &mut m);
+}
+
+fn write_str(s: &str) {
+    for byte in s.bytes() {
+        write_byte(byte);
+    }
+}
+
+fn write_line(s: &str) {
+    write_str(s);
+    write_byte(b'\n');
+}
+
+fn write_dec(mut n: u64) {
+    if n == 0 {
+        write_byte(b'0');
+        return;
+    }
+    let mut buf = [0u8; 24];
+    let mut i = 0;
+    while n > 0 {
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        i += 1;
+    }
+    while i > 0 {
+        i -= 1;
+        write_byte(buf[i]);
+    }
+}
+
+fn vfs_open(path: &[u8], flags: u32, mode: u32) -> Result<i32, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_OPEN);
+    let mut buf = [0u8; 48];
+    let n = path.len().min(47);
+    buf[..n].copy_from_slice(&path[..n]);
+    m.write_bytes(0, &buf);
+    m.set_u32(48, flags);
+    m.set_u32(52, mode);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let r = m.get_u32(4) as i32;
+    if r < 0 { Err(r) } else { Ok(r) }
+}
+
+fn vfs_close(fd: i32) -> Result<(), i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_CLOSE);
+    m.set_u32(4, fd as u32);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+fn vfs_read(fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_READ);
+    m.set_u32(4, fd as u32);
+    m.set_u32(8, buf.len() as u32);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let n = m.get_u32(4) as i32;
+    if n < 0 { Err(n) } else { Ok(n as usize) }
+}
+
+fn vfs_write(fd: i32, data: &[u8]) -> Result<usize, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_WRITE);
+    m.set_u32(4, fd as u32);
+    m.set_u32(8, data.len() as u32);
+    m.write_bytes(12, data);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let n = m.get_u32(4) as i32;
+    if n < 0 { Err(n) } else { Ok(n as usize) }
+}
+
+/// File metadata as returned by VFS_STAT.
+#[derive(Debug, Default)]
+struct FileStat {
+    st_mode: u32,
+    st_size: u64,
+    st_mtime: u64,
+}
+
+/// Stat a path via VFS_STAT. msg[4] = path pointer, msg[8] = stat buffer
+/// pointer (unused by the stub).
+fn get_stat(path: &[u8]) -> Result<FileStat, i32> {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::VFS_STAT);
+    m.set_u32(4, path.as_ptr() as u32);
+    m.set_u32(8, 0);
+    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
+        return Err(-5);
+    }
+    let r = m.get_u32(4) as i32;
+    if r < 0 { return Err(r); }
+    Ok(FileStat {
+        st_mode: m.get_u32(12),
+        st_size: m.get_u64(32),
+        st_mtime: m.get_u64(64),
+    })
+}
+
+fn exit(code: i32) -> ! {
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(callnr::PM_EXIT);
+    m.set_u32(4, code as u32);
+    let _ = libsys::ipc::sendrec(Endpoint::new(0x12), &mut m);
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
 
 /// tar operation mode
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,7 +299,7 @@ impl TarHeader {
             checksum: [0; 8],
             link_indicator: 0,
             link_name: [0; 100],
-            magic: *b"ustar",
+            magic: *b"ustar\0",
             version: *b"00",
             uname: [0; 32],
             gname: [0; 32],
@@ -182,6 +359,18 @@ impl TarHeader {
         let s = format!("{:07o}", mode);
         let len = s.len().min(7);
         self.mode[..len].copy_from_slice(s.as_bytes());
+    }
+
+    /// Get owner uid (octal ASCII field)
+    pub fn get_uid(&self) -> u32 {
+        let s = unsafe { core::str::from_utf8_unchecked(&self.uid) };
+        u32::from_str_radix(s.trim_end_matches(['\0', ' ']).trim_start(), 8).unwrap_or(0)
+    }
+
+    /// Get group gid (octal ASCII field)
+    pub fn get_gid(&self) -> u32 {
+        let s = unsafe { core::str::from_utf8_unchecked(&self.gid) };
+        u32::from_str_radix(s.trim_end_matches(['\0', ' ']).trim_start(), 8).unwrap_or(0)
     }
     
     /// Get link indicator
@@ -256,10 +445,10 @@ fn tar_create(options: &TarOptions, files: &[Vec<u8>]) -> i32 {
     // Open archive file
     let archive = match &options.archive_file {
         Some(path) => {
-            match open(path.as_ptr() as usize, OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC, 0o644) {
-                Ok(fd) => fd as i32,
+            match vfs_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644) {
+                Ok(fd) => fd,
                 Err(e) => {
-                    error!("tar: cannot open '{}': {:?}", 
+                    error!("tar: cannot open '{}': {}", 
                         unsafe { core::str::from_utf8_unchecked(path) }, e);
                     return 1;
                 }
@@ -276,10 +465,10 @@ fn tar_create(options: &TarOptions, files: &[Vec<u8>]) -> i32 {
     
     // Write end blocks
     let zeros = [0u8; TAR_BLOCK_SIZE * TAR_END_BLOCKS];
-    let _ = write(archive, &zeros);
+    let _ = vfs_write(archive, &zeros);
     
     if archive != 1 {
-        let _ = close(archive);
+        let _ = vfs_close(archive);
     }
     
     exit_code
@@ -310,12 +499,12 @@ fn create_entry(archive: i32, path: &[u8], verbose: bool) -> i32 {
         core::slice::from_raw_parts(&header as *const TarHeader as *const u8, TAR_BLOCK_SIZE)
     };
     
-    if write(archive, header_bytes) < 0 {
+    if vfs_write(archive, header_bytes).is_err() {
         return 1;
     }
     
     if verbose {
-        println!("{}", unsafe { core::str::from_utf8_unchecked(path) });
+        write_line(unsafe { core::str::from_utf8_unchecked(path) });
     }
     
     // Write content if regular file
@@ -323,10 +512,10 @@ fn create_entry(archive: i32, path: &[u8], verbose: bool) -> i32 {
         let mut remaining = stat.st_size as usize;
         let mut buf = [0u8; 8192];
         
-        let fd = match open(path.as_ptr() as usize, OFlag::O_RDONLY, 0) {
-            Ok(f) => f as i32,
+        let fd = match vfs_open(path, O_RDONLY, 0) {
+            Ok(f) => f,
             Err(e) => {
-                error!("tar: cannot open '{}': {:?}", 
+                error!("tar: cannot open '{}': {}", 
                     unsafe { core::str::from_utf8_unchecked(path) }, e);
                 return 1;
             }
@@ -334,26 +523,26 @@ fn create_entry(archive: i32, path: &[u8], verbose: bool) -> i32 {
         
         while remaining > 0 {
             let to_read = remaining.min(buf.len());
-            match read(fd, &mut buf[..to_read]) {
+            match vfs_read(fd, &mut buf[..to_read]) {
                 Ok(n) => {
                     if n == 0 {
                         break;
                     }
-                    let _ = write(archive, &buf[..n]);
+                    let _ = vfs_write(archive, &buf[..n]);
                     remaining -= n;
                 }
                 Err(_) => break,
             }
         }
         
-        let _ = close(fd);
+        let _ = vfs_close(fd);
         
         // Pad to block boundary
         let total_written = stat.st_size as usize;
         let padding = (TAR_BLOCK_SIZE - (total_written % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
         if padding > 0 {
             let zeros = [0u8; TAR_BLOCK_SIZE];
-            let _ = write(archive, &zeros[..padding]);
+            let _ = vfs_write(archive, &zeros[..padding]);
         }
     }
     
@@ -367,10 +556,10 @@ fn tar_extract(options: &TarOptions) -> i32 {
     // Open archive file
     let archive = match &options.archive_file {
         Some(path) => {
-            match open(path.as_ptr() as usize, OFlag::O_RDONLY, 0) {
-                Ok(fd) => fd as i32,
+            match vfs_open(path, O_RDONLY, 0) {
+                Ok(fd) => fd,
                 Err(e) => {
-                    error!("tar: cannot open '{}': {:?}", 
+                    error!("tar: cannot open '{}': {}", 
                         unsafe { core::str::from_utf8_unchecked(path) }, e);
                     return 1;
                 }
@@ -382,7 +571,7 @@ fn tar_extract(options: &TarOptions) -> i32 {
     loop {
         // Read header
         let mut header_buf = [0u8; TAR_BLOCK_SIZE];
-        let len = match read(archive, &mut header_buf) {
+        let len = match vfs_read(archive, &mut header_buf) {
             Ok(l) => l,
             Err(_) => break,
         };
@@ -411,7 +600,7 @@ fn tar_extract(options: &TarOptions) -> i32 {
         let size = header.get_size();
         
         if options.verbose {
-            println!("{}", unsafe { core::str::from_utf8_unchecked(name) });
+            write_line(unsafe { core::str::from_utf8_unchecked(name) });
         }
         
         // Extract based on type
@@ -434,7 +623,7 @@ fn tar_extract(options: &TarOptions) -> i32 {
     }
     
     if archive != 0 {
-        let _ = close(archive);
+        let _ = vfs_close(archive);
     }
     
     exit_code
@@ -446,10 +635,10 @@ fn extract_file(archive: i32, path: &[u8], size: u64) -> i32 {
     // create_parent_dirs(path);
     
     // Open destination file
-    let fd = match open(path.as_ptr() as usize, OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_TRUNC, 0o644) {
-        Ok(f) => f as i32,
+    let fd = match vfs_open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o644) {
+        Ok(f) => f,
         Err(e) => {
-            error!("tar: cannot create '{}': {:?}", 
+            error!("tar: cannot create '{}': {}", 
                 unsafe { core::str::from_utf8_unchecked(path) }, e);
             return 1;
         }
@@ -460,26 +649,26 @@ fn extract_file(archive: i32, path: &[u8], size: u64) -> i32 {
     
     while remaining > 0 {
         let to_read = remaining.min(buf.len());
-        match read(archive, &mut buf[..to_read]) {
+        match vfs_read(archive, &mut buf[..to_read]) {
             Ok(n) => {
                 if n == 0 {
                     break;
                 }
-                let _ = write(fd, &buf[..n]);
+                let _ = vfs_write(fd, &buf[..n]);
                 remaining -= n;
             }
             Err(_) => break,
         }
     }
     
-    let _ = close(fd);
+    let _ = vfs_close(fd);
     
     // Skip padding
     let total_read = size as usize;
     let padding = (TAR_BLOCK_SIZE - (total_read % TAR_BLOCK_SIZE)) % TAR_BLOCK_SIZE;
     if padding > 0 {
         let mut zeros = [0u8; TAR_BLOCK_SIZE];
-        let _ = read(archive, &mut zeros[..padding]);
+        let _ = vfs_read(archive, &mut zeros[..padding]);
     }
     
     0
@@ -490,10 +679,10 @@ fn tar_list(options: &TarOptions) -> i32 {
     // Open archive file
     let archive = match &options.archive_file {
         Some(path) => {
-            match open(path.as_ptr() as usize, OFlag::O_RDONLY, 0) {
-                Ok(fd) => fd as i32,
+            match vfs_open(path, O_RDONLY, 0) {
+                Ok(fd) => fd,
                 Err(e) => {
-                    error!("tar: cannot open '{}': {:?}", 
+                    error!("tar: cannot open '{}': {}", 
                         unsafe { core::str::from_utf8_unchecked(path) }, e);
                     return 1;
                 }
@@ -505,7 +694,7 @@ fn tar_list(options: &TarOptions) -> i32 {
     loop {
         // Read header
         let mut header_buf = [0u8; TAR_BLOCK_SIZE];
-        let len = match read(archive, &mut header_buf) {
+        let len = match vfs_read(archive, &mut header_buf) {
             Ok(l) => l,
             Err(_) => break,
         };
@@ -528,13 +717,13 @@ fn tar_list(options: &TarOptions) -> i32 {
         let link_type = header.get_link_type();
         
         if options.verbose {
-            print!("{:o} {} {} ", header.get_mode(), header.get_uid(), header.get_gid());
-            print!("{:>11} ", size);
+            write_str(&format!("{:o} {} {} ", header.get_mode(), header.get_uid(), header.get_gid()));
+            write_str(&format!("{:>11} ", size));
             // Print date
-            print!("- ");
+            write_str("- ");
         }
         
-        println!("{}", unsafe { core::str::from_utf8_unchecked(name) });
+        write_line(unsafe { core::str::from_utf8_unchecked(name) });
         
         // Skip file content
         let blocks = ((size as usize + TAR_BLOCK_SIZE - 1) / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
@@ -542,41 +731,31 @@ fn tar_list(options: &TarOptions) -> i32 {
         let mut remaining = blocks;
         
         while remaining > 0 {
-            let to_skip = remaining.min(buf.len());
-            let _ = read(archive, &mut skip[..to_skip]);
+            let to_skip = remaining.min(skip.len());
+            let _ = vfs_read(archive, &mut skip[..to_skip]);
             remaining -= to_skip;
         }
     }
     
     if archive != 0 {
-        let _ = close(archive);
+        let _ = vfs_close(archive);
     }
     
     0
 }
 
-/// Get file statistics
-fn get_stat(path: &[u8]) -> Result<Stat, Errno> {
-    // Simplified - would call fstatat in real implementation
-    let mut stat = Stat::zeroed();
-    stat.st_mode = 0o100644;
-    stat.st_size = 0;
-    stat.st_mtime = 0;
-    Ok(stat)
-}
-
 /// Show usage information
 fn show_usage() {
-    println!("tar: usage: tar [OPTION...] [FILE]...");
-    println!("");
-    println!("Options:");
-    println!("  -c, --create       Create a new archive");
-    println!("  -x, --extract      Extract files from archive");
-    println!("  -t, --list         List archive contents");
-    println!("  -r, --append       Append files to archive");
-    println!("  -v, --verbose      Verbosely list files");
-    println!("  -f, --file=ARCHIVE Use archive file");
-    println!("  -z, --gzip         Filter through gzip");
+    write_line("tar: usage: tar [OPTION...] [FILE]...");
+    write_line("");
+    write_line("Options:");
+    write_line("  -c, --create       Create a new archive");
+    write_line("  -x, --extract      Extract files from archive");
+    write_line("  -t, --list         List archive contents");
+    write_line("  -r, --append       Append files to archive");
+    write_line("  -v, --verbose      Verbosely list files");
+    write_line("  -f, --file=ARCHIVE Use archive file");
+    write_line("  -z, --gzip         Filter through gzip");
 }
 
 /// Parse arguments
@@ -660,5 +839,5 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
         }
     };
     
-    unsafe { libc::exit(exit_code) }
+    exit(exit_code)
 }

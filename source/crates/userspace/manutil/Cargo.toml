@@ -10,11 +10,11 @@ path = "src/main.rs"
 
 [[bin]]
 name = "apropos"
-path = "src/main.rs"
+path = "src/bin/apropos/main.rs"
 
 [[bin]]
 name = "whatis"
-path = "src/main.rs"
+path = "src/bin/whatis/main.rs"
 
 [dependencies]
 common = { workspace = true }
