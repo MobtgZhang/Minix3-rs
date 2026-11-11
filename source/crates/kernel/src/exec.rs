@@ -140,13 +140,8 @@ impl ExecError {
 /// ELF magic number
 const ELFMAG: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 
-/// ELF class: 32-bit / 64-bit
-const ELFCLASS32: u8 = 1;
+/// ELF class: 64-bit
 const ELFCLASS64: u8 = 2;
-
-/// ELF program header types
-const PT_NULL: u32 = 0;
-const PT_LOAD: u32 = 1;
 
 /// Parse ELF header from file data
 pub fn parse_elf_header(data: &[u8]) -> Option<ElfHeaderInfo> {
@@ -416,6 +411,42 @@ pub fn do_exec(
     // 5. Update the process's context to jump to the new entry point
 
     Ok(info)
+}
+
+// ============================================================================
+// User address space layout
+// ============================================================================
+//
+// The kernel runs on the UEFI identity map, which occupies PML4 entry 0
+// (everything below 512 GiB). User space therefore lives in PML4 entry 16
+// (base 0x800_0000_0000) so a per-process PML4 can share the kernel's
+// entry-0 subtree without user mappings ever colliding with it.
+
+/// Top of the 256 KiB user stack.
+#[cfg(target_arch = "x86_64")]
+pub const USER_STACK_TOP: u64 = 0x87F_FFFF_F000;
+
+#[cfg(target_arch = "aarch64")]
+pub const USER_STACK_TOP: u64 = 0x7FFF_F000; // 1 page below end of 1GiB RAM window (0x80000000)
+
+#[cfg(target_arch = "riscv64")]
+pub const USER_STACK_TOP: u64 = 0x7FFF_F000;
+
+#[cfg(target_arch = "loongarch64")]
+pub const USER_STACK_TOP: u64 = 0x7FFF_F000;
+
+/// Initial program break: page-aligned end of the loaded segments plus a
+/// 64 KiB scratch region.
+pub fn layout_brk(data: &[u8], ehdr: &ElfHeaderInfo) -> u64 {
+    let mut load_end = 0u64;
+    for i in 0..ehdr.phnum {
+        if let Some(seg) = parse_program_segment(data, ehdr, i) {
+            if seg.is_loadable() && seg.aligned_end() > load_end {
+                load_end = seg.aligned_end();
+            }
+        }
+    }
+    load_end + 0x1_0000
 }
 
 // ============================================================================

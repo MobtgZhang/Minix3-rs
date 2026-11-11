@@ -5,7 +5,7 @@
 //! higher-half kernels), and every user process shares the same linear
 //! range. A future iteration adds proper fork-time address space cloning.
 
-#![no_std]
+
 
 /// Top of the user address space. On 64-bit ISAs this is 0x7FFF_FFFF_F000;
 /// on i386 the canonical top is 0xC000_0000 - 0x1000.

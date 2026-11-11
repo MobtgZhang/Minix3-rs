@@ -7,11 +7,10 @@
 //! - Stack growth
 //! - Heap expansion
 
-#![no_std]
+
 
 use crate::mm::pmap::{
-    self, PteFlags, PAGE_SIZE, lookup_page, map_region, unmap_region,
-    update_flags_region, flush_tlb,
+    PteFlags, PAGE_SIZE, lookup_page, map_region, unmap_region, flush_tlb,
 };
 
 /// Page fault error code (x86_64 format)
@@ -117,7 +116,7 @@ pub fn handle_pagefault(pt_root: usize, fault_addr: usize, error_code: usize) ->
             }
 
             // Page is present but write access on non-writable page
-            if fault.error.write && !result.flags.writable {
+            if fault.error.write && !result.flags.is_writable() {
                 // Could be COW that wasn't properly set up
                 return handle_cow_page(pt_root, fault_page, result.flags);
             }
@@ -237,7 +236,7 @@ fn handle_demand_zero(pt_root: usize, vaddr: usize, user_mode: bool) -> PageFaul
 
 /// Handle stack growth on page fault
 pub fn handle_stack_growth(pt_root: usize, fault_addr: usize, error_code: usize) -> PageFaultResult {
-    let fault = PageFault::new(fault_addr, error_code);
+    let _fault = PageFault::new(fault_addr, error_code);
 
     // Get current stack base
     let stack_base = crate::mm::vmspace::VmSpace::get_stack_base();
@@ -247,7 +246,7 @@ pub fn handle_stack_growth(pt_root: usize, fault_addr: usize, error_code: usize)
     let fault_page = fault_addr & !0xFFF;
 
     // Allow growth if fault is within reasonable distance below stack top
-    let guard_page_size = PAGE_SIZE * 4; // 4 guard pages
+    let _guard_page_size = PAGE_SIZE * 4; // 4 guard pages
     let max_growth = 8 * 1024 * 1024; // 8 MB max stack
 
     if fault_page >= stack_base && fault_page <= stack_top && fault_page < stack_top - max_growth {

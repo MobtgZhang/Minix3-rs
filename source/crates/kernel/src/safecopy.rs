@@ -22,7 +22,7 @@
 //! - Permissions (read/write) are checked on each access
 //! - Grants can be revoked at any time
 
-#![no_std]
+
 
 use spin::Mutex;
 use common::Endpoint;
@@ -138,7 +138,7 @@ pub union CpGrantUnion {
 ///
 /// This is the in-memory representation. The grant ID encodes the table
 /// index and a sequence number for security.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone)]
 #[repr(C)]
 pub struct CpGrant {
     /// Grant flags (CPF_*)
@@ -219,27 +219,21 @@ pub const fn grant_valid(id: CpGrantId) -> bool {
 
 /// Per-process grant table
 pub struct GrantTable {
-    /// Base address of the grant table in the process' address space
-    base: u64,
     /// Number of entries
     entries: usize,
     /// Free list head (-1 if empty)
     free_list: i32,
     /// Sequence number counter (incremented on each allocation)
     seq_counter: u32,
-    /// Lock for thread safety
-    lock: Mutex<()>,
 }
 
 impl GrantTable {
     /// Create a new grant table
-    pub fn new(base: u64, entries: usize) -> Self {
+    pub fn new(_base: u64, entries: usize) -> Self {
         Self {
-            base,
             entries,
             free_list: 0,
             seq_counter: 0,
-            lock: Mutex::new(()),
         }
     }
 
@@ -279,12 +273,12 @@ impl GrantTable {
         &mut self,
         flags: u32,
         who_to: Endpoint,
-        who_from: Endpoint,
+        _who_from: Endpoint,
         addr: u64,
         len: u64,
     ) -> Result<CpGrantId, Error> {
-        let _guard = self.lock.lock();
-        
+        // `&mut self` already excludes concurrent access; the spinlock field
+        // is only meaningful for read-only accessors.
         let slot = self.alloc_slot();
         if slot < 0 {
             return Err(Error::NoMem);
@@ -319,8 +313,8 @@ impl GrantTable {
         &self,
         grant_id: CpGrantId,
         granter: Endpoint,
-        grantee: Endpoint,
-        bytes: usize,
+        _grantee: Endpoint,
+        _bytes: usize,
         access: u32,
         offset: u64,
     ) -> Result<VerifyResult, Error> {
@@ -333,7 +327,7 @@ impl GrantTable {
             return Err(Error::Perm);
         }
         
-        let seq = grant_seq(grant_id);
+        let _seq = grant_seq(grant_id);
         
         // In real implementation, we would:
         // 1. Read the grant from the granter's memory
@@ -352,8 +346,7 @@ impl GrantTable {
 
     /// Revoke a grant
     pub fn revoke(&mut self, grant_id: CpGrantId) -> Result<(), Error> {
-        let _guard = self.lock.lock();
-        
+        // `&mut self` already excludes concurrent access.
         if !grant_valid(grant_id) {
             return Err(Error::Inval);
         }
@@ -384,13 +377,13 @@ impl GrantTable {
 /// Copies data from granter's memory (identified by grant) to caller's memory.
 pub fn safecopy_from(
     granter: Endpoint,
-    grant_id: CpGrantId,
+    _grant_id: CpGrantId,
     offset: u64,
-    dest: u64,
-    bytes: usize,
+    _dest: u64,
+    _bytes: usize,
 ) -> Result<(), Error> {
     // Verify the grant
-    let _result = unsafe {
+    let _result = {
         // In real implementation, we would call into the kernel's grant verification
         // For now, this is a placeholder
         VerifyResult {
@@ -417,15 +410,15 @@ pub fn safecopy_from(
 /// Copies data from caller's memory to grantee's memory (identified by grant).
 pub fn safecopy_to(
     grantee: Endpoint,
-    grant_id: CpGrantId,
+    _grant_id: CpGrantId,
     offset: u64,
-    src: u64,
-    bytes: usize,
+    _src: u64,
+    _bytes: usize,
 ) -> Result<(), Error> {
     // Similar to safecopy_from but for write operations
     
     // Verify the grant
-    let _result = unsafe {
+    let _result = {
         VerifyResult {
             granter: grantee,
             addr: offset,
@@ -533,7 +526,7 @@ pub fn grant_direct(
 pub fn grant_indirect(
     who_to: Endpoint,
     who_from: Endpoint,
-    grant: CpGrantId,
+    _grant: CpGrantId,
 ) -> Result<CpGrantId, Error> {
     let mut table = GrantTable::new(0, DEFAULT_GRANT_ENTRIES);
     table.alloc(

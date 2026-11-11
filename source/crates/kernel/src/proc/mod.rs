@@ -8,7 +8,7 @@
 //! - Process scheduling
 //! - SMP support (per-CPU idle processes)
 
-#![no_std]
+
 
 pub mod pcb;
 pub mod schedule;
@@ -32,6 +32,14 @@ static PROCS: Mutex<[Option<Process>; NR_PROCS]> = Mutex::new([const { None }; N
 /// Acquire the global process table lock.
 pub(crate) fn procs_lock() -> spin::MutexGuard<'static, [Option<Process>; NR_PROCS]> {
     PROCS.lock()
+}
+
+/// Try to acquire the global process table lock without blocking. Returns
+/// `None` when the lock is already held (e.g. from IRQ context nesting on a
+/// lock holder); callers should fall back to the pending flag.
+#[allow(dead_code)]
+pub(crate) fn procs_try_lock() -> Option<spin::MutexGuard<'static, [Option<Process>; NR_PROCS]>> {
+    PROCS.try_lock()
 }
 
 /// Initialize the process table
@@ -90,7 +98,7 @@ pub fn fork(parent_slot: usize) -> Option<ForkResult> {
     let child_slot = (2..NR_PROCS).find(|i| table[*i].is_none())?;
 
     // Allocate a fresh per-process page table with COW setup
-    let parent_pt = crate::mm::pmap::pt_of(parent_slot);
+    let _parent_pt = crate::mm::pmap::pt_of(parent_slot);
     let child_pt = crate::mm::pmap::fork_user_pt(parent_slot);
 
     // Calculate new endpoint

@@ -21,9 +21,10 @@
 //! - lookup_page: Query the physical address for a virtual address
 //! - Page table walking utilities
 
-#![no_std]
+
 
 use spin::Mutex;
+
 
 /// Number of processes supported
 const NR_PROCS: usize = 256;
@@ -35,8 +36,8 @@ static KERNEL_PT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 /// Reference count for shared page frames (COW support)
 /// In a real implementation, this would be a proper reference counting system
 /// Note: Using a simple array for no_std compatibility
-const MAX_TRACKED_FRAMES: usize = 256;
-static mut FRAME_REFS: spin::Mutex<FrameRefArray> = spin::Mutex::new(
+const MAX_TRACKED_FRAMES: usize = 4096;
+static FRAME_REFS: spin::Mutex<FrameRefArray> = spin::Mutex::new(
     FrameRefArray::new()
 );
 
@@ -108,6 +109,16 @@ impl PteFlags {
         self.bits &= !(0x7 << 3);
         self.bits |= (idx & 0x7) << 3;
         self
+    }
+
+    /// Check whether the present bit is set
+    pub fn is_present(&self) -> bool {
+        (self.bits & Self::PRESENT) != 0
+    }
+
+    /// Check whether the writable bit is set
+    pub fn is_writable(&self) -> bool {
+        (self.bits & Self::WRITABLE) != 0
     }
 
     pub fn get_pat_index(&self) -> u64 {
@@ -240,7 +251,14 @@ impl FrameRefArray {
 }
 
 pub fn init() {
-    common::info!("pmap: per-process page tables online (COW enabled)");
+    // Remember the kernel's own PML4 (the UEFI identity map) so the
+    // scheduler can switch back to it and `new_user_pt` can copy the
+    // shared kernel subtree.
+    set_kernel_pt(arch::get_cr3());
+    common::info!(
+        "pmap: per-process page tables online (kernel PML4 = {:#x})",
+        kernel_pt()
+    );
 }
 
 /// Record the page-table root for `pid`. `0` means the kernel half only.
@@ -278,8 +296,8 @@ pub fn kernel_pt() -> u64 {
 }
 
 /// Extract the frame address from a page table entry
-pub fn pte_to_frame(pte: u64) -> usize {
-    (pte & 0x000FFFFFFFFFF000u64) as usize
+pub fn pte_to_frame(pte: usize) -> usize {
+    (pte & 0x000FFFFFFFFFF000usize) as usize
 }
 
 /// Create a PTE from a frame address and flags
@@ -343,136 +361,228 @@ pub fn large_page_align(addr: usize) -> usize {
 
 /// Increment reference count for a frame
 pub fn inc_frame_ref(frame: usize) {
-    unsafe {
-        FRAME_REFS.lock().inc(frame);
-    }
+    FRAME_REFS.lock().inc(frame);
 }
 
 /// Decrement reference count for a frame
 /// Returns true if this was the last reference
 pub fn dec_frame_ref(frame: usize) -> bool {
-    unsafe {
-        FRAME_REFS.lock().dec(frame)
-    }
+    FRAME_REFS.lock().dec(frame)
 }
 
 /// Get reference count for a frame
 pub fn get_frame_ref(frame: usize) -> u32 {
-    unsafe {
-        FRAME_REFS.lock().refcount(frame)
-    }
+    FRAME_REFS.lock().refcount(frame)
 }
 
 /// Allocate a fresh user page-table frame. The frame is zeroed and the
-/// kernel half (top 256 entries) is copied from the active kernel PML4.
+/// kernel subtree is copied from the active kernel PML4:
+///   * entries 256..512 — the upper (canonical kernel) half, and
+///   * entries 0..256   — kernel mappings living in the lower half (the
+///     UEFI identity map occupies entry 0). These entries carry no USER
+///     bit, so ring 3 cannot dereference them; user mappings must only
+///     ever be created in free lower entries (we use entry 16).
 /// Returns the physical address of the new PML4.
 pub fn new_user_pt() -> u64 {
-    // Allocate one frame for the PML4.
-    let frame = crate::mm::alloc_frame().unwrap_or(0);
-    if frame == 0 {
-        return 0;
-    }
-    // Zero it.
-    unsafe {
-        core::ptr::write_bytes(frame as *mut u8, 0, 4096);
-    }
-    // Copy kernel half from the kernel PML4.
-    let kpml4 = kernel_pt();
-    if kpml4 != 0 && frame as u64 != kpml4 {
-        unsafe {
-            let src = (kpml4 as *const u8).add(256 * 8);
-            let dst = (frame as *mut u8).add(256 * 8);
-            core::ptr::copy_nonoverlapping(src, dst, 256 * 8);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Allocate one frame for the PML4.
+        let frame = crate::mm::alloc_frame().unwrap_or(0);
+        if frame == 0 {
+            return 0;
         }
+        // Zero it.
+        unsafe {
+            core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        }
+        // Copy the shared kernel subtree from the kernel PML4.
+        let kpml4 = kernel_pt();
+        if kpml4 != 0 && frame as u64 != kpml4 {
+            unsafe {
+                let src = kpml4 as *const u64;
+                let dst = frame as *mut u64;
+                for i in 0..512 {
+                    // Lower half: only copy entries the kernel owns and that
+                    // are not USER-accessible (shared, read-only to ring 3).
+                    // Upper half: copy everything (canonical kernel half).
+                    if i < 256 {
+                        let e = *src.add(i);
+                        if e != 0 && (e & PteFlags::USER) == 0 {
+                            *dst.add(i) = e;
+                        }
+                    } else {
+                        *dst.add(i) = *src.add(i);
+                    }
+                }
+            }
+        }
+        frame as u64
     }
-    frame as u64
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // Non-x86 architectures: share the kernel page table root.
+        // User segments are mapped into the same address space; kernel
+        // mappings in the upper half remain protected by the architecture's
+        // privilege bits (AP/XN etc.). This is sufficient for initial
+        // ring-3 bring-up; a proper per-process page table can be added
+        // later.
+        kernel_pt()
+    }
 }
 
 /// Copy the user half of a parent PML4 (entries 0..256) into a freshly
-/// allocated child PML4. The kernel half is shared.
-/// For COW: we mark all writable user pages as read-only in both
-/// parent and child, and share the underlying frames.
+/// allocated child PML4 with full copy-on-write semantics:
+///   * every intermediate level gets its own copy of the table pages;
+///   * every writable leaf page is marked read-only in *both* parent and
+///     child and its frame reference count is incremented;
+///   * read-only leaves are shared as-is (ref counted).
 ///
 /// Returns the physical address of the new child's PML4.
-pub fn fork_user_pt(parent_slot: usize) -> u64 {
-    let parent_pt = pt_of(parent_slot);
-    let child = new_user_pt();
+pub fn fork_user_pt(_parent_slot: usize) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let parent_slot = _parent_slot;
+        let parent_pt = pt_of(parent_slot);
+        let child = new_user_pt();
 
-    if child == 0 || parent_pt == 0 {
-        return child;
+        if child == 0 || parent_pt == 0 {
+            return child;
+        }
+
+        unsafe {
+            // COW-copy the user half of the PML4 (entries 0..256).
+            if !cow_copy_level(parent_pt as usize, child as usize, 3) {
+                drop_user_pt_tables(child);
+                return 0;
+            }
+        }
+
+        common::info!(
+            "pmap: forked page table for slot {} (child={:#x})",
+            parent_slot,
+            child
+        );
+        child
     }
-
-    // Copy user half of page table
-    // In a full implementation, we would walk the page table and:
-    // 1. Mark all writable pages as COW (read-only)
-    // 2. Share the underlying frames
-    // 3. Increment reference counts
-    unsafe {
-        let src = (parent_pt as *const u8);
-        let dst = (child as *mut u8);
-        core::ptr::copy_nonoverlapping(src, dst, 256 * 8);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // Non-x86: share the kernel page table; no user mappings to COW.
+        new_user_pt()
     }
-
-    // Walk the page table to set up COW for writable pages
-    // This is a simplified version - real implementation would recurse through all levels
-    setup_cow_for_pt(parent_pt as usize, child as usize);
-
-    common::info!("pmap: forked page table for slot {} (child={:#x})", parent_slot, child);
-    child
 }
 
-/// Set up COW mappings for a forked page table
-/// This marks writable pages as read-only and shares the frames
-fn setup_cow_for_pt(pt_parent: usize, pt_child: usize) {
-    // Walk through page directory entries (PDEs) for user space (0-256)
-    for pde_idx in 0..256 {
-        let pde_ptr = unsafe { (pt_parent as *const u64).add(pde_idx) };
-        let pde = unsafe { *pde_ptr };
+/// Recursively copy one page-table level from `src` to `dst`.
+/// `level`: 3 = PML4, 2 = PDPT, 1 = PD, 0 = PT. At the PML4 level only the
+/// user half (entries 0..256) is walked. Returns false on OOM (dst is then
+/// partially built and must be dropped by the caller).
+///
+/// # Safety
+/// Both addresses must be physical table frames (identity map) and `dst`
+/// must not be shared with any other address space.
+#[allow(dead_code)]
+unsafe fn cow_copy_level(src: usize, dst: usize, level: usize) -> bool {
+    let range = if level == 3 { 256 } else { 512 };
+    for i in 0..range {
+        let src_e = unsafe { *(src as *const u64).add(i) };
+        if !pte_present(src_e) {
+            continue;
+        }
 
-        // Check if PDE is present and points to a page table
-        if pte_present(pde) && !pte_huge(pde) {
-            // This PDE points to a page table, get its physical address
-            let pt_frame = pte_to_frame(pde);
-            let child_pt_frame = pt_frame; // In COW, we share the page table too
+        if level == 3 && (src_e & PteFlags::USER) == 0 {
+            // Kernel-owned PML4 entry (the UEFI identity map and any other
+            // shared kernel mapping): `new_user_pt()` already copied it
+            // verbatim into the child. Recursing here would COW-mark the
+            // kernel's own identity-map leaves read-only in the *shared*
+            // subtree, faulting every later kernel memory write.
+            continue;
+        }
 
-            // Map the page table in our address space for iteration
-            // (In real implementation, we'd use a temporary mapping)
-            let _parent_pt_virt = pt_frame;
-            let _child_pt_virt = child_pt_frame;
-
-            // Walk through page table entries (PTEs) in this page table
-            for pte_idx in 0..512 {
-                let pte_offset = pte_idx * 8;
-                let pte_ptr = unsafe { (pt_frame as *const u8).add(pte_offset) as *const u64 };
-                let parent_pte = unsafe { *pte_ptr };
-
-                if pte_present(parent_pte) {
-                    // Check if it's writable
-                    if pte_writable(parent_pte) {
-                        let frame = pte_to_frame(parent_pte);
-
-                        // Make both parent and child entries read-only for COW
-                        let ro_pte = pte_make_ro(parent_pte);
-
-                        // Update parent PTE to read-only
-                        unsafe {
-                            core::ptr::write_volatile(pte_ptr as *mut u64, ro_pte);
-                        }
-
-                        // Set same read-only entry in child's page table
-                        let child_pte_ptr = unsafe {
-                            (child_pt_frame as *const u8).add(pte_offset) as *mut u64
-                        };
-                        unsafe {
-                            core::ptr::write_volatile(child_pte_ptr, ro_pte);
-                        }
-
-                        // Increment frame reference count
-                        inc_frame_ref(frame);
-
-                        common::info!("pmap: COW setup for frame {:#x}", frame);
-                    }
+        if level > 0 && !pte_huge(src_e) {
+            // Intermediate entry: allocate a child table and recurse.
+            let src_child = pte_to_frame(src_e as usize);
+            let dst_child = match crate::mm::alloc_frame() {
+                Some(f) => f,
+                None => return false,
+            };
+            unsafe {
+                core::ptr::write_bytes(dst_child as *mut u8, 0, 4096);
+            }
+            if !unsafe { cow_copy_level(src_child, dst_child, level - 1) } {
+                // Free the table we just allocated.
+                crate::mm::dealloc_frame(dst_child);
+                return false;
+            }
+            // Child entry inherits the parent's flags (present, user, ...).
+            let flags = src_e & 0xFFF;
+            unsafe {
+                core::ptr::write_volatile(
+                    (dst as *mut u64).add(i),
+                    (dst_child as u64) | flags,
+                );
+            }
+        } else {
+            // Leaf entry (page or huge page): share the frame.
+            let frame = pte_to_frame(src_e as usize);
+            let mut entry = src_e;
+            if pte_writable(src_e) {
+                // COW: read-only in both address spaces.
+                entry = pte_make_ro(src_e);
+                unsafe {
+                    core::ptr::write_volatile((src as *mut u64).add(i), entry);
                 }
+            }
+            unsafe {
+                core::ptr::write_volatile((dst as *mut u64).add(i), entry);
+            }
+            inc_frame_ref(frame);
+        }
+    }
+    true
+}
+
+/// Free an entire user page table tree (all four levels, entries 0..256 of
+/// the PML4): decrements data-frame references and frees every intermediate
+/// table frame. Used by execve (replace the old image) and exit.
+///
+/// # Safety
+/// `pt` must be a user PML4 no other process shares, and the current CR3
+/// must not be `pt` (or the TLB must be flushed afterwards).
+pub unsafe fn drop_user_pt_tables(pt: u64) {
+    if pt == 0 || pt == kernel_pt() {
+        return;
+    }
+    unsafe {
+        free_level(pt as usize, 3);
+        crate::mm::dealloc_frame(pt as usize);
+    }
+    // Flush the TLB if we just destroyed the active address space.
+    if arch::get_cr3() == pt {
+        arch::write_page_table_root(arch::get_cr3());
+    }
+}
+
+/// Recursively free one level of a page-table tree (user half only).
+/// At the PML4 level, entries without the USER bit belong to the kernel
+/// subtree that `new_user_pt()` copied verbatim (the UEFI identity map and
+/// other shared kernel mappings) — they must never be freed here.
+unsafe fn free_level(table: usize, level: usize) {
+    let range = if level == 3 { 256 } else { 512 };
+    for i in 0..range {
+        let e = unsafe { *(table as *const u64).add(i) };
+        if !pte_present(e) {
+            continue;
+        }
+        if level == 3 && (e & PteFlags::USER) == 0 {
+            continue;
+        }
+        let frame = pte_to_frame(e as usize);
+        if level > 0 && !pte_huge(e) {
+            unsafe { free_level(frame, level - 1) };
+            crate::mm::dealloc_frame(frame);
+        } else {
+            // Leaf: drop the shared reference; free when the last one.
+            if dec_frame_ref(frame) {
+                crate::mm::dealloc_frame(frame);
             }
         }
     }
@@ -486,7 +596,6 @@ fn pte_huge(pte: u64) -> bool {
 /// Handle a COW page fault - allocate a new frame and copy page contents
 /// Returns true if the fault was handled, false if error or needs VMREQUEST
 pub fn handle_cow_fault(vaddr: usize, pt_root: usize) -> Result<bool, CowFaultAction> {
-    common::info!("pmap: COW fault at vaddr={:#x}, pt_root={:#x}", vaddr, pt_root);
 
     // 1. Walk the page table to find the faulting PTE
     let vaddr_page = vaddr & !0xFFF;
@@ -498,7 +607,7 @@ pub fn handle_cow_fault(vaddr: usize, pt_root: usize) -> Result<bool, CowFaultAc
     let pt_idx = (vaddr_page >> 12) & 0x1FF;
 
     // Read PML4 entry
-    let pml4_ptr = (pt_root as *const u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *const u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     if !pte_present(pml4_entry) {
@@ -507,8 +616,8 @@ pub fn handle_cow_fault(vaddr: usize, pt_root: usize) -> Result<bool, CowFaultAc
     }
 
     // Read PDPT entry
-    let pdpt = pte_to_frame(pml4_entry);
-    let pdpt_ptr = (pdpt as *const u64).add(pdpt_idx);
+    let pdpt = pte_to_frame(pml4_entry as usize);
+    let pdpt_ptr = unsafe { (pdpt as *const u64).add(pdpt_idx) };
     let pdpt_entry = unsafe { *pdpt_ptr };
 
     if !pte_present(pdpt_entry) {
@@ -517,8 +626,8 @@ pub fn handle_cow_fault(vaddr: usize, pt_root: usize) -> Result<bool, CowFaultAc
     }
 
     // Read PD entry
-    let pd = pte_to_frame(pdpt_entry);
-    let pd_ptr = (pd as *const u64).add(pd_idx);
+    let pd = pte_to_frame(pdpt_entry as usize);
+    let pd_ptr = unsafe { (pd as *const u64).add(pd_idx) };
     let pd_entry = unsafe { *pd_ptr };
 
     if !pte_present(pd_entry) {
@@ -533,8 +642,8 @@ pub fn handle_cow_fault(vaddr: usize, pt_root: usize) -> Result<bool, CowFaultAc
     }
 
     // Read PT entry (this should be the COW page)
-    let pt = pte_to_frame(pd_entry);
-    let pt_ptr = (pt as *mut u64).add(pt_idx);
+    let pt = pte_to_frame(pd_entry as usize);
+    let pt_ptr = unsafe { (pt as *mut u64).add(pt_idx) };
     let pt_entry = unsafe { *pt_ptr };
 
     // Verify it's a COW page: present but read-only
@@ -548,48 +657,48 @@ pub fn handle_cow_fault(vaddr: usize, pt_root: usize) -> Result<bool, CowFaultAc
         return Ok(true);
     }
 
-    // 2. Allocate a new frame for this process
-    let new_frame = match crate::mm::alloc_frame() {
-        Some(f) => f,
-        None => {
-            common::info!("pmap: COW fault - no frames available");
-            return Err(CowFaultAction::OutOfMemory);
+    let old_frame = pte_to_frame(pt_entry as usize);
+    let refc = get_frame_ref(old_frame);
+
+    if refc <= 1 {
+        // Sole owner: make the page writable in place.
+        let writable = pt_entry | PteFlags::WRITABLE;
+        unsafe {
+            core::ptr::write_volatile(pt_ptr, writable);
         }
-    };
+    } else {
+        // Shared: allocate a private copy.
+        let new_frame = match crate::mm::alloc_frame() {
+            Some(f) => f,
+            None => {
+                common::info!("pmap: COW fault - no frames available");
+                return Err(CowFaultAction::OutOfMemory);
+            }
+        };
 
-    // 3. Copy the old page contents to the new frame
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            vaddr_page as *const u8,
-            new_frame as *mut u8,
-            4096
-        );
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                vaddr_page as *const u8,
+                new_frame as *mut u8,
+                4096
+            );
+        }
+
+        let old_flags = pt_entry & (PteFlags::ACCESSED | PteFlags::DIRTY | PteFlags::USER);
+        let new_pte = (new_frame as u64) | PteFlags::PRESENT | PteFlags::WRITABLE | old_flags;
+
+        unsafe {
+            core::ptr::write_volatile(pt_ptr, new_pte);
+        }
+        inc_frame_ref(new_frame);
+        if dec_frame_ref(old_frame) {
+            crate::mm::dealloc_frame(old_frame);
+        }
     }
 
-    // 4. Update the PTE to point to the new frame and make it writable
-    let old_flags = pt_entry & (PteFlags::ACCESSED | PteFlags::DIRTY);
-    let new_pte_with_old_flags = (new_frame as u64) | PteFlags::PRESENT | PteFlags::WRITABLE | PteFlags::USER | old_flags;
+    // Flush TLB for this address
+    arch::flush_tlb();
 
-    unsafe {
-        core::ptr::write_volatile(pt_ptr, new_pte_with_old_flags);
-    }
-
-    // 5. Decrement reference count on the old frame
-    let old_frame = pte_to_frame(pt_entry);
-    if dec_frame_ref(old_frame) {
-        common::info!("pmap: COW fault - last reference to old frame {:#x}", old_frame);
-    }
-
-    // 6. Flush TLB for this address
-    unsafe {
-        core::arch::asm!(
-            "invlpg ({0})",
-            in(reg) vaddr_page,
-            options(nostack)
-        );
-    }
-
-    common::info!("pmap: COW fault handled: {:#x} -> {:#x}", old_frame, new_frame);
     Ok(true)
 }
 
@@ -613,14 +722,10 @@ pub enum CowFaultAction {
 /// and sends a VMREQUEST to the VM server.
 pub fn handle_pagefault_with_vmrequest(vaddr: usize, write: bool, slot: usize) {
     use crate::vmrequest::{VmRequestType, suspend};
-    use crate::proc::pcb::State;
 
-    common::info!(
-        "pmap: page fault at {:#x} write={}, slot={}",
-        vaddr,
-        write,
-        slot
-    );
+    // No per-fault print here: the page-fault path is hot (e.g. COW on
+    // every forked page), and console output from fault context risks
+    // deadlocking with interrupt-held locks.
 
     // Set VMREQUEST in the process's PCB
     let mut table = crate::proc::procs_lock();
@@ -658,49 +763,14 @@ pub fn drop_user_pt(pid: usize) {
         return;
     }
 
-    // Walk the page table and decrement reference counts for all frames
-    drop_pt_refs(pt as usize);
+    // Free the whole tree: data frames (ref counted) and every
+    // intermediate table frame.
+    unsafe { drop_user_pt_tables(pt) };
 
     // Clear the slot
     clear_pt(pid);
 
-    // Free the page table frame itself
-    // Note: In a full implementation, we'd walk all page table levels
-    // and free each level's frames
-
     common::info!("pmap: dropped page table for pid {}", pid);
-}
-
-/// Decrement reference counts for all frames in a page table
-fn drop_pt_refs(pt: usize) {
-    // Walk through page directory entries (PDEs) for user space (0-256)
-    for pde_idx in 0..256 {
-        let pde_ptr = unsafe { (pt as *const u64).add(pde_idx) };
-        let pde = unsafe { *pde_ptr };
-
-        // Check if PDE is present and points to a page table
-        if pte_present(pde) && !pte_huge(pde) {
-            // This PDE points to a page table, get its physical address
-            let pt_frame = pte_to_frame(pde);
-
-            // Walk through page table entries (PTEs)
-            for pte_idx in 0..512 {
-                let pte_offset = pte_idx * 8;
-                let pte_ptr = unsafe { (pt_frame as *const u8).add(pte_offset) as *const u64 };
-                let pte = unsafe { *pte_ptr };
-
-                if pte_present(pte) {
-                    let frame = pte_to_frame(pte);
-
-                    // Decrement reference count
-                    if dec_frame_ref(frame) {
-                        // Last reference - in a full implementation, free the frame
-                        common::info!("pmap: last ref to frame {:#x}, would free", frame);
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Copy `len` bytes from a user-space pointer into a kernel buffer.
@@ -781,8 +851,19 @@ pub fn map_region(
 pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFlags) -> Result<(), ()> {
     let (pml4_idx, pdpt_idx, pd_idx, pt_idx) = get_page_indices(vaddr);
 
+    // Flags for *intermediate* levels. The x86 MMU ANDs the permission
+    // bits of every level, so an intermediate entry copied from the first
+    // leaf mapped under it (e.g. a read-only text page) would make every
+    // page below it read-only or non-executable. Intermediate entries must
+    // therefore be maximally permissive: present + writable, never NX,
+    // and USER only when the leaf mapping is user-accessible.
+    let mut mid_flags = PteFlags::new().with_present().with_writable();
+    if (flags.bits & PteFlags::USER) != 0 {
+        mid_flags = mid_flags.with_user();
+    }
+
     // Get PML4 entry
-    let pml4_ptr = (pt_root as *mut u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *mut u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     // Allocate PDPT if needed
@@ -795,7 +876,7 @@ pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFla
                 unsafe {
                     core::ptr::write_bytes(pdpt_virt as *mut u8, 0, PAGE_SIZE);
                 }
-                let new_entry = frame_to_pte(pdpt_virt, flags | PteFlags::new().with_present());
+                let new_entry = frame_to_pte(pdpt_virt, mid_flags);
                 unsafe {
                     core::ptr::write_volatile(pml4_ptr, new_entry as u64);
                 }
@@ -806,7 +887,7 @@ pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFla
     };
 
     // Get PDPT entry
-    let pdpt_ptr = (pdpt as *mut u64).add(pdpt_idx);
+    let pdpt_ptr = unsafe { (pdpt as *mut u64).add(pdpt_idx) };
     let pdpt_entry = unsafe { *pdpt_ptr };
 
     // Allocate PD if needed
@@ -818,7 +899,7 @@ pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFla
                 unsafe {
                     core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE);
                 }
-                let new_entry = frame_to_pte(frame, flags | PteFlags::new().with_present());
+                let new_entry = frame_to_pte(frame, mid_flags);
                 unsafe {
                     core::ptr::write_volatile(pdpt_ptr, new_entry as u64);
                 }
@@ -829,7 +910,7 @@ pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFla
     };
 
     // Get PD entry
-    let pd_ptr = (pd as *mut u64).add(pd_idx);
+    let pd_ptr = unsafe { (pd as *mut u64).add(pd_idx) };
     let pd_entry = unsafe { *pd_ptr };
 
     // Allocate PT if needed
@@ -841,7 +922,7 @@ pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFla
                 unsafe {
                     core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE);
                 }
-                let new_entry = frame_to_pte(frame, flags | PteFlags::new().with_present());
+                let new_entry = frame_to_pte(frame, mid_flags);
                 unsafe {
                     core::ptr::write_volatile(pd_ptr, new_entry as u64);
                 }
@@ -852,20 +933,22 @@ pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFla
     };
 
     // Finally, map the page in the PT
-    let pt_ptr = (pt as *mut u64).add(pt_idx);
+    let pt_ptr = unsafe { (pt as *mut u64).add(pt_idx) };
+    let old_pte = unsafe { core::ptr::read_volatile(pt_ptr) };
+    if pte_present(old_pte) && !pte_huge(old_pte) {
+        let old_frame = pte_to_frame(old_pte as usize);
+        if dec_frame_ref(old_frame) {
+            crate::mm::dealloc_frame(old_frame);
+        }
+    }
     let pte_value = frame_to_pte(paddr, flags | PteFlags::new().with_present());
     unsafe {
         core::ptr::write_volatile(pt_ptr, pte_value as u64);
     }
+    inc_frame_ref(paddr);
 
     // Invalidate TLB for this address
-    unsafe {
-        core::arch::asm!(
-            "invlpg ({0})",
-            in(reg) vaddr,
-            options(nostack)
-        );
-    }
+    arch::flush_tlb();
 
     Ok(())
 }
@@ -901,7 +984,7 @@ pub fn unmap_single_page(pt_root: usize, vaddr: usize) -> bool {
     let (pml4_idx, pdpt_idx, pd_idx, pt_idx) = get_page_indices(vaddr);
 
     // Read PML4 entry
-    let pml4_ptr = (pt_root as *mut u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *mut u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     if !pte_present(pml4_entry) {
@@ -910,7 +993,7 @@ pub fn unmap_single_page(pt_root: usize, vaddr: usize) -> bool {
 
     // Read PDPT entry
     let pdpt = pte_to_frame(pml4_entry as usize);
-    let pdpt_ptr = (pdpt as *mut u64).add(pdpt_idx);
+    let pdpt_ptr = unsafe { (pdpt as *mut u64).add(pdpt_idx) };
     let pdpt_entry = unsafe { *pdpt_ptr };
 
     if !pte_present(pdpt_entry) {
@@ -919,7 +1002,7 @@ pub fn unmap_single_page(pt_root: usize, vaddr: usize) -> bool {
 
     // Read PD entry
     let pd = pte_to_frame(pdpt_entry as usize);
-    let pd_ptr = (pd as *mut u64).add(pd_idx);
+    let pd_ptr = unsafe { (pd as *mut u64).add(pd_idx) };
     let pd_entry = unsafe { *pd_ptr };
 
     if !pte_present(pd_entry) {
@@ -928,26 +1011,24 @@ pub fn unmap_single_page(pt_root: usize, vaddr: usize) -> bool {
 
     // Read PT entry
     let pt = pte_to_frame(pd_entry as usize);
-    let pt_ptr = (pt as *mut u64).add(pt_idx);
+    let pt_ptr = unsafe { (pt as *mut u64).add(pt_idx) };
     let pt_entry = unsafe { *pt_ptr };
 
     if !pte_present(pt_entry) {
         return false;
     }
 
+    let frame = pte_to_frame(pt_entry as usize);
     // Clear the PTE
     unsafe {
         core::ptr::write_volatile(pt_ptr, 0u64);
     }
+    if dec_frame_ref(frame) {
+        crate::mm::dealloc_frame(frame);
+    }
 
     // Invalidate TLB
-    unsafe {
-        core::arch::asm!(
-            "invlpg ({0})",
-            in(reg) vaddr,
-            options(nostack)
-        );
-    }
+    arch::flush_tlb();
 
     true
 }
@@ -976,7 +1057,7 @@ fn update_page_flags(pt_root: usize, vaddr: usize, new_flags: PteFlags) -> Resul
     let (pml4_idx, pdpt_idx, pd_idx, pt_idx) = get_page_indices(vaddr);
 
     // Walk the page table
-    let pml4_ptr = (pt_root as *mut u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *mut u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     if !pte_present(pml4_entry) {
@@ -984,7 +1065,7 @@ fn update_page_flags(pt_root: usize, vaddr: usize, new_flags: PteFlags) -> Resul
     }
 
     let pdpt = pte_to_frame(pml4_entry as usize);
-    let pdpt_ptr = (pdpt as *mut u64).add(pdpt_idx);
+    let pdpt_ptr = unsafe { (pdpt as *mut u64).add(pdpt_idx) };
     let pdpt_entry = unsafe { *pdpt_ptr };
 
     if !pte_present(pdpt_entry) {
@@ -992,7 +1073,7 @@ fn update_page_flags(pt_root: usize, vaddr: usize, new_flags: PteFlags) -> Resul
     }
 
     let pd = pte_to_frame(pdpt_entry as usize);
-    let pd_ptr = (pd as *mut u64).add(pd_idx);
+    let pd_ptr = unsafe { (pd as *mut u64).add(pd_idx) };
     let pd_entry = unsafe { *pd_ptr };
 
     if !pte_present(pd_entry) {
@@ -1000,7 +1081,7 @@ fn update_page_flags(pt_root: usize, vaddr: usize, new_flags: PteFlags) -> Resul
     }
 
     let pt = pte_to_frame(pd_entry as usize);
-    let pt_ptr = (pt as *mut u64).add(pt_idx);
+    let pt_ptr = unsafe { (pt as *mut u64).add(pt_idx) };
     let pt_entry = unsafe { *pt_ptr };
 
     if !pte_present(pt_entry) {
@@ -1017,13 +1098,7 @@ fn update_page_flags(pt_root: usize, vaddr: usize, new_flags: PteFlags) -> Resul
     }
 
     // Invalidate TLB
-    unsafe {
-        core::arch::asm!(
-            "invlpg ({0})",
-            in(reg) vaddr,
-            options(nostack)
-        );
-    }
+    arch::flush_tlb();
 
     Ok(())
 }
@@ -1034,7 +1109,7 @@ pub fn lookup_page(pt_root: usize, vaddr: usize) -> Option<PageLookupResult> {
     let (pml4_idx, pdpt_idx, pd_idx, pt_idx) = get_page_indices(vaddr);
 
     // Read PML4 entry
-    let pml4_ptr = (pt_root as *const u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *const u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     if !pte_present(pml4_entry) {
@@ -1043,7 +1118,7 @@ pub fn lookup_page(pt_root: usize, vaddr: usize) -> Option<PageLookupResult> {
 
     // Read PDPT entry
     let pdpt = pte_to_frame(pml4_entry as usize);
-    let pdpt_ptr = (pdpt as *const u64).add(pdpt_idx);
+    let pdpt_ptr = unsafe { (pdpt as *const u64).add(pdpt_idx) };
     let pdpt_entry = unsafe { *pdpt_ptr };
 
     if !pte_present(pdpt_entry) {
@@ -1063,7 +1138,7 @@ pub fn lookup_page(pt_root: usize, vaddr: usize) -> Option<PageLookupResult> {
 
     // Read PD entry
     let pd = pte_to_frame(pdpt_entry as usize);
-    let pd_ptr = (pd as *const u64).add(pd_idx);
+    let pd_ptr = unsafe { (pd as *const u64).add(pd_idx) };
     let pd_entry = unsafe { *pd_ptr };
 
     if !pte_present(pd_entry) {
@@ -1083,7 +1158,7 @@ pub fn lookup_page(pt_root: usize, vaddr: usize) -> Option<PageLookupResult> {
 
     // Read PT entry
     let pt = pte_to_frame(pd_entry as usize);
-    let pt_ptr = (pt as *const u64).add(pt_idx);
+    let pt_ptr = unsafe { (pt as *const u64).add(pt_idx) };
     let pt_entry = unsafe { *pt_ptr };
 
     if !pte_present(pt_entry) {
@@ -1100,46 +1175,85 @@ pub fn lookup_page(pt_root: usize, vaddr: usize) -> Option<PageLookupResult> {
     })
 }
 
+// ============================================================================
+// User buffer access helpers (copy_from_user / copy_to_user)
+// ============================================================================
+
+/// Resolve the backing frame of a virtual address in a given page table.
+///
+/// Walks the 4-level paging structures rooted at `pt_root` (a physical
+/// address, matching the convention used by `lookup_page`/`map_single_page`)
+/// and returns the physical frame plus the page offset if the mapping is
+/// present. This is the primitive behind `read_physical`/`write_physical`.
+pub fn get_page_frame(pt_root: u64, vaddr: usize) -> Option<usize> {
+    let res = lookup_page(pt_root as usize, vaddr)?;
+    if (res.flags.bits & PteFlags::PRESENT) == 0 {
+        return None;
+    }
+    Some(page_align(res.frame))
+}
+
+/// Copy `buf.len()` bytes from the user virtual address `vaddr` (translated
+/// with the page table rooted at `pt_root`) into the kernel buffer `buf`.
+///
+/// Handles buffers that straddle page boundaries by re-resolving the mapping
+/// for each page. Returns the number of bytes copied, or `Err(())` if any
+/// part of the range is not mapped.
+pub fn read_physical(pt_root: u64, vaddr: usize, buf: &mut [u8]) -> Result<usize, ()> {
+    let mut copied = 0usize;
+    while copied < buf.len() {
+        let cur = vaddr + copied;
+        let frame = get_page_frame(pt_root, cur).ok_or(())?;
+        let off = cur & PAGE_MASK;
+        let chunk = core::cmp::min(PAGE_SIZE - off, buf.len() - copied);
+        unsafe {
+            let src = (frame + off) as *const u8;
+            core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(copied), chunk);
+        }
+        copied += chunk;
+    }
+    Ok(copied)
+}
+
+/// Copy `buf.len()` bytes from the kernel buffer `buf` to the user virtual
+/// address `vaddr` (translated with the page table rooted at `pt_root`).
+///
+/// Returns the number of bytes written, or `Err(())` if the destination is
+/// not fully mapped.
+pub fn write_physical(pt_root: u64, vaddr: usize, buf: &[u8]) -> Result<usize, ()> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let cur = vaddr + written;
+        let frame = get_page_frame(pt_root, cur).ok_or(())?;
+        let off = cur & PAGE_MASK;
+        let chunk = core::cmp::min(PAGE_SIZE - off, buf.len() - written);
+        unsafe {
+            let dst = (frame + off) as *mut u8;
+            core::ptr::copy_nonoverlapping(buf.as_ptr().add(written), dst, chunk);
+        }
+        written += chunk;
+    }
+    Ok(written)
+}
+
 /// Switch to a different page table (update CR3)
 /// Note: This is architecture-specific and typically called from assembly
 pub fn switch_page_table(root: usize) {
-    unsafe {
-        core::arch::asm!(
-            "mov {0}, cr3",
-            "mov cr3, {0}",
-            in(reg) root,
-            options(nostack, preserves_flags)
-        );
-    }
+    arch::write_page_table_root(root as u64);
 }
 
-/// Flush TLB for a specific address
-pub fn flush_tlb(vaddr: usize) {
-    unsafe {
-        core::arch::asm!(
-            "invlpg ({0})",
-            in(reg) vaddr,
-            options(nostack)
-        );
-    }
+/// Flush TLB for a specific address.
+///
+/// The generic `arch::flush_tlb()` flushes the whole TLB; per-address
+/// invalidation is ISA-specific and not exposed by every architecture.
+pub fn flush_tlb(_vaddr: usize) {
+    arch::flush_tlb();
 }
 
 /// Flush entire TLB
 pub fn flush_tlb_all() {
-    // Writing to CR3 flushes the TLB
-    unsafe {
-        let cr3: usize;
-        core::arch::asm!(
-            "mov {0}, cr3",
-            out(reg) cr3,
-            options(nostack)
-        );
-        core::arch::asm!(
-            "mov cr3, {0}",
-            in(reg) cr3,
-            options(nostack)
-        );
-    }
+    // A whole-TLB flush is ISA-specific and lives in the `arch` crate.
+    arch::flush_tlb();
 }
 
 /// Result of walking a page table
@@ -1157,7 +1271,7 @@ pub fn walk_page_table(pt_root: usize, vaddr: usize) -> Option<PageTableWalker> 
     let (pml4_idx, pdpt_idx, pd_idx, pt_idx) = get_page_indices(vaddr);
 
     // Read PML4 entry
-    let pml4_ptr = (pt_root as *const u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *const u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     if !pte_present(pml4_entry) {
@@ -1166,7 +1280,7 @@ pub fn walk_page_table(pt_root: usize, vaddr: usize) -> Option<PageTableWalker> 
     let pdpt_phys = pte_to_frame(pml4_entry as usize);
 
     // Read PDPT entry
-    let pdpt_ptr = (pdpt_phys as *const u64).add(pdpt_idx);
+    let pdpt_ptr = unsafe { (pdpt_phys as *const u64).add(pdpt_idx) };
     let pdpt_entry = unsafe { *pdpt_ptr };
 
     if !pte_present(pdpt_entry) {
@@ -1175,7 +1289,7 @@ pub fn walk_page_table(pt_root: usize, vaddr: usize) -> Option<PageTableWalker> 
     let pd_phys = pte_to_frame(pdpt_entry as usize);
 
     // Read PD entry
-    let pd_ptr = (pd_phys as *const u64).add(pd_idx);
+    let pd_ptr = unsafe { (pd_phys as *const u64).add(pd_idx) };
     let pd_entry = unsafe { *pd_ptr };
 
     if !pte_present(pd_entry) {
@@ -1184,7 +1298,7 @@ pub fn walk_page_table(pt_root: usize, vaddr: usize) -> Option<PageTableWalker> 
     let pt_phys = pte_to_frame(pd_entry as usize);
 
     // Read PT entry
-    let pt_ptr = (pt_phys as *const u64).add(pt_idx);
+    let pt_ptr = unsafe { (pt_phys as *const u64).add(pt_idx) };
     let pt_entry = unsafe { *pt_ptr };
 
     Some(PageTableWalker {
@@ -1373,10 +1487,10 @@ pub fn map_large_page(
         return Err(());
     }
 
-    let (pml4_idx, pdpt_idx, pd_idx, _) = get_page_indices(vaddr);
+    let (pml4_idx, pdpt_idx, _pd_idx, _) = get_page_indices(vaddr);
 
     // Get or create PML4 entry
-    let pml4_ptr = (pt_root as *mut u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *mut u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     let pdpt = if pte_present(pml4_entry) {
@@ -1395,7 +1509,7 @@ pub fn map_large_page(
     };
 
     // Get or create PD entry
-    let pdpt_ptr = (pdpt as *mut u64).add(pdpt_idx);
+    let pdpt_ptr = unsafe { (pdpt as *mut u64).add(pdpt_idx) };
     let pd_entry = unsafe { *pdpt_ptr };
 
     if pte_present(pd_entry) && !pte_is_large(pd_entry) {
@@ -1424,13 +1538,7 @@ pub fn map_large_page(
     }
 
     // Invalidate TLB
-    unsafe {
-        core::arch::asm!(
-            "invlpg ({0})",
-            in(reg) vaddr,
-            options(nostack)
-        );
-    }
+    arch::flush_tlb();
 
     common::debug!(
         "pmap: large page mapped vaddr={:#x} paddr={:#x}",
@@ -1467,10 +1575,10 @@ pub fn map_huge_page(
         return Err(());
     }
 
-    let (pml4_idx, pdpt_idx, _, _) = get_page_indices(vaddr);
+    let (pml4_idx, _pdpt_idx, _, _) = get_page_indices(vaddr);
 
     // Get or create PML4 entry
-    let pml4_ptr = (pt_root as *mut u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *mut u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     if pte_present(pml4_entry) && !pte_is_large(pml4_entry) {
@@ -1492,13 +1600,7 @@ pub fn map_huge_page(
     }
 
     // Invalidate TLB
-    unsafe {
-        core::arch::asm!(
-            "invlpg ({0})",
-            in(reg) vaddr,
-            options(nostack)
-        );
-    }
+    arch::flush_tlb();
 
     common::debug!(
         "pmap: huge page mapped vaddr={:#x} paddr={:#x}",
@@ -1531,9 +1633,9 @@ pub fn pte_page_size(pte: u64) -> usize {
 
 /// Unmap a large page (2MB) from the page table
 pub fn unmap_large_page(pt_root: usize, vaddr: usize) -> bool {
-    let (pml4_idx, pdpt_idx, pd_idx, _) = get_page_indices(vaddr);
+    let (pml4_idx, pdpt_idx, _pd_idx, _) = get_page_indices(vaddr);
 
-    let pml4_ptr = (pt_root as *const u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *const u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     if !pte_present(pml4_entry) {
@@ -1541,7 +1643,7 @@ pub fn unmap_large_page(pt_root: usize, vaddr: usize) -> bool {
     }
 
     let pdpt = pte_to_frame(pml4_entry as usize);
-    let pdpt_ptr = (pdpt as *mut u64).add(pdpt_idx);
+    let pdpt_ptr = unsafe { (pdpt as *mut u64).add(pdpt_idx) };
     let pd_entry = unsafe { *pdpt_ptr };
 
     if !pte_present(pd_entry) || !pte_is_large(pd_entry) {
@@ -1554,13 +1656,7 @@ pub fn unmap_large_page(pt_root: usize, vaddr: usize) -> bool {
     }
 
     // Invalidate TLB
-    unsafe {
-        core::arch::asm!(
-            "invlpg ({0})",
-            in(reg) vaddr,
-            options(nostack)
-        );
-    }
+    arch::flush_tlb();
 
     true
 }
@@ -1569,7 +1665,7 @@ pub fn unmap_large_page(pt_root: usize, vaddr: usize) -> bool {
 pub fn unmap_huge_page(pt_root: usize, vaddr: usize) -> bool {
     let (pml4_idx, _, _, _) = get_page_indices(vaddr);
 
-    let pml4_ptr = (pt_root as *mut u64).add(pml4_idx);
+    let pml4_ptr = unsafe { (pt_root as *mut u64).add(pml4_idx) };
     let pml4_entry = unsafe { *pml4_ptr };
 
     if !pte_present(pml4_entry) || !pte_is_huge(pml4_entry) {
@@ -1582,13 +1678,7 @@ pub fn unmap_huge_page(pt_root: usize, vaddr: usize) -> bool {
     }
 
     // Invalidate TLB
-    unsafe {
-        core::arch::asm!(
-            "invlpg ({0})",
-            in(reg) vaddr,
-            options(nostack)
-        );
-    }
+    arch::flush_tlb();
 
     true
 }

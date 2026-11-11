@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 arch = { workspace = true }
 common = { workspace = true }
-ipc = { workspace = true }
 page_table_multiarch = { workspace = true }
 page_table_entry = { workspace = true }
 memory_addr = { workspace = true }
@@ -16,11 +15,19 @@ bitflags = { workspace = true }
 cfg-if = { workspace = true }
 bitmap-allocator = { workspace = true }
 linked_list_allocator = { workspace = true }
+fontlib = { workspace = true }
 smoltcp = { workspace = true, optional = true }
 
 [features]
 default = []
 smp = []
+cfs = []
+kgdb = []
+kdb = []
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"

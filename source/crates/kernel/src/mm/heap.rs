@@ -15,14 +15,19 @@ static mut HEAP_MEM: HeapMem = HeapMem([0; HEAP_SIZE]);
 pub fn init() {
     HEAP.call_once(|| unsafe {
         let h = LockedHeap::empty();
-        h.lock().init(HEAP_MEM.0.as_mut_ptr(), HEAP_SIZE);
+        h.lock().init((&raw mut HEAP_MEM.0).cast::<u8>(), HEAP_SIZE);
         h
     });
     common::info!("heap: {} KiB online", HEAP_SIZE / 1024);
 }
 
 #[global_allocator]
-static ALLOCATOR: LockedHeap = LockedHeap::empty();
+static ALLOCATOR: HeapBootstrap = HeapBootstrap;
+
+/// The registered `GlobalAlloc`. It routes to the `LockedHeap` in
+/// `HEAP` once `init()` has run; before that it fails cleanly instead
+/// of operating on an uninitialized allocator.
+struct HeapBootstrap;
 
 unsafe impl core::alloc::GlobalAlloc for HeapBootstrap {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
@@ -39,5 +44,3 @@ unsafe impl core::alloc::GlobalAlloc for HeapBootstrap {
         }
     }
 }
-
-struct HeapBootstrap;

@@ -9,8 +9,9 @@
 //! Shared memory allows multiple processes to share memory regions
 //! for efficient inter-process communication.
 
-#![no_std]
 
+
+use alloc::vec::Vec;
 use spin::Mutex;
 
 /// Maximum number of shared memory segments
@@ -77,7 +78,6 @@ static SHM_TABLE: Mutex<Option<ShmTable>> = Mutex::new(None);
 struct ShmTable {
     segments: [Option<SharedMemory>; MAX_SHM_SEGMENTS],
     next_id: i32,
-    total_pages: usize,
 }
 
 impl ShmTable {
@@ -85,7 +85,6 @@ impl ShmTable {
         Self {
             segments: [const { None }; MAX_SHM_SEGMENTS],
             next_id: 0,
-            total_pages: 0,
         }
     }
 
@@ -248,7 +247,7 @@ pub fn shmat(shmid: i32, shmaddr: *mut u8, shmflg: i32) -> Result<*mut u8, i32> 
     };
 
     // Check permissions
-    let readonly = (shmflg & 0x1000) != 0; // SHM_RDONLY
+    let _readonly = (shmflg & 0x1000) != 0; // SHM_RDONLY
 
     common::info!("shm: attaching segment {} at {:#x}", shmid, attach_addr);
 
@@ -354,7 +353,7 @@ fn find_free_shm_addr(page_count: usize) -> Result<usize, i32> {
     // Would search user address space for a gap
     // For now, return a fixed range
     let base = 0x70000000;
-    let size = page_count * 4096;
+    let _size = page_count * 4096;
 
     // In real implementation, would check against existing mappings
     // and VMAs

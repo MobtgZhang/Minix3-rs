@@ -28,7 +28,7 @@
 //! kfree(ptr);
 //! ```
 
-#![no_std]
+
 
 use spin::Mutex;
 
@@ -63,6 +63,7 @@ struct SlabPageHeader {
 
 /// Slab cache statistics
 #[derive(Debug, Default)]
+#[derive(Clone, Copy)]
 pub struct SlabStats {
     pub name: &'static str,
     pub object_size: usize,
@@ -127,8 +128,7 @@ impl SlabCache {
         // Object area starts after metadata
         let object_offset = aligned_metadata;
 
-        let mut stats = SlabStats::new(name, object_size);
-        stats.objects_per_slab = objects_per_slab;
+        let stats = SlabStats::new(name, object_size);
 
         Self {
             name,
@@ -208,9 +208,9 @@ impl SlabCache {
 
         // Add to free list
         let old_head = self.get_slab_next(slab);
-        self.set_slab_free_ptr(slab, ptr);
-        self.set_slab_prev_free(ptr, 0);
-        self.set_slab_next_free(ptr, old_head);
+        self.set_slab_free_ptr(slab, ptr as usize);
+        self.set_slab_prev_free(ptr as usize, 0);
+        self.set_slab_next_free(ptr as usize, old_head);
         if old_head != 0 {
             self.set_slab_prev_free(old_head, ptr as usize);
         }
@@ -340,13 +340,8 @@ impl SlabCache {
         unsafe { *ptr = next; }
     }
 
-    fn get_slab_prev_free(&self, obj: usize) -> usize {
-        let ptr = (obj as *const usize).add(1);
-        unsafe { *ptr }
-    }
-
     fn set_slab_prev_free(&self, obj: usize, prev: usize) {
-        let ptr = (obj as *mut usize).add(1);
+        let ptr = unsafe { (obj as *mut usize).add(1) };
         unsafe { *ptr = prev; }
     }
 
@@ -393,8 +388,7 @@ impl SlabCache {
 // ============================================================================
 
 /// Global slab caches for common sizes
-static KMALLOC_CACHES: Mutex<Option<[SlabCache; NUM_SIZE_CLASSES]>> =
-    Mutex::new(None);
+static KMALLOC_CACHES: spin::Once<[SlabCache; NUM_SIZE_CLASSES]> = spin::Once::new();
 
 /// Size class thresholds
 const SIZE_CLASSES: &[usize] = &[
@@ -404,23 +398,25 @@ const SIZE_CLASSES: &[usize] = &[
 
 /// Initialize the slab allocator
 pub fn init() {
-    let mut caches = [core::mem::MaybeUninit::<SlabCache>::uninit(); NUM_SIZE_CLASSES];
+    let mut caches: [core::mem::MaybeUninit<SlabCache>; NUM_SIZE_CLASSES] =
+        core::array::from_fn(|_| core::mem::MaybeUninit::uninit());
 
     for (i, &size) in SIZE_CLASSES.iter().enumerate() {
         caches[i].write(SlabCache::new(concat!("kmalloc-", stringify!(size)), size));
     }
 
-    *KMALLOC_CACHES.lock() = Some(unsafe {
-        core::mem::transmute(caches)
-    });
+    // SAFETY: every element of `caches` has just been initialised and
+    // `MaybeUninit<T>` is guaranteed to have the layout of `T`.
+    let caches: [SlabCache; NUM_SIZE_CLASSES] = unsafe { core::mem::transmute(caches) };
+
+    KMALLOC_CACHES.call_once(|| caches);
 
     common::info!("slab: initialized {} size classes", NUM_SIZE_CLASSES);
 }
 
 /// Find the appropriate cache for a given size
 fn find_cache(size: usize) -> Option<&'static SlabCache> {
-    let caches = KMALLOC_CACHES.lock();
-    let caches = caches.as_ref()?;
+    let caches = KMALLOC_CACHES.get()?;
 
     for cache in caches.iter() {
         if cache.object_size >= size {
@@ -469,8 +465,7 @@ pub fn kfree(ptr: *mut u8) {
         return;
     }
 
-    let caches = KMALLOC_CACHES.lock();
-    if let Some(caches) = caches.as_ref() {
+    if let Some(caches) = KMALLOC_CACHES.get() {
         for cache in caches.iter() {
             // Try each cache - in practice we'd need metadata to know which cache
             // For simplicity, we use the address to determine the cache

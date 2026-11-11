@@ -5,11 +5,12 @@
 //! - Reserved page pool for emergency allocations
 //! - Memory statistics tracking
 
-#![no_std]
+
 
 use bitmap_allocator::BitAlloc;
 use spin::Once;
 
+use alloc::vec::Vec;
 use crate::boot::BootInfo;
 use common::consts::PAGE_SIZE;
 
@@ -24,7 +25,7 @@ static ALLOC: Once<spin::Mutex<bitmap_allocator::BitAlloc1M>> = Once::new();
 static mut MEM_STATS: MemStats = MemStats::new();
 
 /// Reserved page pool for emergency allocations (like page faults)
-static mut RESERVED_POOL: Option<ReservedPool> = None;
+static RESERVED_POOL: spin::Once<ReservedPool> = spin::Once::new();
 
 /// Memory statistics structure
 #[derive(Debug, Default)]
@@ -109,66 +110,82 @@ impl ReservedPool {
 
 /// Internal allocation without reserved pool fallback (used by reserved pool itself)
 fn alloc_frame_internal() -> Option<usize> {
-    let g = ALLOC.get()?.lock();
+    let mut g = ALLOC.get()?.lock();
     let page = g.alloc()?;
     Some(page * FRAME_SIZE)
 }
 
 pub fn init(boot_info: &BootInfo, reserved_count: usize) {
     let mut alloc = bitmap_allocator::BitAlloc1M::default();
-    let mut total = 0u64;
-    let mut usable = 0u64;
+    let mut total_bytes = 0u64;
+    let mut usable_bytes = 0u64;
+    let mut usable_frames = 0usize;
+
+    // Regions that must never be handed out to the kernel allocator:
+    // the loaded kernel image, the bootloader scratch pool (kernel ELF +
+    // initrd), the BootInfo page, and the graphical framebuffer.
+    let fb_start = boot_info.fb.addr;
+    let fb_end = fb_start + boot_info.fb.height as u64 * boot_info.fb.pitch as u64;
+    let reserved: [(u64, u64); 5] = [
+        (boot_info.kernel_load_start, boot_info.kernel_load_end),
+        (boot_info.boot_pool_start, boot_info.boot_pool_end),
+        (boot_info.bootinfo_start, boot_info.bootinfo_end),
+        (boot_info.initrd_addr, boot_info.initrd_addr + boot_info.initrd_size),
+        (fb_start, fb_end),
+    ];
+
+    let is_reserved = |addr: u64| -> bool {
+        reserved.iter().any(|&(s, e)| s < e && addr >= s && addr < e)
+    };
 
     for entry in &boot_info.memory_map[..boot_info.memory_map_len] {
         let start = entry.phys_start;
         let count = entry.page_count;
-        total += count;
+        let bytes = count * (FRAME_SIZE as u64);
+        total_bytes += bytes;
         if matches!(entry.mem_type, 1 | 2 | 7 | 9) {
-            // Treat the bottom 1 MiB and the kernel's own region as reserved.
-            let end = start + count * (FRAME_SIZE as u64);
-            if end <= (1u64 << 20) {
-                continue;
-            }
-            let s = start.max(0x100000);
+            let end = start + bytes;
+            // Never expose the low 1 MiB (firmware/legacy) to the allocator.
+            let s = start.max(1u64 << 20);
             if s >= end {
                 continue;
             }
-            let page_count = (end - s) / (FRAME_SIZE as u64);
             let first = (s / (FRAME_SIZE as u64)) as usize;
-            let last = first + page_count as usize;
+            let last = first + ((end - s) / (FRAME_SIZE as u64)) as usize;
             for p in first..last {
+                let addr = (p as u64) * (FRAME_SIZE as u64);
+                if is_reserved(addr) {
+                    continue;
+                }
                 alloc.dealloc(p);
+                usable_frames += 1;
+                usable_bytes += FRAME_SIZE as u64;
             }
-            usable += page_count * (FRAME_SIZE as u64);
         }
     }
 
-    // Count usable frames
-    let usable_frames = alloc.count_ones() as usize;
+    common::info!("phys: {} MiB usable, {} MiB total", usable_bytes >> 20, total_bytes >> 20);
 
-    common::info!("phys: {} MiB usable, {} MiB total", usable >> 20, total >> 20);
-
-    // Update statistics
     unsafe {
-        MEM_STATS.total_frames = (total as usize / FRAME_SIZE).min(MAX_FRAMES);
+        MEM_STATS.total_frames = ((total_bytes / FRAME_SIZE as u64) as usize).min(MAX_FRAMES);
         MEM_STATS.usable_frames = usable_frames;
         MEM_STATS.reserved_frames = reserved_count;
     }
 
     ALLOC.call_once(|| spin::Mutex::new(alloc));
 
-    // Initialize reserved pool
     let pool = ReservedPool::new(reserved_count);
     pool.fill();
-    unsafe {
-        RESERVED_POOL = Some(pool);
-    }
+    RESERVED_POOL.call_once(|| pool);
 
     common::info!("phys: reserved pool initialized with {} frames", reserved_count);
 }
 
 pub fn alloc() -> Option<usize> {
-    let mut g = ALLOC.get().expect("phys not initialised").lock();
+    // Graceful before init: the arch page-table code probes the handler
+    // during `arch::init()`, which runs before `phys::init()`. Returning
+    // None keeps that probe harmless (matching the old weak-default).
+    let mut g = ALLOC.get()?.lock();
     let page = g.alloc()?;
     unsafe {
         MEM_STATS.used_frames += 1;
@@ -179,23 +196,23 @@ pub fn alloc() -> Option<usize> {
 /// Allocate a frame from the reserved pool
 /// This is used when normal allocation fails (e.g., during page fault handling)
 pub fn alloc_from_reserved() -> Option<usize> {
-    unsafe {
-        if let Some(ref pool) = RESERVED_POOL {
-            let frame = pool.allocate();
-            if frame.is_some() {
+    if let Some(pool) = RESERVED_POOL.get() {
+        let frame = pool.allocate();
+        if frame.is_some() {
+            unsafe {
                 MEM_STATS.used_frames += 1;
             }
-            return frame;
         }
+        return frame;
     }
     None
 }
 
 /// Return a frame to the reserved pool
 pub fn free_to_reserved(addr: usize) {
-    unsafe {
-        if let Some(ref pool) = RESERVED_POOL {
-            pool.free(addr);
+    if let Some(pool) = RESERVED_POOL.get() {
+        pool.free(addr);
+        unsafe {
             MEM_STATS.used_frames = MEM_STATS.used_frames.saturating_sub(1);
         }
     }
@@ -231,12 +248,12 @@ pub fn free_count() -> usize {
 
 /// Get the number of reserved frames
 pub fn reserved_count() -> usize {
-    unsafe { RESERVED_POOL.as_ref().map_or(0, |p| p.capacity()) }
+    RESERVED_POOL.get().map_or(0, |p| p.capacity())
 }
 
 /// Get the number of available reserved frames
 pub fn reserved_available() -> usize {
-    unsafe { RESERVED_POOL.as_ref().map_or(0, |p| p.available()) }
+    RESERVED_POOL.get().map_or(0, |p| p.available())
 }
 
 /// Get total memory in bytes
@@ -261,8 +278,8 @@ pub fn stats() -> MemStatsSnapshot {
         usable_frames: unsafe { MEM_STATS.usable_frames },
         used_frames: unsafe { MEM_STATS.used_frames },
         free_frames: unsafe { MEM_STATS.usable_frames - MEM_STATS.used_frames },
-        reserved_total: unsafe { RESERVED_POOL.as_ref().map_or(0, |p| p.capacity()) },
-        reserved_available: unsafe { RESERVED_POOL.as_ref().map_or(0, |p| p.available()) },
+        reserved_total: RESERVED_POOL.get().map_or(0, |p| p.capacity()),
+        reserved_available: RESERVED_POOL.get().map_or(0, |p| p.available()),
         total_bytes: unsafe { MEM_STATS.total_frames * FRAME_SIZE },
         used_bytes: unsafe { MEM_STATS.used_frames * FRAME_SIZE },
         free_bytes: unsafe { (MEM_STATS.usable_frames - MEM_STATS.used_frames) * FRAME_SIZE },

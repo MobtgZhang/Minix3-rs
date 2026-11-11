@@ -12,13 +12,14 @@
 //! - IPI-based preemption
 //! - CPU affinity support
 
-#![no_std]
+
 
 use spin::Mutex;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::proc::{pcb, pcb::Process, pcb::State};
+#[cfg(feature = "smp")]
 use crate::smp;
+use crate::proc::{pcb, pcb::Process, pcb::State};
 
 // CFS functions are re-exported from proc::cfs via proc/mod.rs
 // Use: crate::proc::cfs::enqueue, crate::proc::cfs::dequeue, etc.
@@ -37,16 +38,104 @@ static CURR: AtomicUsize = AtomicUsize::new(0);
 static CPU_CURRENT: [AtomicUsize; MAX_SCHED_CPUS] = 
     [const { AtomicUsize::new(0) }; MAX_SCHED_CPUS];
 
-/// Per-CPU next process index (index by CPU ID)
-static CPU_NEXT: [Mutex<usize>; MAX_SCHED_CPUS] = 
-    [const { Mutex::new(2) }; MAX_SCHED_CPUS];
-
 /// Per-CPU scheduler active flag
 static CPU_ACTIVE: [AtomicUsize; MAX_SCHED_CPUS] = 
     [const { AtomicUsize::new(0) }; MAX_SCHED_CPUS];
 
-/// Yield the current process and pick the next one to run using CFS.
+/// The idle task body (runs in slot 0 when nothing else is ready): enable
+/// interrupts and park until the next tick, then try to find work again.
+extern "C" fn idle_main() -> ! {
+    loop {
+        arch::idle();
+        schedule();
+    }
+}
+
+/// Seed slot 0 with the idle task. Must be called once before the first
+/// `schedule()`: the scheduler parks on slot 0 whenever nothing is ready.
+fn seed_idle() {
+    const IDLE_STACK_SIZE: usize = 16 * 1024;
+    // Aligned static stack for the idle task (its address is stable).
+    #[repr(C, align(16))]
+    struct IdleStack([u8; IDLE_STACK_SIZE]);
+    static IDLE_STACK: IdleStack = IdleStack([0; IDLE_STACK_SIZE]);
+
+    let base = &IDLE_STACK as *const IdleStack as *const u8 as u64;
+    let top = (base + IDLE_STACK_SIZE as u64) & !0xF_u64;
+
+    let mut table = super::procs_lock();
+    if table[0].is_none() {
+        // No idle process yet (slot 0 is normally created by proc::init).
+        table[0] = Some(super::pcb::Process::new_idle());
+    }
+    let idle = table[0].as_mut().unwrap();
+    idle.state = State::Ready;
+    idle.kstack = base as usize;
+    idle.kstack_top = top;
+    arch::set_kernel_context(&mut idle.context, idle_main as extern "C" fn() -> ! as u64, top);
+}
+
+/// Yield the current process and pick the next one to run.
+///
+/// Reentrancy is handled with interrupts disabled rather than a global
+/// flag: `schedule_inner` "returns" only after this stack is resumed
+/// (possibly much later), so a global busy-flag would wrongly block every
+/// other context from scheduling while this process is parked. Instead we
+/// disable interrupts for the duration; `was_enabled` lives on this
+/// process's kernel stack and is restored when it comes back.
 pub fn schedule() {
+    // Deliver any pending console wakeups before picking.
+    crate::usys::wake_console_waiter();
+
+    let was_enabled = arch::disable_irqs();
+    schedule_inner(false);
+    arch::restore_irqs(was_enabled);
+}
+
+/// Like [`schedule`], but never lets the current process keep the CPU when
+/// it is no longer runnable (exit / execve / block). Used by paths that
+/// must not return to the caller's old context.
+pub fn schedule_force() {
+    let was_enabled = arch::disable_irqs();
+    schedule_inner(true);
+    arch::restore_irqs(was_enabled);
+}
+
+/// Switch straight into a freshly seeded user context (the execve success
+/// path). The current kernel call chain is abandoned: the outgoing register
+/// state is saved into a scratch context that is never resumed, so the
+/// seeded context survives the switch and the process re-enters ring 3 at
+/// its new image. Going through `schedule_force()` cannot work — its
+/// switch-out would overwrite the seeded context with a resume-here rip,
+/// and the process would return into the dead execve call chain.
+///
+/// CR3, the TSS kernel-stack pointer and CURR already belong to `slot`
+/// (we are running on its stack), so only the context switch is needed.
+/// The seeded context's rflags (IF=1) re-enable interrupts on the way in.
+pub fn exec_reenter(slot: usize) -> ! {
+    // Scratch context for the outgoing (abandoned) register state.
+    // exec_reenter is single-direction (never returns) and runs with
+    // interrupts disabled, so the scratch is never read again and needs
+    // no locking — a Mutex here would be held forever and deadlock any
+    // subsequent execve.
+    static mut SCRATCH: arch::context::Context = arch::context::Context::empty();
+
+    let _ = arch::disable_irqs();
+
+    let next_ctx: *const arch::context::Context = {
+        let table = super::procs_lock();
+        &table[slot].as_ref().unwrap().context as *const _
+    };
+    // `&raw mut` on a `static mut` is a raw borrow and needs no unsafe; the
+    // call itself dereferences it, so it stays inside an unsafe block.
+    let scratch_ptr: *mut arch::context::Context = &raw mut SCRATCH;
+    unsafe {
+        arch::context_switch(scratch_ptr, next_ctx);
+    }
+    unreachable!("scheduler: exec_reenter context_switch returned")
+}
+
+fn schedule_inner(force: bool) {
     // Get current CPU ID
     #[cfg(feature = "smp")]
     let cpu_id = smp::current_cpu() as usize;
@@ -55,47 +144,54 @@ pub fn schedule() {
 
     let curr = CPU_CURRENT[cpu_id].load(Ordering::Relaxed);
 
-    // Update vruntime for current process before scheduling
-    // This is done by calculating how long the process ran
-    if curr != 0 {
-        let table = super::procs_lock();
-        if let Some(ref proc) = table[curr] {
-            // Get current timestamp and calculate delta
-            let _now = arch::read_timestamp();
-            // delta_exec in nanoseconds (simplified - using fixed time quantum)
-            let delta_exec = 1_000_000u64; // 1ms as a tick approximation
-            let delta_vruntime = proc.calc_vruntime_delta(delta_exec);
-
-            // Update CFS with new vruntime
-            drop(table);
-            crate::proc::cfs::cfs_update_curr(cpu_id, curr, delta_vruntime);
-        }
-    }
-
-    // Use CFS to pick the next process
-    let mut next_slot = None;
-
-    // First, try CFS if the feature is enabled
-    #[cfg(feature = "cfs")]
+    // Pick the next ready slot, scanning forward from the current one so
+    // every runnable process gets a round-robin slice.
+    let mut next_slot: Option<usize> = None;
     {
-        if let Some(slot) = crate::proc::cfs::cfs_pick_next(cpu_id) {
-            next_slot = Some(slot);
+        let table = super::procs_lock();
+        let mut k = 1;
+        while k < pcb::slots() {
+            let idx = (curr + k) % pcb::slots();
+            // Slot 0 is the idle task. It must only run when no other
+            // process is ready; otherwise the wrap-around scan would let
+            // idle preempt a just-exited child's parent before wait4 resumes.
+            if idx == 0 {
+                k += 1;
+                continue;
+            }
+            if let Some(p) = &table[idx] {
+                let runnable = (p.state == State::Ready || p.state == State::Running)
+                    && arch::context_entry(&p.context) != 0
+                    && arch::context_stack(&p.context) != 0;
+                if runnable {
+                    next_slot = Some(idx);
+                    break;
+                }
+            }
+            k += 1;
         }
-    }
-
-    // Fallback: round-robin if CFS didn't return a process
-    if next_slot.is_none() {
-        let mut next = CPU_NEXT[cpu_id].lock();
-        *next = (*next + 1) % pcb::slots();
-        next_slot = Some(*next);
+        // Nothing else ready: if the current process is still runnable,
+        // it simply keeps the CPU (unless a switch was forced).
+        if next_slot.is_none() {
+            let curr_runnable = if let Some(p) = &table[curr] {
+                (p.state == State::Ready || p.state == State::Running)
+                    && arch::context_entry(&p.context) != 0
+                    && arch::context_stack(&p.context) != 0
+            } else {
+                false
+            };
+            if curr_runnable && !force {
+                return;
+            }
+            // Park on the idle task.
+            next_slot = Some(0);
+            if curr == 0 {
+                return;
+            }
+        }
     }
 
     let n = next_slot.unwrap_or(0);
-
-    // Early exit if no change
-    if curr == n {
-        return;
-    }
 
     let mut table = super::procs_lock();
     let prev_idx = curr;
@@ -124,7 +220,19 @@ pub fn schedule() {
     }
     if let Some(next_proc) = table[n].as_mut() {
         next_proc.state = State::Running;
+        // Update vruntime accounting for the incoming process.
+        next_proc.add_vruntime(1);
     }
+
+    // Capture the incoming process's address space and kernel stack top
+    // before dropping the lock. The CR3 switch happens before the context
+    // switch: kernel mappings are shared across all page tables, so the
+    // remainder of this function runs identically under the new CR3.
+    let next_cr3 = table[n].as_ref().unwrap().cr3;
+    let next_kstack_top = {
+        let base = table[n].as_ref().unwrap().kstack as u64;
+        (base + pcb::KSTACK_SIZE as u64) & !0xF_u64
+    };
 
     // Store current PID for this CPU
     CPU_CURRENT[cpu_id].store(n, Ordering::Relaxed);
@@ -139,6 +247,19 @@ pub fn schedule() {
     drop(table);
 
     unsafe {
+        // Switch address space: user processes run on their own PML4;
+        // kernel processes fall back to the boot (kernel) page table.
+        let target_cr3 = if next_cr3 != 0 {
+            next_cr3
+        } else {
+            crate::mm::pmap::kernel_pt()
+        };
+        if target_cr3 != 0 {
+            arch::write_page_table_root(target_cr3);
+        }
+        // On x86 the ring-3 gate reads the kernel stack pointer from the
+        // TSS; other architectures keep their own trap stack state.
+        arch::set_kernel_stack(next_kstack_top);
         arch::context_switch(prev_ctx_ptr, next_ctx_ptr);
     }
 
@@ -160,9 +281,9 @@ pub fn smp_schedule() {
     schedule();
 }
 
-/// Entry point of the scheduler. Once we have at least the idle and system
-/// tasks online, this loops forever: for every timer tick we call
-/// `schedule()`; otherwise we park the CPU until the next interrupt.
+/// Entry point of the scheduler. Seeds the idle task, then loops forever:
+/// `schedule()` picks the next ready slot; when nothing is ready we park
+/// on the idle task (slot 0).
 pub fn run() -> ! {
     // Get current CPU ID
     #[cfg(feature = "smp")]
@@ -170,34 +291,41 @@ pub fn run() -> ! {
     #[cfg(not(feature = "smp"))]
     let cpu_id = 0;
 
-    common::info!("scheduler: online (preemptive) on CPU {}", cpu_id);
-    
+    common::info!("scheduler: online on CPU {}", cpu_id);
+
     // Mark this CPU as active
     CPU_ACTIVE[cpu_id].store(1, Ordering::Relaxed);
 
-    // Mark first real process as Running so it picks up on the first switch.
+    // Slot 0 is the idle task; slot 1 was the boot-time "system" shell,
+    // which user mode replaces — mark it dead so the scheduler never
+    // switches into its unseeded context.
+    seed_idle();
     {
         let mut table = super::procs_lock();
         if let Some(p) = &mut table[1] {
-            p.state = State::Running;
-        }
-        CPU_CURRENT[cpu_id].store(1, Ordering::Relaxed);
-        CURR.store(1, Ordering::Relaxed);
-    }
-    
-    loop {
-        arch::idle();
-        
-        // Check for pending scheduler IPI
-        #[cfg(feature = "smp")]
-        {
-            if crate::smp::check_sched_ipi() {
-                schedule();
+            if arch::context_entry(&p.context) == 0 {
+                p.state = State::Dead;
             }
         }
-        
-        schedule();
+        // Start executing the idle task: it will pick up real work on the
+        // first schedule() pass.
+        CPU_CURRENT[cpu_id].store(0, Ordering::Relaxed);
+        CURR.store(0, Ordering::Relaxed);
     }
+
+    unsafe {
+        // Enter the idle task's context (rip = idle_main). Never returns.
+        let (prev_ctx, idle_ctx): (*mut arch::context::Context, *const arch::context::Context) = {
+            let mut table = super::procs_lock();
+            let idle_ctx: *const arch::context::Context =
+                &table[0].as_ref().unwrap().context;
+            let prev_ctx: *mut arch::context::Context =
+                &mut table[1].as_mut().unwrap().context;
+            (prev_ctx, idle_ctx)
+        };
+        arch::context_switch(prev_ctx, idle_ctx);
+    }
+    unreachable!("scheduler: context_switch into idle returned")
 }
 
 /// Returns the index of the process currently holding the CPU.
@@ -272,8 +400,6 @@ pub fn migrate_to(slot: usize, cpu_id: u32) -> bool {
     }
 }
 
-static NEXT_PID: Mutex<usize> = Mutex::new(2);
-
 // Per-CPU load tracking for SMP load balancing
 static CPU_LOAD: [Mutex<u32>; MAX_SCHED_CPUS] =
     [const { Mutex::new(0) }; MAX_SCHED_CPUS];
@@ -285,6 +411,7 @@ static CPU_LOAD: [Mutex<u32>; MAX_SCHED_CPUS] =
 /// 
 /// System processes are restricted to the BSP, while user processes can
 /// run on any available CPU with load balancing.
+#[allow(unused_variables)]
 pub fn pick_cpu(proc: &Process) -> u32 {
     #[cfg(feature = "smp")]
     {

@@ -6,7 +6,7 @@
 //! IPC filters provide fine-grained control over which processes can send
 //! messages to a destination, based on the source endpoint and message type.
 
-#![no_std]
+
 
 use common::Endpoint;
 

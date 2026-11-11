@@ -1,6 +1,6 @@
 //! Kernel panic.
 
-#![no_std]
+
 
 use core::panic::PanicInfo;
 
@@ -18,9 +18,7 @@ fn panic(info: &PanicInfo) -> ! {
     // Generate a full crash dump with registers and stack trace
     crate::crashdump::generate_crash_dump(file, line, message);
     
-    // This should never be reached
-    loop {
-        // Use inline asm for halt since we can't call arch functions here
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
-    }
+    // Never returns. `arch::halt()` is the portable ISA-specific halt path;
+    // inline `hlt` is x86-only and would not assemble on other targets.
+    arch::halt();
 }

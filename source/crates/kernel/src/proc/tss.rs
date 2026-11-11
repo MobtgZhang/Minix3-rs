@@ -66,7 +66,7 @@
 //! tss.check_io_permission(0x80);   // Returns false (reserved)
 //! ```
 
-#![no_std]
+
 
 use spin::Mutex;
 
@@ -99,7 +99,7 @@ impl TssDescriptor {
             base_low: base as u32,
             base_high: (base >> 32) as u8,
             access: 0x89, // Present (1), DPL=0 (00), Type=9 (32-bit TSS Busy)
-            flags_limit_high: ((limit >> 16) & 0xF) | 0x00,
+            flags_limit_high: (((limit as u32) >> 16) & 0xF) as u8,
         }
     }
 
@@ -159,7 +159,7 @@ pub struct Tss {
 
 impl Tss {
     /// Create a new TSS with all I/O ports denied by default
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         // I/O bitmap initialized to all 1s (access denied)
         // Plus extra byte for the terminator (must be all 1s per Intel SDM)
         let mut io_bitmap = [0xFFu8; IO_BITMAP_SIZE + 1];
@@ -223,10 +223,11 @@ impl Tss {
     /// * `num_ports` - Number of ports to set
     /// * `allowed` - True to allow access, False to deny
     pub fn set_io_permission(&mut self, start_port: u16, num_ports: u16, allowed: bool) {
-        let end_port = start_port.saturating_add(num_ports).min(65536);
+        // 65536 does not fit in u16; compute the exclusive bound in u32.
+        let end_port = (start_port as u32).saturating_add(num_ports as u32).min(65536);
 
-        for port in start_port..end_port {
-            self.set_port(port, allowed);
+        for port in (start_port as u32)..end_port {
+            self.set_port(port as u16, allowed);
         }
     }
 
@@ -260,10 +261,11 @@ impl Tss {
     /// * `true` - All ports in range are allowed
     /// * `false` - Any port in range is denied
     pub fn check_io_permission(&self, start_port: u16, num_ports: u16) -> bool {
-        let end_port = start_port.saturating_add(num_ports).min(65536);
+        // 65536 does not fit in u16; compute the exclusive bound in u32.
+        let end_port = (start_port as u32).saturating_add(num_ports as u32).min(65536);
 
-        for port in start_port..end_port {
-            if !self.check_port(port) {
+        for port in (start_port as u32)..end_port {
+            if !self.check_port(port as u16) {
                 return false;
             }
         }
@@ -320,7 +322,7 @@ pub fn kernel_tss() -> &'static Mutex<Tss> {
 pub fn load() {
     use core::arch::asm;
 
-    let tss_ptr = KERNEL_TSS.lock() as *const Mutex<Tss> as u64;
+    let _tss_ptr = &*KERNEL_TSS.lock() as *const Tss as u64;
 
     // Update the GDT entry for TSS
     // This assumes the GDT has been set up with space for a TSS descriptor
@@ -329,7 +331,8 @@ pub fn load() {
     // Load TSS with TR register
     // Note: In long mode, TR base is automatically set from the GDT descriptor
     unsafe {
-        asm!("ltr {0:w}", in(reg) 0x28u16); // TSS selector typically at offset 0x28 in GDT
+        // TSS selector typically at offset 0x28 in GDT
+        asm!("ltr ax", options(nomem));
     }
 
     common::info!("tss: loaded into TR register");

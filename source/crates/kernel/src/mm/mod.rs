@@ -1,6 +1,6 @@
 //! Kernel memory management.
 
-#![no_std]
+
 
 pub mod phys;
 pub mod heap;

@@ -9,6 +9,8 @@
 use spin::Mutex;
 use common::error::Error;
 
+use alloc::vec::Vec;
+
 /// Maximum number of pending async sends
 pub const MAX_ASYNC_SENDS: usize = 64;
 
@@ -237,10 +239,6 @@ pub fn check_io_openable(base_port: u16, len: u16) -> Result<IoPerm, Error> {
 /// This modifies the TSS I/O Permission Bitmap to allow
 /// the current process to access specific I/O ports directly.
 pub fn enable_io_port(port: u16) -> Result<(), Error> {
-    if port > 65535 {
-        return Err(Error::Inval);
-    }
-
     // Check if port is in a reserved range
     if crate::proc::tss::is_range_reserved(port, 1) {
         common::debug!("enable_io_port: port 0x{:x} is reserved", port);
@@ -258,10 +256,6 @@ pub fn enable_io_port(port: u16) -> Result<(), Error> {
 
 /// Disable I/O permission for a specific port range.
 pub fn disable_io_port(port: u16) -> Result<(), Error> {
-    if port > 65535 {
-        return Err(Error::Inval);
-    }
-
     match crate::proc::tss::disable_io_ports(port, 1) {
         Ok(()) => {
             common::debug!("disable_io_port: disabled port 0x{:x}", port);
@@ -289,7 +283,7 @@ pub struct AsyncSendEntry {
 }
 
 impl AsyncSendEntry {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             dest: 0,
             flags: 0,
@@ -359,7 +353,10 @@ impl AsyncSendQueue {
     }
 
     /// Get the next async send without removing it
-    pub fn peek(&self) -> Option<(u32, u32, &[u8])> {
+    ///
+    /// Returns a copy of the queued payload: the entry lives behind a
+    /// mutex, so no reference into it can outlive this call.
+    pub fn peek(&self) -> Option<(u32, u32, [u8; 56])> {
         let count = *self.count.lock();
         if count == 0 {
             return None;
@@ -369,7 +366,7 @@ impl AsyncSendQueue {
         let entries = self.entries.lock();
         
         if entries[head].in_use {
-            Some((entries[head].dest, entries[head].flags, &entries[head].data[..56]))
+            Some((entries[head].dest, entries[head].flags, entries[head].data))
         } else {
             None
         }
@@ -392,7 +389,7 @@ impl AsyncSendQueue {
         
         let dest = entries[slot].dest;
         let flags = entries[slot].flags;
-        let mut data = entries[slot].data;
+        let data = entries[slot].data;
         
         // Mark slot as free
         entries[slot].in_use = false;
@@ -478,11 +475,11 @@ pub const AMF_VM_MISS: u32 = 0x08;   // VM address space miss
 /// * `Err(Error::Busy)` - Receiver already has a pending message
 fn deliver_async_message(dest: common::Endpoint, src: common::Endpoint, data: &[u8; 56]) -> Result<(), Error> {
     // Convert data to a RawMessage
-    let mut msg = common::RawMessage::zeroed();
+    let msg = common::RawMessage::zeroed();
     
     // Copy message data (first 56 bytes)
     let copy_len = data.len().min(56);
-    for (i, &byte) in data.iter().enumerate().take(copy_len) {
+    for (i, &_byte) in data.iter().enumerate().take(copy_len) {
         if i < core::mem::size_of::<common::RawMessage>() {
             // This is a simplified approach - in reality we'd need proper message formatting
         }
@@ -569,7 +566,7 @@ pub fn process_async_sends() -> usize {
 /// # Returns
 /// Number of messages delivered
 pub fn process_async_sends_for_receiver(receiver: common::Endpoint) -> usize {
-    let receiver_idx = receiver.0 as usize;
+    let _receiver_idx = receiver.0 as usize;
     let mut processed = 0;
     let mut remaining: Vec<(u32, u32, [u8; 56])> = Vec::new();
     
@@ -703,7 +700,7 @@ pub struct DeadlockDetector {
 }
 
 impl DeadlockDetector {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             resources: Mutex::new(Vec::new()),
             wait_graph: Mutex::new(Vec::new()),

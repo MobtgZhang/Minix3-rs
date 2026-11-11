@@ -37,13 +37,20 @@ pub struct VmRequestFlags {
     pub restarting: bool,
 }
 
-impl Default for VmRequestFlags {
-    fn default() -> Self {
+impl VmRequestFlags {
+    /// Create the default (empty) flags, usable in const contexts.
+    pub const fn new() -> Self {
         Self {
             pending: false,
             vm_notified: false,
             restarting: false,
         }
+    }
+}
+
+impl Default for VmRequestFlags {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -72,7 +79,7 @@ impl VmRequestEntry {
             linaddr: 0,
             length: 0,
             write_flag: false,
-            flags: VmRequestFlags::default(),
+            flags: VmRequestFlags::new(),
         }
     }
 
@@ -408,7 +415,7 @@ pub fn handle_kernel_pagefault(
 /// This function is called when the kernel wants to notify VM about
 /// pending requests. It returns the next request that should be processed.
 pub fn notify_vm_next() -> Option<(usize, VmRequestEntry)> {
-    if let Some((idx, mut req)) = VMREQUEST_STATE.get_next_request() {
+    if let Some((idx, req)) = VMREQUEST_STATE.get_next_request() {
         VMREQUEST_STATE.notify_vm(idx);
         Some((idx, req))
     } else {

@@ -4,6 +4,8 @@
 //! Swap space allows the kernel to use disk space as an extension of RAM
 //! when physical memory becomes full.
 
+use alloc::vec;
+use alloc::vec::Vec;
 use spin::{Mutex, MutexGuard};
 
 /// Swap configuration
@@ -150,8 +152,6 @@ pub struct SwapManager {
     config: SwapConfig,
     /// Swap map
     map: SwapMap,
-    /// Swap device fd
-    device_fd: i32,
 }
 
 impl SwapManager {
@@ -160,7 +160,6 @@ impl SwapManager {
         Self {
             config: SwapConfig::new(),
             map: SwapMap::new(max_swap_pages),
-            device_fd: -1,
         }
     }
     
@@ -331,7 +330,10 @@ pub fn alloc_swap() -> Option<usize> {
 
 /// Free swap space
 pub fn free_swap(slot: usize) -> bool {
-    SWAP_MANAGER.lock().as_mut()?.free_swap(slot)
+    match SWAP_MANAGER.lock().as_mut() {
+        Some(manager) => manager.free_swap(slot),
+        None => false,
+    }
 }
 
 /// Get swap statistics
@@ -365,7 +367,7 @@ pub fn swap_daemon() {
 }
 
 /// Swap in a page
-pub fn swap_in(vaddr: usize, slot: usize) -> Result<(), i32> {
+pub fn swap_in(_vaddr: usize, slot: usize) -> Result<(), i32> {
     // In real implementation:
     // 1. Allocate a physical frame
     // 2. Read the page from swap device

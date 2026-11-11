@@ -4,7 +4,7 @@
 //! In SMP mode, this includes IPI (Inter-Processor Interrupt) handling
 //! for scheduler preemption and TLB shootdowns.
 
-#![no_std]
+
 
 static mut TICK_COUNTER: u64 = 0;
 
@@ -34,12 +34,22 @@ pub fn timer_tick() {
     crate::proc::schedule();
 }
 
-/// Keyboard interrupt (IRQ 1) – forwarded to the input driver.
+/// Keyboard interrupt (IRQ 1).
+///
+/// The scancode is read here and fed to the kernel console (echo +
+/// builtin commands on the visible display). The user-mode input driver
+/// (endpoint 0x33, rs boot table) is also notified; once that stack is
+/// fully brought up it will own the input path and the kernel console
+/// hook can be dropped.
+///
+/// Note: `common::consts::INPUT_ENDPOINT` uses the high-bit kernel-task
+/// numbering scheme and does not match the user driver endpoint.
 pub fn keyboard_irq() {
-    // The input server is bound to the KBD_IRQ via `sys_irqctl`. When it
-    // arrives, we forward a notification through the IPC layer.
-    let input_ep = common::consts::INPUT_ENDPOINT as u32;
-    let _ = crate::ipc::notify(input_ep);
+    const INPUT_ENDPOINT: u32 = 0x33;
+    if let Some(sc) = crate::kconsole::read_scancode() {
+        crate::kconsole::key(sc);
+    }
+    let _ = crate::ipc::notify(INPUT_ENDPOINT);
 }
 
 /// Disk interrupt (IRQ 14/15) – forwarded to the ATA driver.

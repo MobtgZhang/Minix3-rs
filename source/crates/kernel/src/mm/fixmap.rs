@@ -33,7 +33,7 @@
 //! fixmap::clear(FixmapIndex::BiosData);
 //! ```
 
-#![no_std]
+
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -134,19 +134,19 @@ impl AtomicFixmapState {
 
     /// Mark a fixmap entry as active
     fn activate(&self, idx: FixmapIndex) {
-        let mask = 1u64 << (*idx as u64);
+        let mask = 1u64 << (idx as u64);
         self.active.fetch_or(mask, Ordering::SeqCst);
     }
 
     /// Mark a fixmap entry as inactive
     fn deactivate(&self, idx: FixmapIndex) {
-        let mask = 1u64 << (*idx as u64);
+        let mask = 1u64 << (idx as u64);
         self.active.fetch_and(!mask, Ordering::SeqCst);
     }
 
     /// Check if a fixmap entry is active
     fn is_active(&self, idx: FixmapIndex) -> bool {
-        let mask = 1u64 << (*idx as u64);
+        let mask = 1u64 << (idx as u64);
         (self.active.load(Ordering::SeqCst) & mask) != 0
     }
 
@@ -329,60 +329,20 @@ impl core::fmt::Display for FixmapError {
 /// On other architectures, it uses the appropriate page table mechanism.
 fn arch_fixmap_set(idx: FixmapIndex, phys_addr: usize) {
     let virt_addr = idx.virt_addr();
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        // For x86_64, we need to set up the page table entry
-        // The fixmap region should have been set up during early boot
-        // Here we just update the existing entry with the new physical address
-        unsafe {
-            x86_64_fixmap_update(virt_addr, phys_addr);
-        }
-    }
-
-    #[cfg(target_arch = "x86")]
-    {
-        unsafe {
-            x86_fixmap_update(virt_addr, phys_addr);
-        }
-    }
-
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
-    {
-        // For other architectures, use the generic page table mechanism
-        arch::fixmap_set(virt_addr, phys_addr);
-    }
+    arch::fixmap_set(virt_addr, phys_addr);
 }
 
 /// Architecture-specific fixmap clear function.
 fn arch_fixmap_clear(idx: FixmapIndex) {
     let virt_addr = idx.virt_addr();
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        unsafe {
-            x86_64_fixmap_clear(virt_addr);
-        }
-    }
-
-    #[cfg(target_arch = "x86")]
-    {
-        unsafe {
-            x86_fixmap_clear(virt_addr);
-        }
-    }
-
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
-    {
-        arch::fixmap_clear(virt_addr);
-    }
+    arch::fixmap_clear(virt_addr);
 }
 
 // =============================================================================
 // x86_64-specific fixmap implementation
 // =============================================================================
 
-#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 unsafe fn x86_64_fixmap_update(virt_addr: usize, phys_addr: usize) {
     use core::arch::asm;
 
@@ -398,48 +358,48 @@ unsafe fn x86_64_fixmap_update(virt_addr: usize, phys_addr: usize) {
 
     // Get the PML4 entry to find PDPT
     let cr3: usize;
-    asm!("mov {0}, cr3", out(reg) cr3, options(nostack));
+    unsafe { asm!("mov {0}, cr3", out(reg) cr3, options(nostack)) };
 
-    let pml4_entry = *(cr3 as *const u64).add(pml4_idx);
+    let pml4_entry = unsafe { *(cr3 as *const u64).add(pml4_idx) };
     if pml4_entry & 1 == 0 {
         common::warn!("fixmap: PML4 entry not present");
         return;
     }
 
-    let pdpt = (pml4_entry & 0x000FFFFFFFFFF000usize) as *mut u64;
-    let pdpt_entry = *pdpt.add(pdpt_idx);
+    let pdpt = (pml4_entry & 0x000FFFFFFFFFF000u64) as *mut u64;
+    let pdpt_entry = unsafe { *pdpt.add(pdpt_idx) };
     if pdpt_entry & 1 == 0 {
         common::warn!("fixmap: PDPT entry not present");
         return;
     }
 
-    let pd = (pdpt_entry & 0x000FFFFFFFFFF000usize) as *mut u64;
-    let pd_entry = *pd.add(pd_idx);
+    let pd = (pdpt_entry & 0x000FFFFFFFFFF000u64) as *mut u64;
+    let pd_entry = unsafe { *pd.add(pd_idx) };
     if pd_entry & 1 == 0 {
         common::warn!("fixmap: PD entry not present");
         return;
     }
 
     // Check if this is a large page (2MB) or normal page (4KB)
-    let pt = (pd_entry & 0x000FFFFFFFFFF000usize) as *mut u64;
+    let pt = (pd_entry & 0x000FFFFFFFFFF000u64) as *mut u64;
 
     if pd_entry & (1 << 7) != 0 {
         // Large page - update the PD entry directly
         // 2MB page: physical address bits 21-51, flags in bits 0-20 and 52-63
-        let new_entry = (phys_addr & !0x1FFFFF) | (pd_entry & 0x1FFFFF) | 1; // Set present bit
-        *pd.add(pd_idx) = new_entry;
+        let new_entry = ((phys_addr as u64) & !0x1FFFFF) | (pd_entry & 0x1FFFFF) | 1; // Set present bit
+        unsafe { *pd.add(pd_idx) = new_entry };
     } else {
         // Normal page - update the PT entry
         // 4KB page: physical address bits 12-51, flags in bits 0-11 and 52-63
-        let new_entry = (phys_addr & !0xFFF) | (1 << 0) | (1 << 1) | (1 << 2); // Present, Writable, User
-        *pt.add(pt_idx) = new_entry;
+        let new_entry = ((phys_addr as u64) & !0xFFF) | (1 << 0) | (1 << 1) | (1 << 2); // Present, Writable, User
+        unsafe { *pt.add(pt_idx) = new_entry };
     }
 
     // Invalidate TLB for this address
-    asm!("invlpg ({0})", in(reg) virt_addr, options(nostack));
+    unsafe { asm!("invlpg [{0}]", in(reg) virt_addr, options(nostack)) };
 }
 
-#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 unsafe fn x86_64_fixmap_clear(virt_addr: usize) {
     use core::arch::asm;
 
@@ -450,36 +410,36 @@ unsafe fn x86_64_fixmap_clear(virt_addr: usize) {
     let pt_idx = (virt_addr >> 12) & 0x1FF;
 
     let cr3: usize;
-    asm!("mov {0}, cr3", out(reg) cr3, options(nostack));
+    unsafe { asm!("mov {0}, cr3", out(reg) cr3, options(nostack)) };
 
-    let pml4_entry = *(cr3 as *const u64).add(pml4_idx);
+    let pml4_entry = unsafe { *(cr3 as *const u64).add(pml4_idx) };
     if pml4_entry & 1 == 0 {
         return;
     }
 
-    let pdpt = (pml4_entry & 0x000FFFFFFFFFF000usize) as *mut u64;
-    let pdpt_entry = *pdpt.add(pdpt_idx);
+    let pdpt = (pml4_entry & 0x000FFFFFFFFFF000u64) as *mut u64;
+    let pdpt_entry = unsafe { *pdpt.add(pdpt_idx) };
     if pdpt_entry & 1 == 0 {
         return;
     }
 
-    let pd = (pdpt_entry & 0x000FFFFFFFFFF000usize) as *mut u64;
-    let pd_entry = *pd.add(pd_idx);
+    let pd = (pdpt_entry & 0x000FFFFFFFFFF000u64) as *mut u64;
+    let pd_entry = unsafe { *pd.add(pd_idx) };
     if pd_entry & 1 == 0 {
         return;
     }
 
     if pd_entry & (1 << 7) != 0 {
         // Large page - clear the PD entry
-        *pd.add(pd_idx) = 0;
+        unsafe { *pd.add(pd_idx) = 0 };
     } else {
         // Normal page - clear the PT entry
-        let pt = (pd_entry & 0x000FFFFFFFFFF000usize) as *mut u64;
-        *pt.add(pt_idx) = 0;
+        let pt = (pd_entry & 0x000FFFFFFFFFF000u64) as *mut u64;
+        unsafe { *pt.add(pt_idx) = 0 };
     }
 
     // Invalidate TLB
-    asm!("invlpg ({0})", in(reg) virt_addr, options(nostack));
+    unsafe { asm!("invlpg [{0}]", in(reg) virt_addr, options(nostack)) };
 }
 
 // =============================================================================
@@ -516,7 +476,7 @@ unsafe fn x86_fixmap_update(virt_addr: usize, phys_addr: usize) {
     *pt.add(pt_idx) = new_entry;
 
     // Invalidate TLB
-    asm!("invlpg ({0})", in(reg) virt_addr, options(nostack));
+    asm!("invlpg [{0}]", in(reg) virt_addr, options(nostack));
 }
 
 #[cfg(target_arch = "x86")]
@@ -539,7 +499,7 @@ unsafe fn x86_fixmap_clear(virt_addr: usize) {
     let pt = ((pd_entry & 0xFFFFF000) as *mut u32);
     *pt.add(pt_idx) = 0;
 
-    asm!("invlpg ({0})", in(reg) virt_addr, options(nostack));
+    asm!("invlpg [{0}]", in(reg) virt_addr, options(nostack));
 }
 
 // =============================================================================
@@ -590,7 +550,7 @@ pub fn read_bios_shadow(phys_addr: u32, buf: &mut [u8]) -> Result<usize, FixmapE
         return Err(FixmapError::InvalidAddress);
     }
 
-    let offset = phys_addr - BIOS_SHADOW_START;
+    let _offset = phys_addr - BIOS_SHADOW_START;
     let max_len = (BIOS_SHADOW_END - phys_addr + 1) as usize;
     let len = buf.len().min(max_len);
 

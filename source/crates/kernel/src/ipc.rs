@@ -1,6 +1,6 @@
 //! Inter-process communication primitives.
 
-#![no_std]
+
 
 use spin::Mutex;
 

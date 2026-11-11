@@ -8,7 +8,10 @@
 //! - Stack and heap management
 //! - COW fork support
 
-#![no_std]
+
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 /// Maximum number of memory regions per process
 pub const MAX_REGIONS: usize = 64;
@@ -307,7 +310,7 @@ impl VmSpace {
                         }
                     }
 
-                    let successor = min_node(&mut n.right);
+                    let mut successor = min_node(&mut n.right);
                     successor.left = n.left.take();
                     successor.right = n.right.take();
                     VmSpace::update_height(&mut successor);
@@ -317,22 +320,24 @@ impl VmSpace {
             }
 
             if result.is_some() {
-                if let Some(ref mut node) = node {
-                    let balance = VmSpace::height(&node.left) - VmSpace::height(&node.right);
-                    if balance > 1 {
-                        if VmSpace::height(&node.left) >= VmSpace::height(&node.right) {
-                            *node = Some(VmSpace::rotate_right(node.take().unwrap()));
-                        } else {
-                            node.left = Some(VmSpace::rotate_left(node.left.take().unwrap()));
-                            *node = Some(VmSpace::rotate_right(node.take().unwrap()));
-                        }
-                    } else if balance < -1 {
-                        if VmSpace::height(&node.right) >= VmSpace::height(&node.left) {
-                            *node = Some(VmSpace::rotate_left(node.take().unwrap()));
-                        } else {
-                            node.right = Some(VmSpace::rotate_right(node.right.take().unwrap()));
-                            *node = Some(VmSpace::rotate_left(node.take().unwrap()));
-                        }
+                // `n` was moved out of `node` above, so the rebalancing below
+                // operates on it directly and it is stored back afterwards.
+                let balance = VmSpace::height(&n.left) - VmSpace::height(&n.right);
+                if balance > 1 {
+                    if VmSpace::height(&n.left) >= VmSpace::height(&n.right) {
+                        n = VmSpace::rotate_right(n);
+                    } else {
+                        let left = n.left.take().unwrap();
+                        n.left = Some(VmSpace::rotate_left(left));
+                        n = VmSpace::rotate_right(n);
+                    }
+                } else if balance < -1 {
+                    if VmSpace::height(&n.right) >= VmSpace::height(&n.left) {
+                        n = VmSpace::rotate_left(n);
+                    } else {
+                        let right = n.right.take().unwrap();
+                        n.right = Some(VmSpace::rotate_right(right));
+                        n = VmSpace::rotate_left(n);
                     }
                 }
             }
@@ -371,11 +376,44 @@ impl VmSpace {
         None
     }
 
+    fn find_avl_mut(&mut self, addr: usize) -> Option<&mut MemoryRegion> {
+        // SAFETY: `current` always points at a live `Option<Box<AvlNode>>`
+        // owned by this tree, and only one mutable borrow of each node is
+        // handed out at a time.
+        let mut current: *mut Option<Box<AvlNode>> = &mut self.root;
+        unsafe {
+            while let Some(ref mut node) = *current {
+                if addr < node.region.base {
+                    current = &mut node.left;
+                } else if addr >= node.region.end() {
+                    current = &mut node.right;
+                } else {
+                    return Some(&mut node.region);
+                }
+            }
+        }
+        None
+    }
+
     pub fn find_region_by_base(&self, base: usize) -> Option<&MemoryRegion> {
         if let Some(r) = self.find_avl(base) {
             return Some(r);
         }
         for region in &self.regions {
+            if let Some(r) = region {
+                if r.base == base {
+                    return Some(r);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_region_by_base_mut(&mut self, base: usize) -> Option<&mut MemoryRegion> {
+        if self.find_avl(base).is_some() {
+            return self.find_avl_mut(base);
+        }
+        for region in self.regions.iter_mut() {
             if let Some(r) = region {
                 if r.base == base {
                     return Some(r);
@@ -440,7 +478,7 @@ impl VmSpace {
     pub fn get_regions(&self) -> impl Iterator<Item = &MemoryRegion> {
         let mut results: Vec<&MemoryRegion> = Vec::new();
 
-        fn inorder(node: &Option<Box<AvlNode>>, results: &mut Vec<&MemoryRegion>) {
+        fn inorder<'a>(node: &'a Option<Box<AvlNode>>, results: &mut Vec<&'a MemoryRegion>) {
             if let Some(ref n) = node {
                 inorder(&n.left, results);
                 results.push(&n.region);
@@ -459,11 +497,20 @@ impl VmSpace {
         results.into_iter()
     }
 
-    pub fn get_regions_mut(&mut self) -> impl Iterator<Item = &mut MemoryRegion> {
-        let indices: Vec<usize> = (0..MAX_REGIONS)
-            .filter(|i| self.regions[*i].is_some())
-            .collect();
-        indices.into_iter().filter_map(move |i| self.regions[i].as_mut())
+    /// Run `f` over every memory region tracked by this address space.
+    ///
+    /// A closure is used instead of an iterator because handing out several
+    /// `&mut MemoryRegion` at once while holding `&mut self` cannot be
+    /// expressed safely.
+    pub fn for_each_region_mut<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&mut MemoryRegion),
+    {
+        for index in 0..MAX_REGIONS {
+            if let Some(region) = self.regions[index].as_mut() {
+                f(region);
+            }
+        }
     }
 
     // ============================================================================
@@ -559,12 +606,12 @@ impl VmSpace {
         let addr = addr & !0xFFF;
         let end = addr + size;
 
-        for region in self.get_regions_mut() {
+        self.for_each_region_mut(|region| {
             let region_end = region.base + region.size;
             if region.base < end && region_end > addr {
                 region.flags = RegionFlags::from_mmap(prot, 0);
             }
-        }
+        });
         true
     }
 
@@ -584,7 +631,7 @@ impl VmSpace {
                         && r1.flags.writable == r2.flags.writable
                         && r1.fd == r2.fd
                     {
-                        if let Some(mr1) = self.find_region_by_base(r1.base) {
+                        if let Some(mr1) = self.find_region_by_base_mut(r1.base) {
                             let new_size = mr1.size + r2.size;
                             mr1.size = new_size;
                             self.remove_region(r2.base);

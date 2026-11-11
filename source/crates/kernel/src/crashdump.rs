@@ -12,7 +12,7 @@
 //! 1. Serial console (for immediate output)
 //! 2. A reserved crash dump region in memory (for later analysis)
 
-#![no_std]
+
 
 use crate::log;
 
@@ -96,10 +96,10 @@ pub struct KernelInfo {
 impl KernelInfo {
     pub const fn new() -> Self {
         Self {
-            version: *b"Minix3-Rust 0.1.0\0\0\0\0\0\0\0\0\0",
-            build_date: *b"2026-06-21\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
-            build_time: *b"00:00:00\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
-            compiler: *b"rustc 1.81+\0\0\0\0\0\0\0\0\0\0\0",
+            version: *b"Minix3-Rust 0.1.0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            build_date: *b"2026-06-21\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            build_time: *b"00:00:00\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            compiler: *b"rustc 1.81+\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
             git_hash: [0; 16],
             arch: *b"x86_64\0\0\0\0\0\0\0\0\0\0",
             num_cpus: 1,
@@ -147,21 +147,6 @@ impl MemoryMap {
     }
 }
 
-impl CrashDumpHeader {
-    pub const fn new() -> Self {
-        Self {
-            magic: CRASHDUMP_MAGIC,
-            version: CRASHDUMP_VERSION,
-            panic_message: [0u8; 256],
-            file: [0u8; 128],
-            line: 0,
-            timestamp: 0,
-            registers: CrashRegisters::new(),
-            stack_frames: [0u64; MAX_STACK_FRAMES],
-            num_frames: 0,
-        }
-    }
-}
 
 /// CPU register state at time of crash
 #[repr(C)]
@@ -268,50 +253,60 @@ fn dump_dec(val: u64) {
 #[cfg(target_arch = "x86_64")]
 pub fn capture_registers(regs: &mut CrashRegisters) {
     unsafe {
+        // Split into small blocks: one asm! can address only a limited
+        // number of registers on x86_64.
         core::arch::asm!(
-            // Save general purpose registers
             "mov {0}, rax",
             "mov {1}, rbx",
             "mov {2}, rcx",
             "mov {3}, rdx",
-            "mov {4}, rsi",
-            "mov {5}, rdi",
-            "mov {6}, rbp",
-            "mov {7}, rsp",
-            "mov {8}, r8",
-            "mov {9}, r9",
-            "mov {10}, r10",
-            "mov {11}, r11",
-            "mov {12}, r12",
-            "mov {13}, r13",
-            "mov {14}, r14",
-            "mov {15}, r15",
             out(reg) regs.rax,
             out(reg) regs.rbx,
             out(reg) regs.rcx,
             out(reg) regs.rdx,
+            options(nostack)
+        );
+        core::arch::asm!(
+            "mov {0}, rsi",
+            "mov {1}, rdi",
+            "mov {2}, rbp",
+            "mov {3}, rsp",
             out(reg) regs.rsi,
             out(reg) regs.rdi,
             out(reg) regs.rbp,
             out(reg) regs.rsp,
+            options(nostack)
+        );
+        core::arch::asm!(
+            "mov {0}, r8",
+            "mov {1}, r9",
+            "mov {2}, r10",
+            "mov {3}, r11",
             out(reg) regs.r8,
             out(reg) regs.r9,
             out(reg) regs.r10,
             out(reg) regs.r11,
+            options(nostack)
+        );
+        core::arch::asm!(
+            "mov {0}, r12",
+            "mov {1}, r13",
+            "mov {2}, r14",
+            "mov {3}, r15",
             out(reg) regs.r12,
             out(reg) regs.r13,
             out(reg) regs.r14,
             out(reg) regs.r15,
             options(nostack)
         );
-        
+
         // Get RIP from the return address on stack
         core::arch::asm!(
             "mov {0}, [rsp]",
             out(reg) regs.rip,
             options(nostack, preserves_flags)
         );
-        
+
         // Get RFLAGS
         core::arch::asm!(
             "pushfq",
@@ -319,18 +314,21 @@ pub fn capture_registers(regs: &mut CrashRegisters) {
             out(reg) regs.rflags,
             options(nostack)
         );
-        
-        // Segment registers (cannot be directly moved to/from general registers)
+
+        // Segment registers (MOV r64, Sreg zero-extends the selector).
         core::arch::asm!(
             "mov {0}, cs",
             "mov {1}, ss",
             "mov {2}, ds",
-            "mov {3}, es",
-            "mov {4}, fs",
-            "mov {5}, gs",
             out(reg) regs.cs,
             out(reg) regs.ss,
             out(reg) regs.ds,
+            options(nostack)
+        );
+        core::arch::asm!(
+            "mov {0}, es",
+            "mov {1}, fs",
+            "mov {2}, gs",
             out(reg) regs.es,
             out(reg) regs.fs,
             out(reg) regs.gs,

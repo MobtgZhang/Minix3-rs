@@ -9,7 +9,7 @@
 //! - Performance metrics
 //! - CPU-local tracing
 
-#![no_std]
+
 
 use spin::Mutex;
 
@@ -21,9 +21,6 @@ const TRACE_MSG_LEN: usize = 32;
 
 /// Maximum number of filter rules
 const MAX_FILTERS: usize = 16;
-
-/// Maximum number of CPUs supported
-const MAX_CPUS: usize = 16;
 
 /// Trace event types
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,6 +136,7 @@ impl TraceEvent {
 }
 
 /// A single trace entry
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct TraceEntry {
     pub timestamp: u64,
@@ -151,7 +149,7 @@ pub struct TraceEntry {
 }
 
 impl TraceEntry {
-    pub fn zeroed() -> Self {
+    pub const fn zeroed() -> Self {
         Self {
             timestamp: 0,
             event: 0,
@@ -171,6 +169,16 @@ pub struct TraceFilter {
     pub pid_filter: u16,
     pub cpu_filter: u8,
     pub enabled: bool,
+}
+
+impl TraceFilter {
+    /// Constant counterpart of `Default::default()` for use in const fns.
+    pub const DEFAULT: Self = Self {
+        event_mask: 0xFFFFFFFF, // All events
+        pid_filter: 0,          // All PIDs
+        cpu_filter: 0xFF,       // All CPUs
+        enabled: true,
+    };
 }
 
 impl Default for TraceFilter {
@@ -203,7 +211,7 @@ impl TraceState {
             buffer: [TraceEntry::zeroed(); TRACE_BUFFER_SIZE],
             index: 0,
             dropped: 0,
-            filters: [TraceFilter::default(); MAX_FILTERS],
+            filters: [TraceFilter::DEFAULT; MAX_FILTERS],
             num_filters: 0,
         }
     }
@@ -294,7 +302,8 @@ pub fn add_filter(event_mask: u32, pid_filter: u16) -> bool {
     if state.num_filters >= MAX_FILTERS {
         return false;
     }
-    state.filters[state.num_filters] = TraceFilter {
+    let idx = state.num_filters;
+    state.filters[idx] = TraceFilter {
         event_mask,
         pid_filter,
         cpu_filter: 0xFF,
@@ -432,7 +441,7 @@ pub fn trace_page_fault(addr: u32, fault_type: u32) {
 
 /// Trace VM map
 #[inline]
-pub fn trace_vm_map(addr: u32, size: u32, prot: u32) {
+pub fn trace_vm_map(addr: u32, size: u32, _prot: u32) {
     let mut state = TRACE_STATE.lock();
     state.write(TraceEvent::VmMap, 0, addr, size, b"vmmap");
 }
@@ -446,7 +455,7 @@ pub fn trace_vm_unmap(addr: u32, size: u32) {
 
 /// Trace VM protect
 #[inline]
-pub fn trace_vm_protect(addr: u32, size: u32, new_prot: u32) {
+pub fn trace_vm_protect(addr: u32, size: u32, _new_prot: u32) {
     let mut state = TRACE_STATE.lock();
     state.write(TraceEvent::VmProtect, 0, addr, size, b"vmprotect");
 }
@@ -467,14 +476,14 @@ pub fn trace_file_close(fd: u32) {
 
 /// Trace file read
 #[inline]
-pub fn trace_file_read(fd: u32, count: u32, offset: u32) {
+pub fn trace_file_read(fd: u32, count: u32, _offset: u32) {
     let mut state = TRACE_STATE.lock();
     state.write(TraceEvent::FileRead, 0, fd, count, b"read");
 }
 
 /// Trace file write
 #[inline]
-pub fn trace_file_write(fd: u32, count: u32, offset: u32) {
+pub fn trace_file_write(fd: u32, count: u32, _offset: u32) {
     let mut state = TRACE_STATE.lock();
     state.write(TraceEvent::FileWrite, 0, fd, count, b"write");
 }
@@ -577,7 +586,7 @@ impl TraceStats {
     pub fn category_count(&self, category: &str) -> u32 {
         let mut count = 0u32;
         for i in 0..32 {
-            let event = unsafe { core::mem::transmute(i as u8) };
+            let event: TraceEvent = unsafe { core::mem::transmute(i as u8) };
             if event.category() == category {
                 count += self.event_counts[i];
             }
@@ -659,9 +668,16 @@ pub fn dump_trace() {
     common::info!("=========================================");
 }
 
-/// Get trace buffer for external access
+/// Get trace buffer for external access.
+///
+/// The trace lock must remain held while the caller reads the buffer, so the
+/// guard is intentionally leaked (the static lives for the whole kernel run).
 pub fn get_buffer() -> &'static [TraceEntry; TRACE_BUFFER_SIZE] {
-    &TRACE_STATE.lock().buffer
+    let guard = TRACE_STATE.lock();
+    let buffer: &'static [TraceEntry; TRACE_BUFFER_SIZE] =
+        unsafe { &*(&guard.buffer as *const _) };
+    core::mem::forget(guard);
+    buffer
 }
 
 /// Reset trace buffer

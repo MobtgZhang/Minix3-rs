@@ -6,6 +6,7 @@
 //!
 //! Reference: C Minix kernel/system/do_sprofile.c
 
+use alloc::vec::Vec;
 use spin::Mutex;
 use common::Endpoint;
 

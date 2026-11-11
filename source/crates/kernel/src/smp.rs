@@ -9,7 +9,7 @@
 //! - Per-CPU data structures
 //! - Multi-core scheduler integration
 
-#![no_std]
+
 
 use spin::Mutex;
 
@@ -264,51 +264,40 @@ impl<'a> Drop for SpinlockGuard<'a> {
 /// Per-CPU data storage
 pub struct PerCpuData {
     cpu_id: u32,
-    stack_base: u64,
-    stack_size: u64,
-    idle_thread: *mut Thread,
+    state: CpuState,
     current_thread: *mut Thread,
-    scheduler_lock: Spinlock,
     tlb_shootdowns_needed: bool,
     tlb_shootdown_list: [u64; 64],
     tlb_shootdown_count: usize,
     irq_nesting: u32,
-    kernel_sp: u64,
-    user_sp: u64,
 }
+
+// SAFETY: PerCpuData is stored in a per-CPU global table guarded by a spin
+// lock; the raw Thread pointers are only dereferenced on the owning CPU.
+unsafe impl Send for PerCpuData {}
 
 impl PerCpuData {
     pub fn new(cpu_id: u32) -> Self {
         Self {
             cpu_id,
-            stack_base: 0,
-            stack_size: 0,
-            idle_thread: core::ptr::null_mut(),
+            state: CpuState::Unknown,
             current_thread: core::ptr::null_mut(),
-            scheduler_lock: Spinlock::new(),
             tlb_shootdowns_needed: false,
             tlb_shootdown_list: [0; 64],
             tlb_shootdown_count: 0,
             irq_nesting: 0,
-            kernel_sp: 0,
-            user_sp: 0,
         }
     }
 
-    pub fn new_with_stack(cpu_id: u32, stack_base: u64, stack_size: u64) -> Self {
+    pub fn new_with_stack(cpu_id: u32, _stack_base: u64, _stack_size: u64) -> Self {
         Self {
             cpu_id,
-            stack_base,
-            stack_size,
-            idle_thread: core::ptr::null_mut(),
+            state: CpuState::Initializing,
             current_thread: core::ptr::null_mut(),
-            scheduler_lock: Spinlock::new(),
             tlb_shootdowns_needed: false,
             tlb_shootdown_list: [0; 64],
             tlb_shootdown_count: 0,
             irq_nesting: 0,
-            kernel_sp: 0,
-            user_sp: 0,
         }
     }
 
@@ -339,7 +328,7 @@ impl PerCpuData {
                 let addr = self.tlb_shootdown_list[i];
                 unsafe {
                     core::arch::asm!(
-                        "invlpg ({0})",
+                        "invlpg [{0}]",
                         in(reg) addr,
                         options(nostack)
                     );
@@ -405,47 +394,54 @@ pub mod apic {
     use super::*;
 
     /// Read from Local APIC register
+    /// Read from a Local APIC register (`reg` is the byte offset used by
+    /// the MMIO layout, e.g. APIC_ID = 0x20; MMIO registers are 32-bit
+    /// units so the register index is scaled by 4 elsewhere — here the
+    /// constants already carry byte offsets).
     pub fn read(reg: usize) -> u32 {
-        let addr = get_lapic_base();
-        if addr == 0 {
+        let base = get_lapic_base();
+        if base == 0 {
             return 0;
         }
         unsafe {
-            core::ptr::read_volatile(addr as *const u32)
+            core::ptr::read_volatile((base + reg as u64) as *const u32)
         }
     }
 
-    /// Write to Local APIC register
+    /// Write to a Local APIC register (`reg` is the byte offset).
     pub fn write(reg: usize, value: u32) {
-        let addr = get_lapic_base();
-        if addr == 0 {
+        let base = get_lapic_base();
+        if base == 0 {
             return;
         }
         unsafe {
-            core::ptr::write_volatile(addr as *mut u32, value);
+            core::ptr::write_volatile((base + reg as u64) as *mut u32, value);
         }
     }
 
     /// Get Local APIC base address from MSR
     pub fn get_lapic_base() -> u64 {
-        let base: u64;
+        let lo: u32;
+        let hi: u32;
         unsafe {
             core::arch::asm!(
-                "mov $0x1B, %ecx",
+                "mov ecx, 0x1B",
                 "rdmsr",
-                out("eax") base,
-                out("edx") _,
+                out("eax") lo,
+                out("edx") hi,
                 options(nostack)
             );
         }
-        base & 0xFFFF_FFFFF_000
+        // IA32_APIC_BASE: bits 51:12 hold the base address; bit 11 is the
+        // enable flag and bit 8 marks the BSP.
+        (((hi as u64) << 32) | lo as u64) & 0xFFFF_FFFF_F000
     }
 
     /// Set Local APIC base address via MSR
     pub fn set_lapic_base(base: u64) {
         unsafe {
             core::arch::asm!(
-                "mov $0x1B, %ecx",
+                "mov ecx, 0x1B",
                 "wrmsr",
                 in("eax") base as u32,
                 in("edx") (base >> 32) as u32,
@@ -743,6 +739,7 @@ pub mod boot {
 
     /// Data passed to trampoline (at address 0x7000)
     #[repr(C)]
+    #[derive(Clone, Copy)]
     pub struct TrampolineData {
         /// Page directory physical address
         pub pgdir: u32,
@@ -770,13 +767,6 @@ pub mod boot {
 
     /// AP ready flag (set by AP when it starts executing kernel code)
     static mut AP_READY: [bool; MAX_CPUS] = [false; MAX_CPUS];
-
-    /// Low memory copy helper - writes a byte to a specific physical address
-    /// This is needed for writing to the real-mode trampoline area
-    unsafe fn write_phys_byte(addr: u16, value: u8) {
-        // Map the address directly - for 0x7000, it's identity mapped
-        core::ptr::write_volatile(addr as *mut u8, value);
-    }
 
     /// Initialize trampoline code in low memory
     /// Copies the trampoline code and sets up the data area
@@ -853,7 +843,16 @@ pub mod boot {
         for (i, slot) in table.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(cpu);
-                *CPU_COUNT.lock() = (i + 1).max(*CPU_COUNT.lock());
+                // NOTE: the count update must not lock CPU_COUNT while
+                // evaluating an assignment whose LHS already holds it —
+                // `*X.lock() = ..X.lock()..` deadlocks the spin mutex.
+                let new_count = (i + 1) as usize;
+                {
+                    let mut count = CPU_COUNT.lock();
+                    if new_count > *count {
+                        *count = new_count;
+                    }
+                }
                 return i;
             }
         }
@@ -1102,14 +1101,11 @@ pub mod percpu {
         PER_CPU_DATA.lock()
     }
 
-    /// Get per-CPU data for a specific CPU
-    pub fn get_cpu_data(cpu_id: u32) -> Option<PerCpuData> {
-        let data = PER_CPU_DATA.lock();
-        if (cpu_id as usize) < MAX_CPUS {
-            data[cpu_id as usize].clone()
-        } else {
-            None
-        }
+    /// Get the APIC ID for a CPU number by reversing the APIC_TO_CPU mapping.
+    /// (PerCpuData holds a Spinlock and cannot be cloned out of the table.)
+    pub fn get_cpu_apic_id(cpu_id: u32) -> Option<u8> {
+        let mapping = APIC_TO_CPU.lock();
+        (0..MAX_CPUS).find(|&i| mapping[i] == Some(cpu_id)).map(|i| i as u8)
     }
 
     /// Get current CPU ID (via APIC)
@@ -1141,7 +1137,7 @@ pub mod percpu {
     /// Set current thread for this CPU
     pub fn set_current_thread(cpu_id: u32, thread: *mut Thread) {
         let mut data = PER_CPU_DATA.lock();
-        if let Some(ref mut cpu_data) = data.get_mut(cpu_id as usize) {
+        if let Some(Some(cpu_data)) = data.get_mut(cpu_id as usize) {
             cpu_data.set_current_thread(thread);
         }
     }
@@ -1149,7 +1145,7 @@ pub mod percpu {
     /// Get current thread for this CPU
     pub fn get_current_thread(cpu_id: u32) -> Option<*mut Thread> {
         let data = PER_CPU_DATA.lock();
-        if let Some(ref cpu_data) = data.get(cpu_id as usize) {
+        if let Some(Some(cpu_data)) = data.get(cpu_id as usize) {
             Some(cpu_data.current_thread())
         } else {
             None
@@ -1160,7 +1156,7 @@ pub mod percpu {
     pub fn irq_enter() {
         let cpu_id = current_cpu_id();
         let mut data = PER_CPU_DATA.lock();
-        if let Some(ref mut cpu_data) = data.get_mut(cpu_id as usize) {
+        if let Some(Some(cpu_data)) = data.get_mut(cpu_id as usize) {
             cpu_data.irq_nesting += 1;
         }
     }
@@ -1169,7 +1165,7 @@ pub mod percpu {
     pub fn irq_exit() {
         let cpu_id = current_cpu_id();
         let mut data = PER_CPU_DATA.lock();
-        if let Some(ref mut cpu_data) = data.get_mut(cpu_id as usize) {
+        if let Some(Some(cpu_data)) = data.get_mut(cpu_id as usize) {
             cpu_data.irq_nesting = cpu_data.irq_nesting.saturating_sub(1);
         }
     }
@@ -1178,7 +1174,7 @@ pub mod percpu {
     pub fn in_interrupt() -> bool {
         let cpu_id = current_cpu_id();
         let data = PER_CPU_DATA.lock();
-        if let Some(ref cpu_data) = data.get(cpu_id as usize) {
+        if let Some(Some(cpu_data)) = data.get(cpu_id as usize) {
             cpu_data.irq_nesting > 0
         } else {
             false
@@ -1188,7 +1184,7 @@ pub mod percpu {
     /// Add TLB shootdown request for this CPU
     pub fn tlb_shootdown(cpu_id: u32, addr: u64) {
         let mut data = PER_CPU_DATA.lock();
-        if let Some(ref mut cpu_data) = data.get_mut(cpu_id as usize) {
+        if let Some(Some(cpu_data)) = data.get_mut(cpu_id as usize) {
             cpu_data.tlb_shootdown(addr);
         }
     }
@@ -1202,7 +1198,7 @@ pub mod percpu {
     /// Mark CPU as ready
     pub fn set_cpu_ready(cpu_id: u32, ready: bool) {
         let mut data = PER_CPU_DATA.lock();
-        if let Some(ref mut cpu_data) = data.get_mut(cpu_id as usize) {
+        if let Some(Some(cpu_data)) = data.get_mut(cpu_id as usize) {
             if ready {
                 cpu_data.state = CpuState::Running;
             }
@@ -1215,7 +1211,7 @@ pub mod percpu {
             return false;
         }
         let data = PER_CPU_DATA.lock();
-        if let Some(ref cpu_data) = data[cpu_id as usize] {
+        if let Some(Some(cpu_data)) = data.get(cpu_id as usize) {
             cpu_data.state == CpuState::Running || cpu_data.state == CpuState::Initializing
         } else {
             false
@@ -1336,7 +1332,10 @@ pub mod acpi {
     /// Enumerate CPUs from ACPI MADT table
     /// Returns number of CPUs found
     pub fn enumerate_cpus_from_madt() -> usize {
-        let rsdp = read_rsdp()?;
+        let rsdp = match read_rsdp() {
+            Some(r) => r,
+            None => return 0,
+        };
         
         // Get RSDT address (32-bit for ACPI 1.0)
         let rsdt_addr = rsdp.rsdt_addr as usize;
@@ -1345,7 +1344,7 @@ pub mod acpi {
         }
         
         // Read RSDT header to find XSDT or validate
-        let sig = unsafe { 
+        let _sig = unsafe { 
             let p = rsdt_addr as *const [u8; 4];
             *p 
         };
@@ -1439,9 +1438,14 @@ pub mod detect {
         // Get highest function
         let (max_leaf, _, _, _) = cpuid(0);
         
-        // Check for APIC
-        let (_, ebx, _, _) = cpuid(1);
-        features.has_apic = (ebx >> 9) & 1 != 0;
+        // Check for APIC (CPUID leaf 1, EDX bit 9 — the APIC feature flag;
+        // EBX holds the initial APIC ID in its high byte, not feature bits).
+        let (_, _, _, edx) = cpuid(1);
+        features.has_apic = (edx >> 9) & 1 != 0;
+        
+        // Check for x2APIC (CPUID leaf 1, ECX bit 21).
+        let (_, _, ecx1, _) = cpuid(1);
+        features.has_x2apic = (ecx1 >> 21) & 1 != 0;
         
         // Check extended features
         if max_leaf >= 7 {
@@ -1461,14 +1465,7 @@ pub mod detect {
         features.has_sse4_2 = (ecx >> 20) & 1 != 0;
         features.has_avx = (ecx >> 28) & 1 != 0;
         
-        // Check for x2APIC
-        if max_leaf >= 11 {
-            let (_, _, ecx, _) = cpuid(11);
-            features.has_x2apic = ecx != 0;
-        }
-        
         // Check for PGE (page global enable)
-        let (_, _, _, edx) = cpuid(1);
         features.has_pge = (edx >> 13) & 1 != 0;
         
         // Check for PAE
@@ -1507,7 +1504,7 @@ pub mod detect {
         unsafe {
             core::arch::asm!(
                 "pushf",
-                "pop {0}",
+                "pop {0:r}",
                 out(reg) flags,
                 options(nostack)
             );
@@ -1517,10 +1514,10 @@ pub mod detect {
         let _temp: u32;
         unsafe {
             core::arch::asm!(
-                "push {0}",
+                "push {0:r}",
                 "popf",
                 "pushf",
-                "pop {1}",
+                "pop {1:r}",
                 in(reg) new_flags,
                 out(reg) _temp,
                 options(nostack)
@@ -1531,7 +1528,7 @@ pub mod detect {
         unsafe {
             core::arch::asm!(
                 "pushf",
-                "pop {0}",
+                "pop {0:r}",
                 out(reg) result,
                 options(nostack)
             );
@@ -1546,12 +1543,23 @@ pub mod detect {
 /// SMP IPI handler state
 static SMP_HANDLER_STATE: Mutex<SmpHandlerState> = Mutex::new(SmpHandlerState::new());
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SmpHandlerState {
     sched_ipi_pending: bool,
     tlb_shootdown_addrs: [u64; 64],
     tlb_shootdown_count: usize,
     halt_requested: bool,
+}
+
+impl SmpHandlerState {
+    const fn new() -> Self {
+        Self {
+            sched_ipi_pending: false,
+            tlb_shootdown_addrs: [0; 64],
+            tlb_shootdown_count: 0,
+            halt_requested: false,
+        }
+    }
 }
 
 /// Initialize SMP IPI handlers
@@ -1576,7 +1584,7 @@ pub fn smp_sched_handler() {
 /// TLB shootdown IPI handler
 /// Called when another CPU modified page tables
 pub fn smp_tlb_handler() {
-    let mut state = SMP_HANDLER_STATE.lock();
+    let _state = SMP_HANDLER_STATE.lock();
     common::debug!("smp: TLB shootdown IPI received on CPU {}", percpu::current_cpu_id());
     
     // Flush all pending TLB entries
@@ -1598,9 +1606,21 @@ pub fn smp_halt_handler() {
     
     // Enter halt loop
     loop {
-        unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack));
-        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack)); }
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack)); }
     }
 }
 
@@ -1615,7 +1635,7 @@ fn flush_tlb_shootdown() {
             let addr = state.tlb_shootdown_addrs[i];
             unsafe {
                 core::arch::asm!(
-                    "invlpg ({0})",
+                    "invlpg [{0}]",
                     in(reg) addr,
                     options(nostack)
                 );
@@ -1631,8 +1651,9 @@ pub fn add_tlb_shootdown(addr: u64) {
     let mut state = SMP_HANDLER_STATE.lock();
     
     if state.tlb_shootdown_count < 64 {
-        state.tlb_shootdown_addrs[state.tlb_shootdown_count] = addr;
-        state.tlb_shootdown_count += 1;
+        let idx = state.tlb_shootdown_count;
+        state.tlb_shootdown_addrs[idx] = addr;
+        state.tlb_shootdown_count = idx + 1;
     }
 }
 
@@ -1672,9 +1693,29 @@ pub fn init() {
         return;
     }
 
+    // The LAPIC MMIO page is not RAM, so the UEFI identity map does not
+    // cover it — map it (identity) into the kernel page tables before any
+    // register access, otherwise the first read faults.
+    let lapic_base = apic::get_lapic_base();
+    if lapic_base == 0 {
+        common::info!("smp: LAPIC base is 0, running in UP mode");
+        return;
+    }
+    {
+        use crate::mm::pmap::{self, PteFlags};
+        let v = lapic_base as usize;
+        let p = lapic_base as usize;
+        let kpt = pmap::kernel_pt() as usize;
+        if pmap::map_single_page(kpt, v, p,
+            PteFlags::new().with_present().with_writable()).is_err()
+        {
+            common::info!("smp: could not map LAPIC page, running in UP mode");
+            return;
+        }
+    }
+
     // Enable local APIC
     apic::enable();
-
     // Get current CPU info (BSP)
     let apic_id = apic::get_id();
     let version = apic::get_version();
@@ -1770,8 +1811,8 @@ pub fn init_with_aps(pgdir: u64, kernel_entry: u64) {
 /// Send an IPI (Inter-Processor Interrupt) to a specific CPU
 pub fn send_ipi(cpu_id: u32, vector: u8) {
     // Get APIC ID for the target CPU
-    let apic_id = match percpu::get_cpu_data(cpu_id) {
-        Some(cpu) => cpu.apic_id,
+    let apic_id = match percpu::get_cpu_apic_id(cpu_id) {
+        Some(id) => id,
         None => {
             common::info!("smp: send_ipi - CPU {} not found", cpu_id);
             return;
@@ -1785,8 +1826,8 @@ pub fn send_ipi(cpu_id: u32, vector: u8) {
 
 /// Send INIT IPI to a specific CPU (for shutdown/reboot)
 pub fn send_init_ipi(cpu_id: u32) {
-    let apic_id = match percpu::get_cpu_data(cpu_id) {
-        Some(cpu) => cpu.apic_id,
+    let apic_id = match percpu::get_cpu_apic_id(cpu_id) {
+        Some(id) => id,
         None => return,
     };
 

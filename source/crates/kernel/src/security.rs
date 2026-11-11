@@ -15,7 +15,7 @@
 //! - `priv_`: Privilege structure for IPC and kernel call permissions
 //! - `ipc_filter`: IPC filtering for message-based access control
 
-#![no_std]
+
 
 // ============================================================================
 // Re-exports from submodules
@@ -113,7 +113,7 @@ fn get_random_u64() -> u64 {
         core::arch::asm!(
             "rdrand %rax",
             out("rax") val,
-            options(nomem, nostack, preserves_flags)
+            options(att_syntax, nomem, nostack, preserves_flags)
         );
     }
     val
@@ -128,7 +128,7 @@ pub mod smap {
     pub fn available() -> bool {
         let cr4: u64;
         unsafe {
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
         }
         (cr4 >> 20) & 1 != 0
     }
@@ -137,9 +137,9 @@ pub mod smap {
     pub fn enable() {
         unsafe {
             let mut cr4: u64;
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
             cr4 |= 1 << 20;
-            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(nostack));
+            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(att_syntax, nostack));
         }
     }
 
@@ -147,9 +147,9 @@ pub mod smap {
     pub fn disable() {
         unsafe {
             let mut cr4: u64;
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
             cr4 &= !(1 << 20);
-            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(nostack));
+            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(att_syntax, nostack));
         }
     }
 
@@ -157,18 +157,18 @@ pub mod smap {
     pub fn disable_temporarily<R, F: FnOnce() -> R>(f: F) -> R {
         unsafe {
             let mut cr4: u64;
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
             cr4 &= !(1 << 20);
-            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(nostack));
+            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(att_syntax, nostack));
         }
         
         let result = f();
         
         unsafe {
             let mut cr4: u64;
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
             cr4 |= 1 << 20;
-            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(nostack));
+            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(att_syntax, nostack));
         }
         
         result
@@ -184,7 +184,7 @@ pub mod smep {
     pub fn available() -> bool {
         let cr4: u64;
         unsafe {
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
         }
         (cr4 >> 20) & 1 != 0
     }
@@ -193,9 +193,9 @@ pub mod smep {
     pub fn enable() {
         unsafe {
             let mut cr4: u64;
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
             cr4 |= 1 << 20;
-            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(nostack));
+            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(att_syntax, nostack));
         }
     }
 
@@ -203,9 +203,9 @@ pub mod smep {
     pub fn disable() {
         unsafe {
             let mut cr4: u64;
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
             cr4 &= !(1 << 20);
-            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(nostack));
+            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(att_syntax, nostack));
         }
     }
 }
@@ -229,7 +229,7 @@ pub mod kpti {
     pub fn available() -> bool {
         let cr4: u64;
         unsafe {
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
         }
         (cr4 >> 17) & 1 != 0
     }
@@ -238,9 +238,9 @@ pub mod kpti {
     pub fn enable() {
         unsafe {
             let mut cr4: u64;
-            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(nostack));
+            core::arch::asm!("mov %cr4, %rax", out("rax") cr4, options(att_syntax, nostack));
             cr4 |= 1 << 17;
-            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(nostack));
+            core::arch::asm!("mov %rax, %cr4", in("rax") cr4, options(att_syntax, nostack));
         }
     }
 
@@ -256,18 +256,23 @@ pub mod kpti {
 
 /// Check if NX bit is available
 pub fn has_nx() -> bool {
-    let result: (u32, u32, u32, u32);
+    let edx_out: u32;
     unsafe {
+        // ebx is reserved by LLVM, so it cannot be an asm operand: save it in
+        // r8d around CPUID and restore it. Only the EDX output (NX bit 20)
+        // is needed.
         core::arch::asm!(
+            "mov r8d, ebx",
             "cpuid",
-            inout("eax") 1 => result.0,
-            out("ebx") result.1,
-            out("ecx") result.2,
-            out("edx") result.3,
+            "mov ebx, r8d",
+            inout("eax") 1u32 => _,
+            lateout("edx") edx_out,
+            lateout("r8d") _, // mark r8d as clobbered scratch
+            out("ecx") _,
             options(nostack)
         );
     }
-    (result.3 >> 20) & 1 != 0
+    (edx_out >> 20) & 1 != 0
 }
 
 // ============================================================================
@@ -302,7 +307,7 @@ pub unsafe fn copy_from_user(dst: &mut [u8], src: u64) -> bool {
     
     let src_ptr = src as *const u8;
     for (i, byte) in dst.iter_mut().enumerate() {
-        *byte = core::ptr::read_volatile(src_ptr.add(i));
+        *byte = unsafe { core::ptr::read_volatile(src_ptr.add(i)) };
     }
     true
 }
@@ -315,7 +320,7 @@ pub unsafe fn copy_to_user(dst: u64, src: &[u8]) -> bool {
     
     let dst_ptr = dst as *mut u8;
     for (i, &byte) in src.iter().enumerate() {
-        core::ptr::write_volatile(dst_ptr.add(i), byte);
+        unsafe { core::ptr::write_volatile(dst_ptr.add(i), byte) };
     }
     true
 }

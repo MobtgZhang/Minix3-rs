@@ -3,7 +3,7 @@
 //! This module implements Linux-style capabilities for fine-grained
 //! permission control.
 
-#![no_std]
+
 
 use spin::Mutex;
 use common::error::Error;

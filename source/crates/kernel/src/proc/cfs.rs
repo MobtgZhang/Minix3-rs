@@ -5,10 +5,9 @@
 //! (vruntime) which represents how much CPU time a process has received.
 //! The process with the lowest vruntime is selected to run next.
 
-#![no_std]
+
 
 use spin::Mutex;
-use core::cmp::Ordering;
 
 /// CFS scheduling constants
 pub const CFS_BASE_WEIGHT: u32 = 1024;  // nice 0 weight
@@ -109,7 +108,7 @@ impl CfsRunqueue {
         }
 
         // Re-sort by vruntime (simple bubble sort for small arrays)
-        for i in 0..self.count {
+        for _i in 0..self.count {
             for j in 0..self.count - 1 {
                 if self.entries[j].1 > self.entries[j + 1].1 {
                     self.entries.swap(j, j + 1);

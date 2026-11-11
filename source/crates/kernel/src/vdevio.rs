@@ -6,8 +6,8 @@
 //!
 //! Reference: C Minix kernel/system/do_vdevio.c
 
+use alloc::vec::Vec;
 use spin::Mutex;
-use common::Endpoint;
 
 /// Maximum number of port-value pairs in a single request
 pub const MAX_VDEVIO_PAIRS: usize = 256;
@@ -191,7 +191,7 @@ pub fn check_port_access(port: u16, count: u16, privileged: bool) -> bool {
 /// * `Err(Error::Perm)` on permission denied
 pub fn do_vdevio(
     request: DevIoType,
-    vec_ptr: u64,
+    _vec_ptr: u64,
     vec_size: usize,
     is_input: bool,
     privileged: bool,
@@ -217,12 +217,12 @@ pub fn do_vdevio(
 
     // Copy vector from user space
     // In a full implementation, this would use copy_from_user
-    let mut buffer = VDEVIO_STATE.buffer.lock();
+    let _buffer = VDEVIO_STATE.buffer.lock();
     // TODO: Actually copy from user space
     
     // Process each pair
     for i in 0..vec_size {
-        let offset = i * element_size;
+        let _offset = i * element_size;
         
         // Extract port and value from buffer
         // In a full implementation, we would read from the actual user buffer

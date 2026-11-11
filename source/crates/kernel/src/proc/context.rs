@@ -5,6 +5,6 @@
 //! This module simply re-exports it so the kernel can write
 //! `crate::proc::context::Context` and remain architecture-agnostic.
 
-#![no_std]
+
 
 pub use arch::context::Context;

@@ -10,8 +10,9 @@
 //! - Signal management
 //! - IPC filtering
 
-#![no_std]
 
+
+use alloc::boxed::Box;
 use spin::Mutex;
 use common::Endpoint;
 use crate::ipc_filter::IpcFilter;
@@ -140,7 +141,7 @@ impl MemRange {
 /// This structure defines the privileges and capabilities of a process.
 /// System processes each get their own structure, while all user processes
 /// share the USER privilege structure.
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 #[repr(C)]
 pub struct Privilege {
     /// Associated process number (-1 if none)
@@ -215,6 +216,16 @@ pub struct Privilege {
 
 impl Default for Privilege {
     fn default() -> Self {
+        Self::new_empty()
+    }
+}
+
+impl Privilege {
+    /// Create an empty privilege structure usable in const contexts.
+    ///
+    /// This mirrors [`Default::default()`] but is callable from `const fn`
+    /// (e.g. building the statically-sized privilege table).
+    pub const fn new_empty() -> Self {
         Self {
             s_proc_nr: -1,
             s_id: PRIV_ID_NONE,
@@ -244,9 +255,7 @@ impl Default for Privilege {
             s_state_entries: 0,
         }
     }
-}
 
-impl Privilege {
     /// Create a new privilege structure for a kernel task
     pub fn new_kernel_task(id: u16) -> Self {
         let mut pr = Self::default();
@@ -466,7 +475,7 @@ impl PrivilegeTable {
     /// Create a new empty privilege table
     pub const fn new() -> Self {
         Self {
-            table: [Privilege::default(); NR_SYS_PROCS],
+            table: [const { Privilege::new_empty() }; NR_SYS_PROCS],
             next_free: NR_STATIC_PRIV_IDS as u16,
         }
     }
@@ -493,7 +502,7 @@ impl PrivilegeTable {
     }
 
     /// Get a privilege structure by ID
-    pub fn get(&self, id: u16) -> Option<&'static Privilege> {
+    pub fn get(&self, id: u16) -> Option<&Privilege> {
         if id as usize >= NR_SYS_PROCS {
             return None;
         }
@@ -501,7 +510,7 @@ impl PrivilegeTable {
     }
 
     /// Get a mutable privilege structure by ID
-    pub fn get_mut(&mut self, id: u16) -> Option<&'static mut Privilege> {
+    pub fn get_mut(&mut self, id: u16) -> Option<&mut Privilege> {
         if id as usize >= NR_SYS_PROCS {
             return None;
         }
@@ -591,14 +600,18 @@ pub fn table() -> &'static Mutex<PrivilegeTable> {
     &PRIV_TABLE
 }
 
-/// Get a privilege by ID
-pub fn get_priv(id: u16) -> Option<&'static Privilege> {
-    PRIV_TABLE.lock().get(id)
+/// Run `f` with a reference to the privilege for `id`, holding the table lock
+/// only for the duration of the call.
+pub fn get_priv<R>(id: u16, f: impl FnOnce(&Privilege) -> R) -> Option<R> {
+    let table = PRIV_TABLE.lock();
+    table.get(id).map(f)
 }
 
-/// Get a mutable privilege by ID
-pub fn get_priv_mut(id: u16) -> Option<&'static mut Privilege> {
-    PRIV_TABLE.lock().get_mut(id)
+/// Run `f` with a mutable reference to the privilege for `id`, holding the
+/// table lock only for the duration of the call.
+pub fn get_priv_mut<R>(id: u16, f: impl FnOnce(&mut Privilege) -> R) -> Option<R> {
+    let mut table = PRIV_TABLE.lock();
+    table.get_mut(id).map(f)
 }
 
 /// Check if source can send IPC to destination
@@ -608,9 +621,8 @@ pub fn may_send_to(src_id: u16, dst_id: u16) -> bool {
 
 /// Check if a process can make a kernel call
 pub fn may_kcall(priv_id: u16, call_nr: u32) -> bool {
-    if let Some(pr) = get_priv(priv_id) {
-        pr.may_kcall(call_nr)
-    } else {
-        false
+    match get_priv(priv_id, |pr| pr.may_kcall(call_nr)) {
+        Some(result) => result,
+        None => false,
     }
 }

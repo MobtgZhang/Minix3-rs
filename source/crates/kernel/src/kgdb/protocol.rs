@@ -267,7 +267,7 @@ fn split_at_colon(data: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Parse hexadecimal u64
 fn parse_hex_u64(data: &[u8]) -> Result<u64, core::num::ParseIntError> {
-    let s = core::str::from_utf8(data).map_err(|_| core::num::IntErrorKind)?;;
+    let s = core::str::from_utf8(data).map_err(|_| core::num::IntErrorKind)?;
     u64::from_str_radix(s, 16)
 }
 

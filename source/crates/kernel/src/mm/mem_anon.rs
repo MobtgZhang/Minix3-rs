@@ -6,15 +6,15 @@
 //! - Anonymous page allocation on demand
 //! - madvise support (MADV_DONTNEED, MADV_WILLNEED, etc.)
 
-#![no_std]
+
 
 use crate::mm::pmap::{
-    self, PteFlags, PAGE_SIZE, lookup_page, map_region, unmap_region,
-    update_flags_region, flush_tlb, pte_make_ro, pte_make_rw,
+    PteFlags, PAGE_SIZE, lookup_page, map_region, unmap_region,
+    update_flags_region, flush_tlb,
 };
 
 /// Anonymous memory statistics
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct AnonStats {
     pub pages_allocated: usize,
     pub pages_cow: usize,
@@ -24,7 +24,13 @@ pub struct AnonStats {
 }
 
 /// Global anonymous memory statistics
-static ANON_STATS: spin::Mutex<AnonStats> = spin::Mutex::new(AnonStats::default());
+static ANON_STATS: spin::Mutex<AnonStats> = spin::Mutex::new(AnonStats {
+    pages_allocated: 0,
+    pages_cow: 0,
+    pages_copied: 0,
+    pages_freed: 0,
+    zero_pages: 0,
+});
 
 /// Zero page physical address (for copy-on-write zero optimization)
 static ZERO_PAGE_FRAME: spin::Once<usize> = spin::Once::new();
@@ -181,7 +187,7 @@ pub fn handle_cow_pagefault(pt_root: usize, vaddr: usize) -> Result<(), ()> {
     };
 
     // Check if this is actually a COW page (present but read-only)
-    if result.flags.writable || !result.flags.present {
+    if result.flags.is_writable() || !result.flags.is_present() {
         common::info!("anon: not a COW page at {:#x}", vaddr);
         return Err(());
     }
@@ -242,7 +248,7 @@ pub fn setup_cow_mapping(pt_root: usize, vaddr: usize) -> Result<(), ()> {
         None => return Err(()),
     };
 
-    if !result.flags.present {
+    if !result.flags.is_present() {
         return Err(());
     }
 
@@ -294,7 +300,7 @@ pub fn is_zero_page(frame: usize) -> bool {
     let ptr = frame as *const u64;
     let count = PAGE_SIZE / 8;
 
-    for i in 0..count {
+    for _i in 0..count {
         unsafe {
             if ptr.read_volatile() != 0 {
                 return false;

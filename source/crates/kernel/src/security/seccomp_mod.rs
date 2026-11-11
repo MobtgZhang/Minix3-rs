@@ -3,8 +3,9 @@
 //! This module provides the seccomp filter with actual enforcement
 //! capabilities integrated into the system call path.
 
-#![no_std]
 
+
+use alloc::vec::Vec;
 use spin::Mutex;
 use common::error::Error;
 

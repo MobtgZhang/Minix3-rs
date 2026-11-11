@@ -15,13 +15,15 @@
 //! - mmap/munmap/mprotect for memory management
 //! - Signal handling
 
-#![no_std]
+
 
 use common::consts::MSG_SIZE;
 use common::error::Error;
 use common::{Endpoint, RawMessage};
 
 use crate::ipc;
+use crate::proc::schedule;
+use crate::usys;
 
 /// Syscall numbers (must match `libsys::syscall::kc`).
 pub mod nr {
@@ -57,7 +59,7 @@ pub mod nr {
     pub const SYS_PADCONF: usize = 28;
     pub const SYS_DIAGCTL: usize = 29;
     // 30-57: additional syscalls
-    pub const SYS_STATectl: usize = 30;
+    pub const SYS_STATECTL: usize = 30;
     pub const SYS_SAFEMEMSET: usize = 31;
     pub const SYS_UPDATE: usize = 32;
     pub const SYS_VTIMER: usize = 33;
@@ -207,6 +209,25 @@ pub type SysResult = Result<i32, Error>;
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(call_nr: u32, args: *const u64) -> i32 {
     let args = unsafe { core::slice::from_raw_parts(args, MAX_ARGS) };
+    let a = |i: usize| -> u64 { if i < MAX_ARGS { args[i] } else { 0 } };
+
+    // --- User-space syscalls (ulib ABI: EXIT=1, FORK=2, READ=3, ...) ---
+    // These overlap with kernel syscall numbers but take priority since
+    // user programs invoke them via svc/ecall/syscall instructions.
+    match call_nr as usize {
+        1 => { usys::syscall_exit(a(0) as i32); }   // EXIT (never returns)
+        2 => return usys::syscall_fork() as i32,    // FORK
+        3 => return usys::syscall_read(a(0), a(1), a(2)) as i32,  // READ
+        4 => return usys::syscall_write(a(0), a(1), a(2)) as i32, // WRITE
+        5 => return usys::syscall_open(a(0), a(1)) as i32,   // OPEN
+        6 => return usys::syscall_close(a(0)) as i32,        // CLOSE
+        7 => return usys::syscall_execve(a(0), a(1), a(2)) as i32, // EXECVE
+        8 => return schedule::current_idx() as i32,     // GETPID
+        9 => return usys::syscall_wait4(a(2)) as i32,   // WAIT4
+        10 => return usys::syscall_brk(a(0)) as i32,    // BRK
+        _ => {}
+    }
+
     let res: SysResult = match call_nr as usize {
         nr::SYS_NOOP => Ok(0),
         nr::SYS_EXIT => sys_exit(args),
@@ -238,7 +259,7 @@ pub extern "C" fn syscall_dispatch(call_nr: u32, args: *const u64) -> i32 {
         nr::SYS_PADCONF => sys_padconf(args),
         nr::SYS_DIAGCTL => sys_diagctl(args),
         nr::SYS_PRIVCTL => sys_privctl(args),
-        nr::SYS_STATectl => sys_statectl(args),
+        nr::SYS_STATECTL => sys_statectl(args),
         nr::SYS_SAFEMEMSET => sys_safememset(args),
         nr::SYS_UPDATE => sys_update(args),
         nr::SYS_VTIMER => sys_vtimer(args),
@@ -375,7 +396,7 @@ static mut SCRATCH: Option<RawMessage> = None;
 
 fn take_msg() -> RawMessage {
     arch::disable_irqs();
-    let m = unsafe { SCRATCH.take() }.unwrap_or_else(RawMessage::zeroed);
+    let m = unsafe { (*&raw mut SCRATCH).take() }.unwrap_or_else(RawMessage::zeroed);
     arch::enable_irqs();
     m
 }
@@ -516,7 +537,7 @@ fn sys_getinfo(args: &[u64]) -> SysResult {
             let ptr = args[2] as *mut u8;
             if !ptr.is_null() {
                 let image_count = crate::table::get_image_count();
-                let size = core::mem::size_of::<crate::table::BootImage>() * image_count;
+                let _size = core::mem::size_of::<crate::table::BootImage>() * image_count;
                 // In a full implementation, copy the boot image table to user space
                 common::debug!("sys_getinfo: GET_IMAGE {} entries", image_count);
             }
@@ -643,17 +664,15 @@ fn sys_vmctl(args: &[u64]) -> SysResult {
             if crate::vmrequest::resume(requestor) {
                 // Wake up the process that was waiting
                 let mut table = crate::proc::procs_lock();
-                if let Some(proc) = table.iter_mut() {
-                    for p in proc.iter_mut() {
-                        if let Some(ref mut proc) = p {
-                            if proc.endpoint == requestor {
-                                if proc.state == crate::proc::State::ReceiveBlocked {
-                                    proc.state = crate::proc::State::Ready;
-                                    common::debug!(
-                                        "sys_vmctl: resumed {:?} after VMREQUEST",
-                                        requestor
-                                    );
-                                }
+                for p in table.iter_mut() {
+                    if let Some(ref mut proc) = p {
+                        if proc.endpoint == requestor {
+                            if proc.state == crate::proc::State::ReceiveBlocked {
+                                proc.state = crate::proc::State::Ready;
+                                common::debug!(
+                                    "sys_vmctl: resumed {:?} after VMREQUEST",
+                                    requestor
+                                );
                             }
                         }
                     }
@@ -787,7 +806,7 @@ fn sys_runctl(args: &[u64]) -> SysResult {
         1 => {
             // RUNCTL_STOP - 停止进程
             if let Some(Some(ref mut p)) = proc {
-                p.state = crate::proc::pcb::State::Blocked;
+                p.state = crate::proc::pcb::State::Stopped;
                 common::info!("sys_runctl: STOP process {:?}", ep);
             }
             Ok(0)
@@ -913,7 +932,7 @@ fn sys_sigreturn(args: &[u64]) -> SysResult {
     Ok(0)
 }
 
-fn sys_trace(args: &[u64]) -> SysResult {
+fn sys_trace(_args: &[u64]) -> SysResult {
     // Process tracing (ptrace)
     Ok(0)
 }
@@ -1128,7 +1147,7 @@ fn sys_safememset(args: &[u64]) -> SysResult {
     sys_memset(&[addr as u64, c as u64, len as u64, 0, 0, 0])
 }
 
-fn sys_update(args: &[u64]) -> SysResult {
+fn sys_update(_args: &[u64]) -> SysResult {
     // RS_LU trigger - reincarnation server update
     Ok(0)
 }
@@ -1329,7 +1348,7 @@ fn sys_setgroups(args: &[u64]) -> SysResult {
 
 fn sys_getgroups(args: &[u64]) -> SysResult {
     let size = args[0] as usize;
-    let list_ptr = args[1] as usize;
+    let _list_ptr = args[1] as usize;
 
     if size > 16 {
         return Err(Error::Inval);
@@ -1340,7 +1359,7 @@ fn sys_getgroups(args: &[u64]) -> SysResult {
     Ok(0)
 }
 
-fn sys_idle(args: &[u64]) -> SysResult {
+fn sys_idle(_args: &[u64]) -> SysResult {
     // Hint that process has nothing to do
     Ok(0)
 }
@@ -1378,7 +1397,7 @@ fn sys_sched_set(args: &[u64]) -> SysResult {
         if let Some(ref mut proc) = p {
             if proc.endpoint == ep {
                 proc.priority = priority as u8;
-                proc.quantum = quantum as u32;
+                proc.quantum = quantum as u8;
                 common::info!("sys_sched_set: set priority={} quantum={} for {:?}", priority, quantum, ep);
                 return Ok(0);
             }
@@ -1663,7 +1682,7 @@ fn sys_mmap(args: &[u64]) -> SysResult {
             }
             // Check for overlap with existing regions
             let new_region = MemoryRegion::new(addr, addr + aligned_len, prot, flags);
-            let mut regions = PROCESS_REGIONS.lock();
+            let regions = PROCESS_REGIONS.lock();
             for r in regions.regions.iter() {
                 if let Some(ref existing) = r {
                     if new_region.overlaps(existing) {
@@ -1724,19 +1743,19 @@ fn sys_mmap(args: &[u64]) -> SysResult {
                     // Roll back: unmap any pages we've already mapped
                     for j in 0..i {
                         let rollback_vaddr = base + j * page_size;
-                        let _ = crate::mm::pmap::unmap_single_page(pt_root, rollback_vaddr);
+                        let _ = crate::mm::pmap::unmap_single_page(pt_root as usize, rollback_vaddr);
                     }
                     return Err(Error::NoMem);
                 }
             };
 
             // Map the frame into the page table
-            if crate::mm::pmap::map_single_page(pt_root, vaddr, frame, prot_flags).is_err() {
+            if crate::mm::pmap::map_single_page(pt_root as usize, vaddr, frame, prot_flags).is_err() {
                 // Roll back
                 crate::mm::dealloc_frame(frame);
                 for j in 0..i {
                     let rollback_vaddr = base + j * page_size;
-                    let _ = crate::mm::pmap::unmap_single_page(pt_root, rollback_vaddr);
+                    let _ = crate::mm::pmap::unmap_single_page(pt_root as usize, rollback_vaddr);
                 }
                 return Err(Error::NoMem);
             }
@@ -1827,17 +1846,17 @@ fn sys_mmap(args: &[u64]) -> SysResult {
                     // Roll back
                     for j in 0..i {
                         let rollback_vaddr = base + j * page_size;
-                        let _ = crate::mm::pmap::unmap_single_page(pt_root, rollback_vaddr);
+                        let _ = crate::mm::pmap::unmap_single_page(pt_root as usize, rollback_vaddr);
                     }
                     return Err(Error::NoMem);
                 }
             };
 
-            if crate::mm::pmap::map_single_page(pt_root, vaddr, frame, prot_flags).is_err() {
+            if crate::mm::pmap::map_single_page(pt_root as usize, vaddr, frame, prot_flags).is_err() {
                 crate::mm::dealloc_frame(frame);
                 for j in 0..i {
                     let rollback_vaddr = base + j * page_size;
-                    let _ = crate::mm::pmap::unmap_single_page(pt_root, rollback_vaddr);
+                    let _ = crate::mm::pmap::unmap_single_page(pt_root as usize, rollback_vaddr);
                 }
                 return Err(Error::NoMem);
             }
@@ -1900,7 +1919,7 @@ fn alloc_large_pages(
         }
     }
 
-    Ok(())
+    Ok(0)
 }
 
 /// Allocate huge pages (1GB) for hugetlb mappings
@@ -1943,7 +1962,7 @@ fn alloc_huge_pages(
         }
     }
 
-    Ok(())
+    Ok(0)
 }
 
 /// SYS_MMAP with MAP_HUGETLB - Map memory using large pages
@@ -2019,9 +2038,9 @@ fn sys_mmap_hugetlb(addr: usize, len: usize, prot: usize, flags: usize) -> SysRe
     let pt_root = crate::mm::pmap::pt_of(slot);
 
     if page_size == HUGE_PAGE_SIZE {
-        alloc_huge_pages(base, num_pages, prot, pt_root)?;
+        alloc_huge_pages(base, num_pages, prot, pt_root as usize)?;
     } else {
-        alloc_large_pages(base, num_pages, prot, pt_root)?;
+        alloc_large_pages(base, num_pages, prot, pt_root as usize)?;
     }
 
     // Add region tracking
@@ -2063,13 +2082,10 @@ fn sys_munmap(args: &[u64]) -> SysResult {
     let mut region_to_remove: Option<MemoryRegion> = None;
 
     for r in &mut regions.regions {
-        if let Some(ref region) = r {
-            if region.start == addr {
-                region_to_remove = Some(*region);
-                *r = None;
-                removed = true;
-                break;
-            }
+        if r.as_ref().map_or(false, |region| region.start == addr) {
+            region_to_remove = r.take();
+            removed = true;
+            break;
         }
     }
 
@@ -2084,7 +2100,7 @@ fn sys_munmap(args: &[u64]) -> SysResult {
             let num_pages = (region.end - region.start) / page_size;
             for i in 0..num_pages {
                 let vaddr = region.start + i * page_size;
-                let _ = crate::mm::pmap::unmap_single_page(pt_root, vaddr);
+                let _ = crate::mm::pmap::unmap_single_page(pt_root as usize, vaddr);
             }
 
             common::info!(
@@ -2173,11 +2189,6 @@ fn sys_madvise(args: &[u64]) -> SysResult {
 // Memory Locking System Calls
 // ============================================================================
 
-/// Constants for mlockall/munlockall
-const MCL_CURRENT: usize = 0x1;
-const MCL_FUTURE: usize = 0x2;
-const MCL_ONFAULT: usize = 0x4;
-
 /// SYS_MLOCK - Lock memory pages in RAM
 /// args: (addr, len)
 fn sys_mlock(args: &[u64]) -> SysResult {
@@ -2258,7 +2269,7 @@ fn sys_munlock(args: &[u64]) -> SysResult {
     }
 
     let slot = crate::proc::schedule::current_idx();
-    let pt_root = crate::mm::pmap::pt_of(slot);
+    let _pt_root = crate::mm::pmap::pt_of(slot);
 
     // Unlock each page using PCB's unlocking mechanism
     let mut table = crate::proc::procs_lock();
@@ -2433,8 +2444,8 @@ fn sys_dup2(args: &[u64]) -> SysResult {
 /// 6. Transitions to the new program
 fn sys_execve(args: &[u64]) -> SysResult {
     let path_ptr = args[0] as usize;
-    let argv_ptr = args[1] as usize;
-    let envp_ptr = args[2] as usize;
+    let _argv_ptr = args[1] as usize;
+    let _envp_ptr = args[2] as usize;
 
     if path_ptr == 0 {
         return Err(Error::Fault);
@@ -2524,12 +2535,6 @@ fn copy_path_from_user(ptr: usize) -> Option<[u8; 256]> {
     Some(buf)
 }
 
-/// Helper: get current process credentials
-fn get_current_creds() -> (u32, u32) {
-    // Returns (uid, gid) - simplified for now
-    (0, 0) // root for scaffold
-}
-
 /// SYS_MOUNT - Mount a filesystem
 /// args: (source_ptr, target_ptr, fstype_ptr, flags, data_ptr)
 fn sys_mount(args: &[u64]) -> SysResult {
@@ -2612,7 +2617,7 @@ fn sys_chdir(args: &[u64]) -> SysResult {
     // Construct VFS chdir message
     let mut msg = RawMessage::zeroed();
     msg.set_m_type(common::message::callnr::VFS_CHDIR);
-    msg.set_usize(4, path_ptr);
+    msg.set_u64(4, path_ptr as u64);
 
     // For a full implementation:
     // 1. Look up the path to verify it's a directory
@@ -2638,7 +2643,7 @@ fn sys_chroot(args: &[u64]) -> SysResult {
     // Chroot requires privileges - check capability
     let slot = crate::proc::schedule::current_idx();
     let table = crate::proc::procs_lock();
-    if let Some(ref proc) = table[slot] {
+    if let Some(ref _proc) = table[slot] {
         // In a full implementation, check CAP_SYS_CHROOT capability
         // For now, allow it
         common::info!("sys_chroot: root change acknowledged for slot {}", slot);
@@ -2665,7 +2670,7 @@ fn sys_chmod(args: &[u64]) -> SysResult {
     // Construct VFS chmod message
     let mut msg = RawMessage::zeroed();
     msg.set_m_type(common::message::callnr::VFS_CHMOD);
-    msg.set_usize(4, path_ptr);
+    msg.set_u64(4, path_ptr as u64);
     msg.set_u32(8, mode);
 
     // For a full implementation:
@@ -2697,7 +2702,7 @@ fn sys_chown(args: &[u64]) -> SysResult {
     // Construct VFS chown message
     let mut msg = RawMessage::zeroed();
     msg.set_m_type(common::message::callnr::VFS_CHOWN);
-    msg.set_usize(4, path_ptr);
+    msg.set_u64(4, path_ptr as u64);
     msg.set_u32(8, owner);
     msg.set_u32(12, group);
 
@@ -2763,7 +2768,7 @@ fn sys_access(args: &[u64]) -> SysResult {
     // Construct VFS access message
     let mut msg = RawMessage::zeroed();
     msg.set_m_type(common::message::callnr::VFS_ACCESS);
-    msg.set_usize(4, path_ptr);
+    msg.set_u64(4, path_ptr as u64);
     msg.set_u32(8, mode);
 
     // For a full implementation:
@@ -2844,39 +2849,9 @@ fn sys_newarch(args: &[u64]) -> SysResult {
 // ============================================================================
 
 /// Socket address families
-const AF_INET: i32 = 2;
 const AF_UNSPEC: i32 = 0;
-
-/// Socket types
-const SOCK_STREAM: i32 = 1;
-const SOCK_DGRAM: i32 = 2;
-const SOCK_RAW: i32 = 3;
-
-/// Socket level for getsockopt/setsockopt
-const SOL_SOCKET: i32 = 1;
-
-/// Socket options
-const SO_REUSEADDR: i32 = 2;
-const SO_KEEPALIVE: i32 = 9;
-const SO_LINGER: i32 = 13;
-const SO_ERROR: i32 = 4;
-const SO_TYPE: i32 = 3;
-
-/// IPv4 address structure
-#[repr(C)]
-struct SockaddrIn {
-    sin_family: u16,
-    sin_port: u16,
-    sin_addr: u32,
-    sin_zero: [u8; 8],
-}
-
-/// Socket option value structure
-#[repr(C)]
-struct Linger {
-    l_onoff: i32,
-    l_linger: i32,
-}
+const AF_UNIX: i32 = 1;
+const AF_INET: i32 = 2;
 
 // Replaced with enhanced socket implementation at end of file
 
@@ -2890,27 +2865,12 @@ const IPC_PRIVATE: i32 = 0;
 /// Shared memory flags
 const SHM_RDONLY: usize = 0o1000;
 const SHM_RND: usize = 0o2000;
-const SHM_REMAP: usize = 0o4000;
-const SHM_EXEC: usize = 0o10000;
 
 /// IPC command values
 const IPC_RMID: i32 = 0;
 const IPC_SET: i32 = 1;
 const IPC_STAT: i32 = 2;
 const IPC_CREAT: usize = 0o1000;
-
-/// Shared memory segment info structure
-#[repr(C)]
-struct ShmidDs {
-    shm_perm: u64,    // permissions
-    shm_segsz: usize, // segment size
-    shm_atime: u64,  // last attach time
-    shm_dtime: u64,  // last detach time
-    shm_ctime: u64,  // last change time
-    shm_cpid: u32,    // creator pid
-    shm_lpid: u32,   // last operator pid
-    shm_nattch: u32,  // number of attaches
-}
 
 /// Maximum shared memory segments
 const SHMMNI: usize = 128;
@@ -2930,12 +2890,10 @@ struct SharedSegment {
     pub frames: [usize; SHM_MAX_PAGES],  // Physical frames for shared memory pages
     pub num_frames: usize,                 // Actual number of frames
     pub refcount: u32,
-    pub pid: u32,  // creator pid
-    pub created: u64,
 }
 
 impl SharedSegment {
-    pub fn new(id: u32, key: i32, size: usize, addr: usize, pid: u32) -> Self {
+    pub fn new(id: u32, key: i32, size: usize, addr: usize) -> Self {
         Self {
             id,
             key,
@@ -2944,8 +2902,6 @@ impl SharedSegment {
             frames: [0; SHM_MAX_PAGES],
             num_frames: 0,
             refcount: 0,
-            pid,
-            created: arch::timer::now(),
         }
     }
 }
@@ -2959,7 +2915,6 @@ struct SharedMemoryTable {
 /// Per-process shared memory attachment tracking
 #[derive(Debug, Clone)]
 struct ShmAttachment {
-    shmid: u32,
     addr: usize,
     size: usize,
 }
@@ -2978,14 +2933,14 @@ static SHM_TABLE: spin::Mutex<SharedMemoryTable> = spin::Mutex::new(
 );
 
 impl SharedMemoryTable {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             segments: [const { None }; SHMMNI],
             next_id: 1,
         }
     }
 
-    pub fn alloc(&mut self, key: i32, size: usize, pid: u32) -> Option<(u32, usize)> {
+    pub fn alloc(&mut self, key: i32, size: usize, _pid: u32) -> Option<(u32, usize)> {
         if size > SHMMAX || size < SHMMIN {
             return None;
         }
@@ -3022,7 +2977,7 @@ impl SharedMemoryTable {
             }
         }
 
-        let mut seg = SharedSegment::new(id, key, size, addr, pid);
+        let mut seg = SharedSegment::new(id, key, size, addr);
         seg.frames = frames;
         seg.num_frames = num_pages;
         
@@ -3162,7 +3117,7 @@ fn sys_shmat(args: &[u64]) -> SysResult {
     } else {
         // Let kernel choose address - find a free region
         let slot = crate::proc::schedule::current_idx();
-        let pt_root = crate::mm::pmap::pt_of(slot);
+        let _pt_root = crate::mm::pmap::pt_of(slot);
         
         // Search for a gap in user space
         let user_base = VmSpace::get_user_base();
@@ -3231,11 +3186,11 @@ fn sys_shmat(args: &[u64]) -> SysResult {
         let frame = seg.frames[i];
 
         // Map the frame into the page table
-        if crate::mm::pmap::map_single_page(pt_root, vaddr, frame, prot_flags).is_err() {
+        if crate::mm::pmap::map_single_page(pt_root as usize, vaddr, frame, prot_flags).is_err() {
             // Roll back: unmap pages we've already mapped
             for j in 0..i {
                 let rollback_vaddr = addr + j * page_size;
-                let _ = crate::mm::pmap::unmap_single_page(pt_root, rollback_vaddr);
+                let _ = crate::mm::pmap::unmap_single_page(pt_root as usize, rollback_vaddr);
             }
             common::info!("sys_shmat: failed to map page at {:#x}", vaddr);
             return Err(Error::NoMem);
@@ -3249,7 +3204,6 @@ fn sys_shmat(args: &[u64]) -> SysResult {
     for i in 0..MAX_SHM_ATTACHMENTS {
         if attachments[i].is_none() {
             attachments[i] = Some(ShmAttachment {
-                shmid: shmid as u32,
                 addr,
                 size: seg.size,
             });
@@ -3258,7 +3212,7 @@ fn sys_shmat(args: &[u64]) -> SysResult {
     }
 
     // Attach to process
-    if let Some(ret_addr) = table.attach(shmid as u32) {
+    if let Some(_ret_addr) = table.attach(shmid as u32) {
         common::info!("sys_shmat: attached shmid={} at {:#x}", shmid, addr);
         Ok(addr as i32)
     } else {
@@ -3301,16 +3255,20 @@ fn sys_shmdt(args: &[u64]) -> SysResult {
         
         for i in 0..num_pages {
             let vaddr = shmaddr + i * page_size;
-            let _ = crate::mm::pmap::unmap_single_page(pt_root, vaddr);
+            let _ = crate::mm::pmap::unmap_single_page(pt_root as usize, vaddr);
         }
         
         // Update the global table
         let mut table = SHM_TABLE.lock();
+        let mut detach_id: Option<u32> = None;
         for seg in table.segments.iter_mut().flatten() {
             if seg.addr == shmaddr {
-                table.detach(seg.id);
+                detach_id = Some(seg.id);
                 break;
             }
+        }
+        if let Some(id) = detach_id {
+            table.detach(id);
         }
         
         common::info!(
@@ -3549,7 +3507,7 @@ fn sys_socket(args: &[u64]) -> SysResult {
 
     if domain != AF_INET && domain != AF_UNIX && domain != AF_UNSPEC {
         common::info!("sys_socket: unsupported domain {}", domain);
-        return Err(Error::NoProt);
+        return Err(Error::NoProto);
     }
 
     let socket_type = match stype & 0xFFFF {
@@ -3588,7 +3546,7 @@ fn sys_bind(args: &[u64]) -> SysResult {
 
     let sin_family = u16::from_le_bytes([addr_bytes[0], addr_bytes[1]]) as i32;
     if sin_family != AF_INET {
-        return Err(Error::NoProt);
+        return Err(Error::NoProto);
     }
 
     let sin_port = u16::from_be_bytes([addr_bytes[2], addr_bytes[3]]);
@@ -3628,7 +3586,7 @@ fn sys_listen(args: &[u64]) -> SysResult {
 
     if let Some(ref mut sock) = table[fd] {
         if sock.socket_type != KernelSocketType::Stream {
-            return Err(Error::NoProt);
+            return Err(Error::NoProto);
         }
         sock.state = KernelSocketState::Listening;
         Ok(0)
@@ -3652,7 +3610,7 @@ fn sys_accept(args: &[u64]) -> SysResult {
 
     if let Some(ref sock) = table[fd] {
         if sock.socket_type != KernelSocketType::Stream {
-            return Err(Error::NoProt);
+            return Err(Error::NoProto);
         }
         if sock.state != KernelSocketState::Listening {
             return Err(Error::NotConn);
@@ -3665,10 +3623,14 @@ fn sys_accept(args: &[u64]) -> SysResult {
     match socket_alloc(KernelSocketType::Stream, AF_INET) {
         Some(new_fd) => {
             let mut table = KERNEL_SOCKET_TABLE.lock();
+            let listen_info = match table[fd].as_ref() {
+                Some(s) => Some((s.local_addr, s.local_port)),
+                None => None,
+            };
             if let Some(ref mut new_sock) = table[new_fd] {
-                if let Some(ref listen_sock) = table[fd] {
-                    new_sock.local_addr = listen_sock.local_addr;
-                    new_sock.local_port = listen_sock.local_port;
+                if let Some((laddr, lport)) = listen_info {
+                    new_sock.local_addr = laddr;
+                    new_sock.local_port = lport;
                 }
                 new_sock.state = KernelSocketState::Connected;
             }
@@ -3698,7 +3660,7 @@ fn sys_connect(args: &[u64]) -> SysResult {
 
     let sin_family = u16::from_le_bytes([addr_bytes[0], addr_bytes[1]]) as i32;
     if sin_family != AF_INET {
-        return Err(Error::NoProt);
+        return Err(Error::NoProto);
     }
 
     let sin_port = u16::from_be_bytes([addr_bytes[2], addr_bytes[3]]);
@@ -3897,7 +3859,7 @@ fn sys_setsockopt(args: &[u64]) -> SysResult {
     let _optval_ptr = args[3] as usize;
     let _optlen = args[4] as usize;
 
-    let mut table = KERNEL_SOCKET_TABLE.lock();
+    let table = KERNEL_SOCKET_TABLE.lock();
     if fd >= MAX_KERNEL_SOCKETS || table[fd].is_none() {
         return Err(Error::BadF);
     }
@@ -4015,20 +3977,6 @@ fn sys_getpeername(args: &[u64]) -> SysResult {
     } else {
         Err(Error::BadF)
     }
-}
-
-/// Close a socket
-fn socket_close(fd: usize) -> Result<(), i32> {
-    if fd >= MAX_KERNEL_SOCKETS {
-        return Err(9);
-    }
-    let mut table = KERNEL_SOCKET_TABLE.lock();
-    if table[fd].is_none() {
-        return Err(9);
-    }
-    table[fd] = None;
-    common::info!("socket: closed fd={}", fd);
-    Ok(())
 }
 
 // ============================================================================
@@ -4248,30 +4196,6 @@ fn sys_getregid(_args: &[u64]) -> SysResult {
 // Real-time Signal System Calls
 // ============================================================================
 
-/// Signal action structure
-#[repr(C)]
-struct SigAction {
-    /// Signal handler or SIG_DFL/SIG_IGN
-    pub handler: u64,
-    /// Flags
-    pub flags: u64,
-    /// Restorer function
-    pub restorer: u64,
-    /// Signal mask
-    pub mask: u64,
-}
-
-/// Sigaltstack flags
-const SS_ONSTACK: u32 = 0x1;
-const SS_DISABLE: u32 = 0x2;
-
-/// Signal flags
-const SA_NOCLDSTOP: u32 = 0x1;
-const SA_SIGINFO: u32 = 0x4;
-const SA_RESTART: u32 = 0x2;
-const SA_NODEFER: u32 = 0x10;
-const SA_RESETHAND: u32 = 0x4;
-
 /// SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK
 const SIG_BLOCK: i32 = 0;
 const SIG_UNBLOCK: i32 = 1;
@@ -4431,9 +4355,9 @@ fn sys_rt_sigqueueinfo(args: &[u64]) -> SysResult {
     }
 
     // Find target process
-    let table = crate::proc::procs_lock();
+    let mut table = crate::proc::procs_lock();
 
-    for proc in table.iter() {
+    for proc in table.iter_mut() {
         if let Some(p) = proc {
             if (p.slot as i32) == pid {
                 if sig >= 32 {
@@ -4657,7 +4581,7 @@ fn sys_readbios(args: &[u64]) -> SysResult {
         Ok(bytes_read) => {
             // Copy data to user space
             let ok = unsafe {
-                crate::mm::pmap::copy_to_user(bios_buf.as_ptr(), buf_ptr, bytes_read)
+                crate::mm::pmap::copy_to_user(buf_ptr, bios_buf.as_ptr(), bytes_read)
             };
             if ok {
                 Ok(bytes_read as i32)

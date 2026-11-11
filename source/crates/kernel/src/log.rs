@@ -10,6 +10,9 @@ pub struct KernelSink;
 
 impl Sink for KernelSink {
     fn write(&self, level: Level, msg: &str) {
+        // Serial only: the framebuffer console belongs to userland (the
+        // shell and applets print there), so kernel logs must never mix
+        // into user output on the VGA screen.
         arch::serial::write_str(level.as_str());
         arch::serial::write_str(": ");
         arch::serial::write_str(msg);
@@ -25,7 +28,10 @@ pub fn install() {
 }
 
 /// Direct write helpers used by the panic handler.
-pub fn write_str(s: &str) { arch::serial::write_str(s) }
+pub fn write_str(s: &str) {
+    arch::serial::write_str(s);
+    crate::fbcon::write_str(s);
+}
 
 pub fn write_byte(b: u8) { arch::console_putc(b); }
 

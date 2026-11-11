@@ -3,7 +3,7 @@
 //! Contains the state for each process including registers, scheduling info,
 //! signal handling, and memory management.
 
-#![no_std]
+
 
 use arch::context::Context;
 use common::Endpoint;
@@ -34,6 +34,34 @@ pub const fn slots() -> usize {
 
 /// Kernel stack size
 pub const KSTACK_SIZE: usize = 16 * 1024;
+
+/// Allocate a zeroed kernel stack. The stack is heap-backed rather than an
+/// inline array in `Process`, so copying a `Process` (e.g. on fork) does not
+/// copy a full 16 KiB stack and overflow the kernel stack itself.
+pub fn alloc_kstack() -> Option<usize> {
+    let layout = match core::alloc::Layout::from_size_align(KSTACK_SIZE, 16) {
+        Ok(l) => l,
+        Err(_) => return None,
+    };
+    let p = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if p.is_null() {
+        None
+    } else {
+        Some(p as usize)
+    }
+}
+
+/// Release a kernel stack previously returned by `alloc_kstack`.
+pub fn free_kstack(p: usize) {
+    if p == 0 {
+        return;
+    }
+    let layout = match core::alloc::Layout::from_size_align(KSTACK_SIZE, 16) {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    unsafe { alloc::alloc::dealloc(p as *mut u8, layout) };
+}
 
 /// Process control block
 #[derive(Copy, Clone)]
@@ -73,8 +101,8 @@ pub struct Process {
     pub slices_left: u8,
     /// CPU time accounting (rusage)
     pub accounting: u32,
-    /// Kernel stack
-    pub kstack: [u8; KSTACK_SIZE],
+    /// Kernel stack base address (heap-backed; 0 means unallocated)
+    pub kstack: usize,
     /// CPU affinity bitmask (which CPUs the process can run on)
     /// Bit i set means the process can run on CPU i
     pub cpu_affinity: u32,
@@ -184,7 +212,7 @@ impl Process {
             signal_mask: 0,
             slices_left: 0,
             accounting: 0,
-            kstack: [0u8; KSTACK_SIZE],
+            kstack: 0,
             cpu_affinity: 0xFFFFFFFF, // Can run on any CPU
             current_cpu: 0,
             vruntime: 0,
@@ -256,7 +284,7 @@ impl Process {
             signal_mask: 0,
             slices_left: 5,
             accounting: 0,
-            kstack: [0u8; KSTACK_SIZE],
+            kstack: 0,
             cpu_affinity: 0xFFFFFFFF, // Can run on any CPU
             current_cpu: 0,
             vruntime: 0,
@@ -304,6 +332,7 @@ impl Process {
         let mut n = [0u8; 32];
         let len = name.len().min(31);
         n[..len].copy_from_slice(&name[..len]);
+        let kstack = alloc_kstack().unwrap_or(0);
         
         Self {
             endpoint,
@@ -324,7 +353,7 @@ impl Process {
             signal_mask: 0,
             slices_left: 5,
             accounting: 0,
-            kstack: [0u8; KSTACK_SIZE],
+            kstack,
             cpu_affinity: 0xFFFFFFFF, // Can run on any CPU by default
             current_cpu: 0,
             vruntime: 0,
@@ -466,7 +495,7 @@ impl Process {
     pub fn calc_vruntime_delta(&self, delta_exec: u64) -> u64 {
         // Scale delta_exec by weight ratio
         // Higher weight = lower delta_vruntime = more CPU time
-        (delta_exec * 1024) / self.weight.max(1)
+        (delta_exec * 1024) / (self.weight.max(1) as u64)
     }
 
     /// Add to vruntime
@@ -484,11 +513,11 @@ impl Process {
     // ========================================================================
 
     /// Add a real-time signal to the queue
-    pub fn queue_rt_signal(&mut self, sig: u8, info: u64) -> bool {
+    pub fn queue_rt_signal(&mut self, sig: u8, _info: u64) -> bool {
         if sig < 32 || sig > 63 {
             return false; // Not a real-time signal
         }
-        let idx = (sig - 32) / 64;
+        let idx = ((sig - 32) / 64) as usize;
         let bit = (sig - 32) % 64;
         self.rt_pending[idx] |= 1u64 << bit;
         // In a full implementation, we would store siginfo_t somewhere
@@ -501,7 +530,7 @@ impl Process {
         if sig < 32 || sig > 63 {
             return false;
         }
-        let idx = (sig - 32) / 64;
+        let idx = ((sig - 32) / 64) as usize;
         let bit = (sig - 32) % 64;
         (self.rt_pending[idx] & (1u64 << bit)) != 0
     }
@@ -511,7 +540,7 @@ impl Process {
         if sig < 32 || sig > 63 {
             return;
         }
-        let idx = (sig - 32) / 64;
+        let idx = ((sig - 32) / 64) as usize;
         let bit = (sig - 32) % 64;
         self.rt_pending[idx] &= !(1u64 << bit);
     }
@@ -524,7 +553,7 @@ impl Process {
                 // Find least significant bit
                 for bit in 0..64 {
                     if (pending & (1u64 << bit)) != 0 {
-                        return Some(32 + i * 64 + bit);
+                        return Some((32 + i * 64 + bit) as u8);
                     }
                 }
             }
