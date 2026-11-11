@@ -1,76 +1,29 @@
-//! `id` – print user and group IDs
+//! `id` – print user and group IDs.
 
 #![no_std]
 #![no_main]
+#![allow(unsafe_op_in_unsafe_fn)]
 
-use common::info;
+extern crate alloc;
+extern crate ulib;
+
+use ulib::{getegid, geteuid, getgid, getpwuid, getuid, print, println};
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    ulib::print("panic: ");
+    if let Some(loc) = info.location() {
+        ulib::print(loc.file());
+        ulib::print(":");
+        ulib::print_u64(loc.line() as u64);
     }
+    ulib::print("\n");
+    ulib::exit(134);
 }
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
-    info!("id: starting");
-    
-    let uid = getuid();
-    let euid = geteuid();
-    let gid = getgid();
-    let egid = getegid();
-
-    write_str("uid=");
-    print_uint(uid);
-    write_str("(root) gid=");
-    print_uint(gid);
-    write_str("(root) egid=");
-    print_uint(egid);
-    write_str("(root) euid=");
-    print_uint(euid);
-    write_str("(root)\n");
-
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
-    }
-}
-
-fn getuid() -> u32 {
-    unsafe {
-        let mut r: u32 = 0;
-        core::arch::asm!("mov eax, 199; int 0x80", lateout("eax") r, options(nomem, nostack));
-        r
-    }
-}
-
-fn geteuid() -> u32 {
-    unsafe {
-        let mut r: u32 = 0;
-        core::arch::asm!("mov eax, 200; int 0x80", lateout("eax") r, options(nomem, nostack));
-        r
-    }
-}
-
-fn getgid() -> u32 {
-    unsafe {
-        let mut r: u32 = 0;
-        core::arch::asm!("mov eax, 201; int 0x80", lateout("eax") r, options(nomem, nostack));
-        r
-    }
-}
-
-fn getegid() -> u32 {
-    unsafe {
-        let mut r: u32 = 0;
-        core::arch::asm!("mov eax, 202; int 0x80", lateout("eax") r, options(nomem, nostack));
-        r
-    }
-}
-
-fn print_uint(n: u32) {
+fn print_u32(n: u32) {
     if n == 0 {
-        write_byte(b'0');
+        print("0");
         return;
     }
     let mut buf = [0u8; 10];
@@ -81,24 +34,36 @@ fn print_uint(n: u32) {
         x /= 10;
         i += 1;
     }
-    for j in (0..i).rev() {
-        write_byte(buf[j]);
+    while i > 0 {
+        i -= 1;
+        print(&core::str::from_utf8(&buf[i..i + 1]).unwrap_or(""));
     }
 }
 
-fn write_str(s: &str) {
-    for b in s.bytes() { write_byte(b); }
-}
-
-fn write_byte(b: u8) {
-    use common::{Endpoint, RawMessage};
-    use libsys::ipc as sysipc;
-    let tty = Endpoint::new(0x32);
-    let mut m = RawMessage::zeroed();
-    m.set_m_type(0x0004);
-    m.set_u32(4, 1);
-    m.set_u32(8, 1);
-    m.set_u32(12, 0);
-    m.write_bytes(16, &[b]);
-    let _ = sysipc::sendrec(tty, &mut m);
+#[no_mangle]
+pub extern "C" fn main(_argc: usize, _argv: *const *const u8) -> i32 {
+    let uid = getuid();
+    let euid = geteuid();
+    let gid = getgid();
+    let egid = getegid();
+    let uname = getpwuid(euid).unwrap_or_else(|| alloc::format!("uid-{}", euid));
+    let gname = getpwuid(egid).unwrap_or_else(|| alloc::format!("gid-{}", egid));
+    print("uid=");
+    print_u32(uid);
+    print("(");
+    print(&uname);
+    print(") gid=");
+    print_u32(gid);
+    print("(");
+    print(&gname);
+    print(") euid=");
+    print_u32(euid);
+    print("(");
+    print(&uname);
+    print(") egid=");
+    print_u32(egid);
+    print("(");
+    print(&gname);
+    println(")");
+    0
 }

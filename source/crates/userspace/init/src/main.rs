@@ -13,7 +13,14 @@ use common::info;
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
     }
 }
 
@@ -35,15 +42,19 @@ pub extern "C" fn _start() -> ! {
     // Parse a fake /etc/rc.
     info!("uinit: reading /etc/rc");
 
-    // Spawn getty on /dev/tty0.
-    spawn("/sbin/getty\0", &["tty0\0"]);
-
-    // Finally exec the shell on /dev/console.
+    // Spawn the shell directly on the console for now.
     spawn("/sbin/ush\0", &["-l\0"]);
 
     // If exec fails, busy-loop.
     loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
     }
 }
 

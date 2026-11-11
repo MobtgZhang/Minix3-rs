@@ -1,73 +1,70 @@
-//! `ulogin` – minimal login prompt.
+//! `ulogin` – Minix3 login prompt.
+//!
+//! Prompts for a user name and password, verifies them against
+//! `/etc/passwd` + `/etc/shadow`, then switches to the matching uid/gid
+//! and execs `/sbin/ush`.
 
 #![no_std]
 #![no_main]
+#![allow(unsafe_op_in_unsafe_fn)]
+
+extern crate alloc;
+extern crate ulib;
+
+use alloc::vec::Vec;
+use ulib::{check_password, getpwnam, print, println, read_line, setgid, setuid};
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    ulib::print("panic: ");
+    if let Some(loc) = info.location() {
+        ulib::print(loc.file());
+        ulib::print(":");
+        ulib::print_u64(loc.line() as u64);
     }
+    ulib::print("\n");
+    ulib::exit(134);
 }
-
-use common::{Endpoint, RawMessage};
-use libsys::ipc as sysipc;
 
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
-    // Print a prompt, then exec the shell.
-    let mut m = RawMessage::zeroed();
-    m.set_m_type(0x0004); // TTY write
-    m.set_u32(4, 0);
-    m.set_u32(8, 8);
-    m.write_bytes(16, b"login: ");
-    let _ = sysipc::sendrec(Endpoint::new(0x32), &mut m);
-    spawn_shell()
-}
-
-fn spawn_shell() -> ! {
-    // Reuse PM_EXEC to exec /sbin/ush.
-    let mut m = RawMessage::zeroed();
-    m.set_m_type(common::message::callnr::PM_EXEC);
-    let p = b"/sbin/ush\0";
-    m.write_bytes(16, p);
-    let _ = sysipc::sendrec(Endpoint::new(0x12), &mut m);
+pub extern "C" fn main(_argc: usize, _argv: *const *const u8) -> i32 {
     loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+        print("Minix3 login: ");
+        let name = read_line(true);
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+
+        print("Password: ");
+        let password = read_line(false);
+        let password = password.trim();
+        print("\n");
+
+        let Some((uid, gid, _name, _home, _shell)) = getpwnam(name) else {
+            println("Login incorrect");
+            continue;
+        };
+
+        if check_password(name, password) {
+            // Switch to the target user, then start the shell.
+            setgid(gid);
+            setuid(uid);
+            exec_shell();
+        } else {
+            println("Login incorrect");
+        }
     }
 }
 
-fn write_str(s: &str) {
-    for b in s.bytes() {
-        write_byte(b);
-    }
-}
-
-fn write_bytes(b: &[u8]) {
-    for &c in b {
-        write_byte(c);
-    }
-}
-
-fn write_byte(b: u8) {
-    let mut m = RawMessage::zeroed();
-    m.set_m_type(0x0004);
-    m.set_u32(4, 1);
-    m.set_u32(8, 1);
-    m.set_u32(12, 0);
-    m.write_bytes(16, &[b]);
-    let _ = sysipc::sendrec(Endpoint::new(0x32), &mut m);
-}
-
-fn read_byte() -> u8 {
-    let mut m = RawMessage::zeroed();
-    m.set_m_type(0x0003);
-    m.set_u32(4, 0);
-    m.set_u32(8, 1);
-    m.set_u32(12, 0);
-    if sysipc::sendrec(Endpoint::new(0x32), &mut m).is_ok() {
-        m.get_u8(16)
-    } else {
-        0
-    }
+fn exec_shell() -> ! {
+    let path = "/sbin/ush";
+    let mut strs: Vec<Vec<u8>> = Vec::new();
+    strs.push(b"ush\0".to_vec());
+    let mut ptrs: Vec<*const u8> = strs.iter().map(|s| s.as_ptr()).collect();
+    ptrs.push(core::ptr::null());
+    let _ = ulib::execve(path, &ptrs);
+    // execve failed.
+    let _ = ulib::write(2, b"ulogin: exec failed\n");
+    ulib::exit(127);
 }

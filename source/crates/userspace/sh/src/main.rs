@@ -13,10 +13,25 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
+use common::error::Error;
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
 use common::info;
@@ -351,16 +366,53 @@ fn builtin_cd(args: &[&[u8]]) {
 }
 
 fn builtin_pwd() {
-    // Query VFS for the current working directory
-    let mut msg = RawMessage::zeroed();
-    msg.set_m_type(callnr::VFS_GETCWD);
-    msg.set_u32(4, 0);  // buffer placeholder
-    msg.set_u32(8, 256); // size
-    if libsys::ipc::sendrec(VFS, &mut msg).is_ok() {
-        // For now, just print "/" since getcwd returns stub data
+    // Query VFS for the current working directory via VFS_GETCWD.
+    // msg[4] = buffer pointer, msg[8] = buffer size; reply:
+    // msg[4] = status, msg[8] = actual length, msg[12] = errno.
+    // ERANGE (errno 34) means the buffer was too small; grow and retry.
+    let mut buf = [0u8; 1024];
+    let mut size: usize = 256;
+    let mut tried_large = false;
+
+    loop {
+        let mut msg = RawMessage::zeroed();
+        msg.set_m_type(callnr::VFS_GETCWD);
+        msg.set_u32(4, buf.as_ptr() as u32);
+        msg.set_u32(8, size as u32);
+
+        if libsys::ipc::sendrec(VFS, &mut msg).is_err() {
+            write_str("pwd: I/O error\n");
+            return;
+        }
+
+        let status = msg.get_u32(4) as i32;
+        let errno = msg.get_u32(12) as i32;
+        if status < 0 || errno != 0 {
+            if errno == Error::Range.errno() && !tried_large && size < buf.len() {
+                // ERANGE: buffer too small – retry with the full buffer.
+                size = buf.len();
+                tried_large = true;
+                continue;
+            }
+            write_str("/\n");
+            return;
+        }
+
+        let len = msg.get_u32(8) as usize;
+        let len = len.min(size);
+        // In a full implementation the path was copied into `buf`.  The
+        // current VFS stub always reports the root cwd, so fall back to "/"
+        // when no usable path was returned.
+        let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(0);
+        if end > 0 {
+            if let Ok(s) = core::str::from_utf8(&buf[..end]) {
+                write_str(s);
+                write_byte(b'\n');
+                return;
+            }
+        }
         write_str("/\n");
-    } else {
-        write_str("/\n");
+        return;
     }
 }
 
@@ -457,7 +509,21 @@ fn builtin_exit(args: &[&[u8]]) {
     };
     write_str("exit\n");
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -648,7 +714,21 @@ fn exec_child(
 
     if cmd.is_empty() {
         loop {
-            unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
         }
     }
 
@@ -684,12 +764,40 @@ fn exec_child(
             write_dec(err as u64);
             write_str(")\n");
             loop {
-                unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
             }
         } else {
             write_str("ush: command too long\n");
             loop {
-                unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
             }
         }
     };
@@ -702,7 +810,21 @@ fn exec_child(
     write_dec(err as u64);
     write_str(")\n");
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "aarch64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "riscv64")]
+unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+#[cfg(target_arch = "loongarch64")]
+unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 

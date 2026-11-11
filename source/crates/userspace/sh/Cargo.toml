@@ -1,11 +1,11 @@
 [package]
-name = "ush"
+name = "sh"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "ush"
+name = "sh"
 path = "src/main.rs"
 
 [dependencies]

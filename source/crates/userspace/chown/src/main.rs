@@ -1,46 +1,55 @@
-//! `chown` – change file owner and group
+//! `chown` – change file owner and group.
 //!
-//! Usage: chown [-R] OWNER[:GROUP] FILE...
+//! Usage: chown [OWNER][:GROUP] FILE
 
 #![no_std]
 #![no_main]
+#![allow(unsafe_op_in_unsafe_fn)]
 
-use common::info;
+extern crate alloc;
+extern crate ulib;
+
+use ulib::{chown, print, println};
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    ulib::print("panic: ");
+    if let Some(loc) = info.location() {
+        ulib::print(loc.file());
+        ulib::print(":");
+        ulib::print_u64(loc.line() as u64);
     }
+    ulib::print("\n");
+    ulib::exit(134);
 }
 
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
-    info!("chown: starting");
-    
-    write_str("chown: change file owner and group\n");
-    write_str("Usage: chown [-R] OWNER[:GROUP] FILE...\n");
-    write_str("Options:\n");
-    write_str("  -R  Recursively change owner and group\n");
-    
-    loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+pub extern "C" fn main(_argc: usize, _argv: *const *const u8) -> i32 {
+    let args = ulib::argv_strs(_argc, _argv);
+    if args.len() < 3 {
+        println("usage: chown [OWNER][:GROUP] FILE");
+        return 1;
     }
+    let spec = &args[1];
+    let file = &args[2];
+
+    let (uid, gid) = parse_spec(spec);
+
+    let rc = chown(file, uid, gid);
+    if rc < 0 {
+        println(&alloc::format!("chown: cannot change owner of '{}'", file));
+        return 1;
+    }
+    0
 }
 
-fn write_str(s: &str) {
-    for b in s.bytes() { write_byte(b); }
-}
-
-fn write_byte(b: u8) {
-    use common::{Endpoint, RawMessage};
-    use libsys::ipc as sysipc;
-    let tty = Endpoint::new(0x32);
-    let mut m = RawMessage::zeroed();
-    m.set_m_type(0x0004);
-    m.set_u32(4, 1);
-    m.set_u32(8, 1);
-    m.set_u32(12, 0);
-    m.write_bytes(16, &[b]);
-    let _ = sysipc::sendrec(tty, &mut m);
+fn parse_spec(spec: &str) -> (u32, u32) {
+    if let Some((u, g)) = spec.split_once(':') {
+        let uid = u.parse::<u32>().unwrap_or(0);
+        let gid = g.parse::<u32>().unwrap_or(0);
+        (uid, gid)
+    } else {
+        let uid = spec.parse::<u32>().unwrap_or(0);
+        (uid, 0)
+    }
 }
