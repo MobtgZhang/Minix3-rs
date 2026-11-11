@@ -1,0 +1,11 @@
+[package]
+name = "fontlib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Scalable TrueType font parsing, rasterization and display for Minix3-Rust"
+
+[dependencies]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
