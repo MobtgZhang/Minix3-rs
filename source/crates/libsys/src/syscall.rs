@@ -5,7 +5,6 @@
 //! `arch` crate. This file only defines the user-facing API; the
 //! dispatch table lives in `arch::*::syscall`.
 
-#![no_std]
 
 use common::consts::MSG_SIZE;
 use common::{Endpoint, RawMessage};
@@ -82,10 +81,7 @@ pub mod kc {
 /// Invoke a kernel call with no arguments.
 #[inline(always)]
 pub fn sys_noop() -> i32 {
-    #[cfg(target_os = "uefi")]
-    { arch::current::userland::noop() }
-    #[cfg(not(target_os = "uefi"))]
-    { 0 }
+    arch::current::userland::noop()
 }
 
 /// Encode an IPC message into a fixed-size byte buffer.
@@ -114,18 +110,12 @@ pub fn message_with_type(m_type: u32) -> RawMessage {
 
 /// Process termination.
 pub fn sys_exit(status: i32) -> ! {
-    #[cfg(target_os = "uefi")]
-    { arch::current::userland::exit(status) }
-    #[cfg(not(target_os = "uefi"))]
-    { let _ = status; loop {} }
+    arch::current::userland::exit(status)
 }
 
 /// Ask the kernel for the current ticks since boot.
 pub fn sys_getticks() -> u64 {
-    #[cfg(target_os = "uefi")]
-    { arch::current::userland::getticks() }
-    #[cfg(not(target_os = "uefi"))]
-    { 0 }
+    arch::current::userland::getticks()
 }
 
 /// Look up information about an endpoint (used heavily by servers).

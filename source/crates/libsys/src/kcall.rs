@@ -2,7 +2,6 @@
 //! allows servers to invoke privileged operations (process control, etc.)
 //! that are not exposed as ordinary syscalls.
 
-#![no_std]
 
 use common::consts::MSG_SIZE;
 use common::error::Result;

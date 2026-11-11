@@ -10,7 +10,6 @@
 //! Every routine here packs the destination endpoint, the message pointer
 //! and the caller's endpoint into the syscall ABI.
 
-#![no_std]
 
 use common::consts::MSG_SIZE;
 use common::error::{Error, Result};

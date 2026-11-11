@@ -1,6 +1,5 @@
 //! Process environment helpers (argv, envp, env_get_prm).
 
-#![no_std]
 
 use core::ptr;
 
