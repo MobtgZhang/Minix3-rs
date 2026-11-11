@@ -51,9 +51,9 @@ pub unsafe fn read_cntpct() -> u64 {
 /// Read `CNTFRQ_EL0` – frequency of the system counter (Hz).
 #[inline(always)]
 pub unsafe fn read_cntfrq() -> u32 {
-    let v: u32;
+    let v: u64;
     asm!("mrs {v}, cntfrq_el0", v = out(reg) v, options(nomem, nostack, preserves_flags));
-    v
+    v as u32
 }
 
 /// Write `VBAR_EL1` – vector base address for EL1.
@@ -104,33 +104,37 @@ pub unsafe fn flush_tlb() {
 /// Minix3-Rust the kernel uses no FPU until user mode requires it.
 #[inline(never)]
 pub unsafe fn switch_context(prev: *mut Context, next: *const Context) {
+    // The offset layout below matches `Aarch64Context`:
+    //   gpr[0..29]  -> 0x00..0xE8
+    //   lr (x30)    -> 0xF0
+    //   elr         -> 0xF8
+    //   spsr        -> 0x100
+    //   sp          -> 0x108
+    //   fp          -> 0x110
+    //   pc          -> 0x118
+    //
+    // x8 and x9 are used as stable pointer registers and are not part of the
+    // callee-saved set restored here. `ret` resumes through the saved link
+    // register (x30), set by `set_kernel_context` / `seed_user_context`.
     asm!(
-        "sub sp, sp, #0x40",
-        "stp x29, x30, [sp, #0x30]",
-        "stp x27, x28, [sp, #0x20]",
-        "stp x25, x26, [sp, #0x10]",
-        "stp x23, x24, [sp, #0x00]",
-        "mov x9, sp",
-        "stp x19, x20, [{p}, #0x00]",
-        "stp x21, x22, [{p}, #0x10]",
-        "stp x23, x24, [{p}, #0x20]",
-        "stp x25, x26, [{p}, #0x30]",
-        "stp x27, x28, [{p}, #0x40]",
-        "stp x29, x30, [{p}, #0x50]",
-        "str x9,  [{p}, #0x60]",
-        "ldp x19, x20, [{n}, #0x00]",
-        "ldp x21, x22, [{n}, #0x10]",
-        "ldp x23, x24, [{n}, #0x20]",
-        "ldp x25, x26, [{n}, #0x30]",
-        "ldp x27, x28, [{n}, #0x40]",
-        "ldp x29, x30, [{n}, #0x50]",
-        "ldr x9,  [{n}, #0x60]",
-        "mov sp, x9",
-        "ldp x23, x24, [sp, #0x00]",
-        "ldp x25, x26, [sp, #0x10]",
-        "ldp x27, x28, [sp, #0x20]",
-        "ldp x29, x30, [sp, #0x30]",
-        "add sp, sp, #0x40",
+        // Save the outgoing callee-saved registers and stack pointer.
+        "mov x10, sp",
+        "stp x19, x20, [{p}, #0x98]",
+        "stp x21, x22, [{p}, #0xA8]",
+        "stp x23, x24, [{p}, #0xB8]",
+        "stp x25, x26, [{p}, #0xC8]",
+        "stp x27, x28, [{p}, #0xD8]",
+        "stp x29, x30, [{p}, #0xE8]",
+        "str x10,     [{p}, #0x108]",
+        // Restore the incoming callee-saved registers and stack pointer.
+        "ldr x10,     [{n}, #0x108]",
+        "ldp x19, x20, [{n}, #0x98]",
+        "ldp x21, x22, [{n}, #0xA8]",
+        "ldp x23, x24, [{n}, #0xB8]",
+        "ldp x25, x26, [{n}, #0xC8]",
+        "ldp x27, x28, [{n}, #0xD8]",
+        "ldp x29, x30, [{n}, #0xE8]",
+        "mov sp, x10",
         "ret",
         p = in(reg) prev,
         n = in(reg) next,

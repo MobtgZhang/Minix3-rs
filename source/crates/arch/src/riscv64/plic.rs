@@ -37,13 +37,13 @@ const PLIC_CLAIM_HART0: usize = 0x201004;
 #[inline(always)]
 unsafe fn plic_read(addr: usize) -> u32 {
     let v: u32;
-    asm!("lwu {v}, {a}(zero)", v = out(reg) v, a = "r"(addr), options(nostack, preserves_flags));
+    asm!("addi t5, {a}, 0; lwu {v}, 0(t5)", v = out(reg) v, a = in(reg) addr, options(nostack, preserves_flags));
     v
 }
 
 #[inline(always)]
 unsafe fn plic_write(addr: usize, val: u32) {
-    asm!("sw {v}, {a}(zero)", v = in(reg) val, a = "r"(addr), options(nostack, preserves_flags));
+    asm!("addi t5, {a}, 0; sw {v}, 0(t5)", v = in(reg) val, a = in(reg) addr, options(nostack, preserves_flags));
 }
 
 pub struct Plic;

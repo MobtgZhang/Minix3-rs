@@ -20,6 +20,7 @@ pub unsafe fn sbi_call(extension: u64, function: u64, args: [u64; 6]) -> i64 {
         lateout("a1") error,
         options(nostack, preserves_flags)
     );
+    let _ = value;
     error
 }
 

@@ -41,18 +41,18 @@ const CR_RXE:    u16 = 1 << 9; // Receive enable
 #[inline(always)]
 unsafe fn uart_read8(addr: usize) -> u8 {
     let v: u8;
-    asm!("ldr {v}, [{a}]", v = out(reg) v, a = in(reg) addr, options(nostack, preserves_flags));
+    asm!("ldrb {v:w}, [{a}]", v = out(reg) v, a = in(reg) addr, options(nostack, preserves_flags));
     v
 }
 
 #[inline(always)]
 unsafe fn uart_write8(addr: usize, val: u8) {
-    asm!("str {v}, [{a}]", v = in(reg) val, a = in(reg) addr, options(nostack, preserves_flags));
+    asm!("strb {v:w}, [{a}]", v = in(reg) val, a = in(reg) addr, options(nostack, preserves_flags));
 }
 
 #[inline(always)]
 unsafe fn uart_write16(addr: usize, val: u16) {
-    asm!("strh {v}, [{a}]", v = in(reg) val, a = in(reg) addr, options(nostack, preserves_flags));
+    asm!("strh {v:w}, [{a}]", v = in(reg) val, a = in(reg) addr, options(nostack, preserves_flags));
 }
 
 /// Initialise the PL011 UART at 115200-8N1.

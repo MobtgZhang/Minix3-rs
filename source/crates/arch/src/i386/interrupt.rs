@@ -8,26 +8,69 @@
 
 #![allow(dead_code)]
 
-use core::arch::asm;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::interrupt::InterruptController;
 
+use super::asm::{inb, outb};
+
+const PIC_MASTER_CMD: u16 = 0x20;
 const PIC_MASTER_DATA: u16 = 0x21;
+const PIC_SLAVE_CMD: u16 = 0xA0;
 const PIC_SLAVE_DATA: u16 = 0xA1;
 
 // OCW2: End-of-interrupt command (non-specific EOI).
 const PIC_OCW2_EOI: u8 = 0x20;
+// OCW3: read In-Service Register.
+const PIC_OCW3_READ_ISR: u8 = 0x0B;
 
-/// Placeholder keyboard interrupt handler. Full keyboard support is provided
-/// by the input server over IPC.
-pub fn keyboard_irq() {}
+// PS/2 keyboard scancode queue, mirrored from the x86_64 design: the IRQ1
+// handler reads the scancode from the keyboard data port (0x60) and enqueues
+// it here; the input driver (or poller) drains it with [`pop_scancode`].
+static KBD_QUEUE: [AtomicU8; 16] = [const { AtomicU8::new(0) }; 16];
+static KBD_HEAD: AtomicU8 = AtomicU8::new(0);
+static KBD_TAIL: AtomicU8 = AtomicU8::new(0);
+
+/// IRQ1 handler: acknowledge the 8259A and fetch the scancode from the
+/// keyboard controller. Reading the PS/2 data port also clears the "output
+/// buffer full" condition that asserted IRQ1.
+pub fn keyboard_irq() {
+    // Read the scancode from the keyboard data port. This acknowledges the
+    // keyboard controller (clears output-buffer-full) and de-asserts IRQ1.
+    let scancode = unsafe { inb(0x60) };
+
+    // Enqueue (drop if full).
+    let head = KBD_HEAD.load(Ordering::Relaxed);
+    let tail = KBD_TAIL.load(Ordering::Relaxed);
+    let next = tail.wrapping_add(1);
+    if next != head {
+        KBD_QUEUE[tail as usize].store(scancode, Ordering::Relaxed);
+        KBD_TAIL.store(next, Ordering::Relaxed);
+    }
+
+    // Acknowledge IRQ1 at the master 8259 (EOI is also sent by irq1_keyboard
+    // in idt.rs; a non-specific EOI here is idempotent).
+    unsafe { outb(PIC_MASTER_CMD, PIC_OCW2_EOI) };
+}
+
+/// Pop a scancode from the queue, if any.
+pub fn pop_scancode() -> Option<u8> {
+    let head = KBD_HEAD.load(Ordering::Relaxed);
+    let tail = KBD_TAIL.load(Ordering::Relaxed);
+    if head == tail {
+        return None;
+    }
+    let scancode = KBD_QUEUE[head as usize].load(Ordering::Relaxed);
+    KBD_HEAD.store(head.wrapping_add(1), Ordering::Relaxed);
+    Some(scancode)
+}
 
 /// Send an end-of-interrupt acknowledgement to the PIC(s).
 unsafe fn send_eoi(irq: u32) {
     if irq >= 8 {
-        asm!("out 0xA0, al", in("al") PIC_OCW2_EOI, options(nostack, preserves_flags));
+        unsafe { outb(PIC_SLAVE_CMD, PIC_OCW2_EOI) };
     }
-    asm!("out 0x20, al", in("al") PIC_OCW2_EOI, options(nostack, preserves_flags));
+    unsafe { outb(PIC_MASTER_CMD, PIC_OCW2_EOI) };
 }
 
 pub struct I386Pic;
@@ -37,23 +80,12 @@ impl InterruptController for I386Pic {
         // The PIC is already initialised in 8086/PC mode by idt.rs::pic_init().
         // Here we just unmask the timer (IRQ 0) and keyboard (IRQ 1).
         unsafe {
-            // Unmask IRQ 0 and IRQ 1 on master PIC (0 = enabled, 1 = masked).
-            // Bits: [0]=IRQ0, [1]=IRQ1, [2]=IRQ2(cascade), [3..7]=IRQ3..7.
-            // Mask all except 0,1,2: 0b11111000 = 0xF8.
-            asm!(
-                "in al, 0x21",
-                "and al, 0xF8", // unmask IRQ 0, 1, 2
-                "out 0x21, al",
-                options(nostack, preserves_flags)
-            );
-            // Unmask all IRQ lines on the slave PIC (0 = enabled).
-            // We enable the cascade (IRQ 2) so slave IRQs 8..15 reach the CPU.
-            asm!(
-                "in al, 0xA1",
-                "and al, 0xFB", // unmask IRQ 2 (cascade)
-                "out 0xA1, al",
-                options(nostack, preserves_flags)
-            );
+            // Mask all except IRQ 0, 1, 2 (cascade): 0b11111000 = 0xF8.
+            let mask = inb(PIC_MASTER_DATA);
+            outb(PIC_MASTER_DATA, mask & 0xF8);
+            // Unmask the cascade (IRQ 2) on the slave so IRQs 8..15 propagate.
+            let smask = inb(PIC_SLAVE_DATA);
+            outb(PIC_SLAVE_DATA, smask & 0xFB);
             common::info!("pic: i386 8259 PIC ready (timer+keyboard unmasked)");
         }
     }
@@ -65,9 +97,8 @@ impl InterruptController for I386Pic {
         unsafe {
             let port = if irq < 8 { PIC_MASTER_DATA } else { PIC_SLAVE_DATA };
             let bit = irq % 8;
-            let cur: u8;
-            asm!("in {v}, {p}", v = out("al") cur, p = in("dx") port, options(nostack, preserves_flags));
-            asm!("mov dx, {p}; out dx, al", v = in("al") cur & !(1u8 << bit), p = in("dx") port, options(nostack, preserves_flags));
+            let mask = inb(port);
+            outb(port, mask & !(1u8 << bit));
         }
     }
 
@@ -78,9 +109,8 @@ impl InterruptController for I386Pic {
         unsafe {
             let port = if irq < 8 { PIC_MASTER_DATA } else { PIC_SLAVE_DATA };
             let bit = irq % 8;
-            let cur: u8;
-            asm!("in {v}, {p}", v = out("al") cur, p = in("dx") port, options(nostack, preserves_flags));
-            asm!("mov dx, {p}; out dx, al", v = in("al") cur | (1u8 << bit), p = in("dx") port, options(nostack, preserves_flags));
+            let mask = inb(port);
+            outb(port, mask | (1u8 << bit));
         }
     }
 
@@ -95,21 +125,17 @@ impl InterruptController for I386Pic {
     }
 
     fn next_pending() -> Option<u32> {
-        // Read the in-service register (ISR) to find the highest-priority
-        // interrupt currently being handled. OCW3 with bit 5 set = read ISR.
+        // Read the In-Service Registers: write OCW3, then read the data port.
         unsafe {
-            // Send OCW3 to master: read ISR register.
-            asm!("in al, 0x20", out("al") _, options(nostack, preserves_flags));
-            let isr: u8;
-            asm!(
-                "mov al, 0x0B", // OCW3: read ISR
-                "out 0x20, al",
-                "in al, 0x20",
-                v = out("al") isr,
-                options(nostack, preserves_flags)
-            );
+            outb(PIC_MASTER_CMD, PIC_OCW3_READ_ISR);
+            let isr = inb(PIC_MASTER_DATA);
             if isr != 0 {
                 return Some(isr.trailing_zeros());
+            }
+            outb(PIC_SLAVE_CMD, PIC_OCW3_READ_ISR);
+            let isr = inb(PIC_SLAVE_DATA);
+            if isr != 0 {
+                return Some(8 + isr.trailing_zeros());
             }
         }
         None

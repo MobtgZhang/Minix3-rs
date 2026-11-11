@@ -57,7 +57,7 @@ pub fn getticks() -> u64 {
 pub unsafe fn syscall(call_nr: u32, args: *const u64) -> i32 {
     let ret: i32;
     asm!(
-        "li.d $a7, {nr}",
+        "move $a7, {nr}",
         "move $a0, {a}",
         "ld.d $a1, $a0, 8",
         "ld.d $a2, $a0, 16",

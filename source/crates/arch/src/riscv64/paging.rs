@@ -93,10 +93,12 @@ fn idx_l3(va: u64) -> usize { ((va as usize) >> 12) & 0x1FF }
 // ---------------------------------------------------------------------------
 
 fn alloc_table() -> Option<usize> {
-    let phys = crate::mm_phys_alloc()?;
-    let virt = super::phys_to_virt(phys);
+    let phys = unsafe { crate::mm_phys_alloc() }?;
+    // Page tables are built through physical pointers before/while `satp`
+    // is programmed. The identity mapping makes those addresses usable
+    // once Sv48 is enabled.
     unsafe {
-        core::ptr::write_bytes(virt as *mut u64, 0, PTE_COUNT);
+        core::ptr::write_bytes(phys as *mut u64, 0, PTE_COUNT);
     }
     Some(phys)
 }
@@ -106,37 +108,36 @@ fn alloc_table() -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 unsafe fn get_or_create_table_entry(
-    pgd_virt: usize,
+    pgd_phys: usize,
     level: usize,
     idx: usize,
 ) -> Result<usize, &'static str> {
-    let ptr = pte_ptr(pgd_virt, idx);
+    let ptr = pte_ptr(pgd_phys, idx);
     if pte_is_valid(*ptr) {
-        // Already points to a sub-table; extract its physical address and convert to virt.
+        // Already points to a sub-table; extract its physical address.
         Ok((*ptr & !0x3FF) as usize)
     } else {
         // Allocate a new sub-table.
         let phys = alloc_table().ok_or("out of memory")?;
-        let virt = super::phys_to_virt(phys);
         // Set PTE as a pointer to the next-level table.
         *ptr = (phys as u64) | PTE_V;
         common::info!("  paging: Sv48 L{}[{}] → table @ {:#x}", level, idx, phys);
-        Ok(virt)
+        Ok(phys)
     }
 }
 
-unsafe fn map_page(pgd_virt: usize, virt: usize, phys: usize, flags: u64) -> Result<(), &'static str> {
+unsafe fn map_page(pgd_phys: usize, virt: usize, phys: usize, flags: u64) -> Result<(), &'static str> {
     let l0_idx = idx_l0(virt as u64);
     let l1_idx = idx_l1(virt as u64);
     let l2_idx = idx_l2(virt as u64);
     let l3_idx = idx_l3(virt as u64);
 
     // Walk L0 → L1 → L2 → L3
-    let l1_virt = get_or_create_table_entry(pgd_virt, 0, l0_idx)?;
-    let l2_virt = get_or_create_table_entry(l1_virt, 1, l1_idx)?;
-    let l3_virt = get_or_create_table_entry(l2_virt, 2, l2_idx)?;
+    let l1_phys = get_or_create_table_entry(pgd_phys, 0, l0_idx)?;
+    let l2_phys = get_or_create_table_entry(l1_phys, 1, l1_idx)?;
+    let l3_phys = get_or_create_table_entry(l2_phys, 2, l2_idx)?;
 
-    let l3_ptr = pte_ptr(l3_virt, l3_idx);
+    let l3_ptr = pte_ptr(l3_phys, l3_idx);
     if pte_is_valid(*l3_ptr) {
         return Err("page already mapped");
     }
@@ -154,14 +155,13 @@ unsafe fn map_page(pgd_virt: usize, virt: usize, phys: usize, flags: u64) -> Res
 pub unsafe fn map_region(virt: usize, phys: usize, size: usize, flags: u64) -> Result<(), &'static str> {
     let mut cur_virt = virt & !PAGE_MASK;
     let end = virt + size;
-    // Read the current SATP to find the PGD root virtual address.
+    // Read the current SATP to find the physical PGD root.
     let satp = read_satp();
-    let pgd_phys = (satp & 0xFFFF_FFFF_F000) as usize;
-    let pgd_virt = super::phys_to_virt(pgd_phys);
+    let pgd_phys = ((satp & ((1u64 << 44) - 1)) << 12) as usize;
 
     while cur_virt < end {
         let page_phys = phys + (cur_virt - virt);
-        map_page(pgd_virt, cur_virt, page_phys, flags)?;
+        map_page(pgd_phys, cur_virt, page_phys, flags)?;
         cur_virt += 1 << 12;
     }
     Ok(())
@@ -172,8 +172,7 @@ pub unsafe fn unmap_region(virt: usize, size: usize) {
     let mut cur_virt = virt & !PAGE_MASK;
     let end = virt + size;
     let satp = read_satp();
-    let pgd_phys = (satp & 0xFFFF_FFFF_F000) as usize;
-    let pgd_virt = super::phys_to_virt(pgd_phys);
+    let pgd_phys = ((satp & ((1u64 << 44) - 1)) << 12) as usize;
 
     while cur_virt < end {
         let l3_idx = idx_l3(cur_virt as u64);
@@ -181,16 +180,16 @@ pub unsafe fn unmap_region(virt: usize, size: usize) {
         let l1_idx = idx_l1(cur_virt as u64);
         let l0_idx = idx_l0(cur_virt as u64);
 
-        let l0_ptr = pte_ptr(pgd_virt, l0_idx);
+        let l0_ptr = pte_ptr(pgd_phys, l0_idx);
         if !pte_is_valid(*l0_ptr) { cur_virt += 1usize << 39; continue; }
-        let l1_virt = super::phys_to_virt((*l0_ptr & !0x3FF) as usize);
-        let l1_ptr = pte_ptr(l1_virt, l1_idx);
+        let l1_phys = (*l0_ptr & !0x3FF) as usize;
+        let l1_ptr = pte_ptr(l1_phys, l1_idx);
         if !pte_is_valid(*l1_ptr) { cur_virt += 1usize << 30; continue; }
-        let l2_virt = super::phys_to_virt((*l1_ptr & !0x3FF) as usize);
-        let l2_ptr = pte_ptr(l2_virt, l2_idx);
+        let l2_phys = (*l1_ptr & !0x3FF) as usize;
+        let l2_ptr = pte_ptr(l2_phys, l2_idx);
         if !pte_is_valid(*l2_ptr) { cur_virt += 1usize << 21; continue; }
-        let l3_virt = super::phys_to_virt((*l2_ptr & !0x3FF) as usize);
-        let l3_ptr = pte_ptr(l3_virt, l3_idx);
+        let l3_phys = (*l2_ptr & !0x3FF) as usize;
+        let l3_ptr = pte_ptr(l3_phys, l3_idx);
 
         if pte_is_valid(*l3_ptr) {
             *l3_ptr = 0; // invalidate
@@ -209,19 +208,34 @@ pub unsafe fn init() {
 
     // Allocate the root PGD.
     let pgd_phys = alloc_table().expect("failed to allocate PGD");
-    let pgd_virt = super::phys_to_virt(pgd_phys);
-    common::info!("paging: PGD @ phys={:#x}, virt={:#x}", pgd_phys, pgd_virt);
+    common::info!("paging: PGD @ phys={:#x}", pgd_phys);
 
-    // Identity-map kernel memory.
-    // Kernel base (e.g. 0x8020_0000). Map 64 MiB as an example.
-    let kernel_base = super::kernel_phys_base();
-    let kernel_size = 64 * 1024 * 1024;
-    map_region(kernel_base, kernel_base, kernel_size, PTE_KERNEL_RW)
-        .expect("failed to map kernel region");
+    // Build both windows before `satp` is programmed. `map_page` works with
+    // physical pointers, so an unset `satp` cannot poison the root.
+    const RAM_BASE: usize = 0x80000000;
+    const RAM_WINDOW: usize = 1024 * 1024 * 1024; // 1 GiB covers QEMU RAM.
+
+    let mut cur = RAM_BASE;
+    while cur < RAM_BASE + RAM_WINDOW {
+        map_page(pgd_phys, cur, cur, PTE_KERNEL_RW)
+            .expect("failed to identity-map RAM");
+        cur += 1 << 12;
+    }
+
+    let upper = super::phys_to_virt(RAM_BASE);
+    cur = upper;
+    while cur < upper + RAM_WINDOW {
+        map_page(pgd_phys, cur, cur - upper + RAM_BASE, PTE_KERNEL_RW)
+            .expect("failed to map RAM in the upper window");
+        cur += 1 << 12;
+    }
+
     common::info!(
-        "paging: identity-mapped kernel {:#x}..{:#x}",
-        kernel_base,
-        kernel_base + kernel_size
+        "paging: mapped RAM identity=[{:#x},{:#x}) and upper=[{:#x},{:#x})",
+        RAM_BASE,
+        RAM_BASE + RAM_WINDOW,
+        upper,
+        upper + RAM_WINDOW
     );
 
     // Compute PPN of the root: physical address >> 12.

@@ -3,7 +3,7 @@
 //! Each architecture provides its own layout. This module contains the public API
 //! and per-ISA concrete structures.
 
-#![no_std]
+
 
 #[cfg(target_arch = "x86_64")]
 pub type Context = self::x86_64::X86_64Context;

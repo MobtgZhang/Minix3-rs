@@ -3,7 +3,7 @@
 //! The per-ISA concrete drivers live under `arch/<isa>/interrupt.rs`,
 //! but the rest of the kernel only depends on this trait.
 
-#![no_std]
+
 
 /// Platform-agnostic interrupt controller trait.
 ///

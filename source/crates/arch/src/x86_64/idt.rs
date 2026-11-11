@@ -43,6 +43,18 @@ impl IdtEntry {
         self.ist = 0;
         self.reserved = 0;
     }
+
+    /// Interrupt gate callable from ring 3 (DPL = 3) — used for the
+    /// `int 0x80` syscall gate.
+    fn set_user_gate(&mut self, handler: u64) {
+        self.offset_low = handler as u16;
+        self.offset_mid = (handler >> 16) as u16;
+        self.offset_high = (handler >> 32) as u32;
+        self.selector = 0x08;
+        self.type_attr = 0xEF; // present, 64-bit, DPL 3
+        self.ist = 0;
+        self.reserved = 0;
+    }
 }
 
 #[repr(C, packed)]
@@ -65,6 +77,91 @@ unsafe extern "C" fn default_handler() {
 
 #[link_section = ".text"]
 #[no_mangle]
+unsafe extern "C" fn exc0_handler() {
+    super::serial::putc(b'#');
+    super::serial::putc(b'0');
+    super::serial::putc(b'\n');
+    loop { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) }
+}
+
+#[link_section = ".text"]
+#[no_mangle]
+unsafe extern "C" fn exc1_handler() {
+    super::serial::putc(b'#');
+    super::serial::putc(b'1');
+    super::serial::putc(b'\n');
+    loop { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) }
+}
+
+#[inline]
+unsafe fn print_hex(v: u64) {
+    for i in (0..16).rev() {
+        let d = ((v >> (i * 4)) & 0xF) as u8;
+        super::serial::putc(if d < 10 { b'0' + d } else { b'a' + d - 10 });
+    }
+}
+
+#[link_section = ".text"]
+#[no_mangle]
+unsafe extern "C" fn exc6_handler() {
+    let rax: u64;
+    let rip: u64;
+    let cs: u64;
+    let rflags: u64;
+    let rsp: u64;
+    let ss: u64;
+    core::arch::asm!(
+        "mov {rax}, [rsp]",
+        "mov {rip}, [rsp + 8]",
+        "mov {cs}, [rsp + 16]",
+        "mov {rflags}, [rsp + 24]",
+        "mov {rsp}, [rsp + 32]",
+        "mov {ss}, [rsp + 40]",
+        rax = out(reg) rax, rip = out(reg) rip, cs = out(reg) cs,
+        rflags = out(reg) rflags, rsp = out(reg) rsp, ss = out(reg) ss,
+        options(nostack));
+    super::serial::putc(b'#');
+    super::serial::putc(b'6');
+    super::serial::putc(b' ');
+    super::serial::putc(b'r');
+    super::serial::putc(b'i');
+    super::serial::putc(b'p');
+    super::serial::putc(b'=');
+    print_hex(rip);
+    super::serial::putc(b' ');
+    super::serial::putc(b'c');
+    super::serial::putc(b's');
+    super::serial::putc(b'=');
+    print_hex(cs);
+    super::serial::putc(b' ');
+    super::serial::putc(b'r');
+    super::serial::putc(b'a');
+    super::serial::putc(b'x');
+    super::serial::putc(b'=');
+    print_hex(rax);
+    super::serial::putc(b' ');
+    super::serial::putc(b'r');
+    super::serial::putc(b's');
+    super::serial::putc(b'p');
+    super::serial::putc(b'=');
+    print_hex(rsp);
+    super::serial::putc(b' ');
+    super::serial::putc(b's');
+    super::serial::putc(b's');
+    super::serial::putc(b'=');
+    print_hex(ss);
+    super::serial::putc(b' ');
+    super::serial::putc(b'r');
+    super::serial::putc(b'f');
+    super::serial::putc(b'l');
+    super::serial::putc(b'=');
+    print_hex(rflags);
+    super::serial::putc(b'\n');
+    loop { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) }
+}
+
+#[link_section = ".text"]
+#[no_mangle]
 unsafe extern "C" fn irq0() {
     timer::on_tick();
     <Lapic as InterruptController>::ack(0);
@@ -76,6 +173,9 @@ unsafe extern "C" fn irq0() {
 #[no_mangle]
 unsafe extern "C" fn irq1() {
     super::interrupt::keyboard_irq();
+    // IRQ1 arrives through the 8259 PIC: EOI both the PIC (so the line
+    // is re-armed) and the LAPIC.
+    super::asm::outb(0x20, 0x20);
     <Lapic as InterruptController>::ack(1);
     <Lapic as InterruptController>::eoi(1);
     core::arch::asm!("iretq", options(nomem, preserves_flags));
@@ -84,6 +184,8 @@ unsafe extern "C" fn irq1() {
 #[link_section = ".text"]
 #[no_mangle]
 unsafe extern "C" fn irq14() {
+    // ATA primary arrives through the PIC: EOI it as well.
+    super::asm::outb(0x20, 0x20);
     <Lapic as InterruptController>::ack(14);
     <Lapic as InterruptController>::eoi(14);
     core::arch::asm!("iretq", options(nomem, preserves_flags));
@@ -111,18 +213,27 @@ unsafe extern "C" fn irq_dispatch() {
 }
 
 pub unsafe fn init() {
-    IDT[0].set_handler(default_handler as u64);
-    IDT[1].set_handler(default_handler as u64);
-    IDT[6].set_handler(default_handler as u64);
-    IDT[8].set_handler(double_fault_handler as u64);
-    IDT[13].set_handler(gpf_handler as u64);
-    IDT[14].set_handler(page_fault_handler as u64);
-    IDT[32].set_handler(irq0 as u64);
-    IDT[33].set_handler(irq1 as u64);
-    IDT[46].set_handler(irq14 as u64);
-    IDT[0x80].set_handler(super::syscall::syscall_entry as u64);
+    IDT[0].set_handler(exc0_handler as *const () as u64);
+    IDT[1].set_handler(exc1_handler as *const () as u64);
+    IDT[6].set_handler(exc6_handler as *const () as u64);
+    IDT[8].set_handler(double_fault_handler as *const () as u64);
+    IDT[13].set_handler(gpf_handler as *const () as u64);
+    // Page faults go through the full-save stub so ring-3 demand paging,
+    // COW and stack growth are resolvable instead of panicking.
+    IDT[14].set_handler(super::usermode::page_fault_entry as *const () as u64);
+    // Timer / keyboard keep volatile registers when interrupting ring 3.
+    IDT[32].set_handler(super::usermode::irq0_entry as *const () as u64);
+    IDT[33].set_handler(super::usermode::irq1_entry as *const () as u64);
+    IDT[46].set_handler(irq14 as *const () as u64);
+    // The syscall gate: reachable from ring 3 (int 0x80).
+    IDT[0x80].set_user_gate(super::usermode::user_syscall_entry as *const () as u64);
+    // Placeholder IPI vectors (registered for real once SMP lands) so a
+    // stray IPI cannot triple-fault the machine.
+    IDT[0xE0].set_handler(irq_dispatch as *const () as u64);
+    IDT[0xE1].set_handler(irq_dispatch as *const () as u64);
+    IDT[0xE2].set_handler(irq_dispatch as *const () as u64);
 
-    IDT_PTR.limit = (IDT.len() * size_of::<IdtEntry>() - 1) as u16;
+    IDT_PTR.limit = (IDT_ENTRIES * size_of::<IdtEntry>() - 1) as u16;
     IDT_PTR.base = &raw const IDT as u64;
     super::asm::lidt(&raw const IDT_PTR as *const u8);
 

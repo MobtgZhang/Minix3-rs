@@ -1,6 +1,6 @@
 //! Architecture-independent CPU utilities.
 
-#![no_std]
+
 
 /// Read the current instruction pointer (PC).
 #[inline(always)]

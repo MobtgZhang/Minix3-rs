@@ -208,10 +208,10 @@ pub unsafe fn unmap_region(virt: usize, size: usize) {
         let pt_i   = pt_idx(cur as u32);
 
         let pdpt_ptr = pte_ptr(pdpt_virt, pdpt_i);
-        if !pte_is_valid(*pdpt_ptr) { cur += 1u32 << 30; continue; }
+        if !pte_is_valid(*pdpt_ptr) { cur += 1usize << 30; continue; }
         let pd_virt = super::phys_to_virt((*pdpt_ptr & !0xFFF) as usize);
         let pd_ptr = pte_ptr(pd_virt, pd_i);
-        if !pte_is_valid(*pd_ptr) { cur += 1u32 << 21; continue; }
+        if !pte_is_valid(*pd_ptr) { cur += 1usize << 21; continue; }
         let pt_virt = super::phys_to_virt((*pd_ptr & !0xFFF) as usize);
         let pte = pte_ptr(pt_virt, pt_i);
         if pte_is_valid(*pte) {
@@ -243,7 +243,8 @@ pub unsafe fn init() {
 
     let kernel_base = super::kernel_phys_base();
     let kernel_size = 64 * 1024 * 1024;
-    map_region(kernel_base, kernel_base, kernel_size, 0u64)?;
+    map_region(kernel_base, kernel_base, kernel_size, 0u64)
+        .expect("failed to identity-map kernel region");
     common::info!(
         "paging: identity-mapped kernel {:#x}..{:#x}",
         kernel_base,

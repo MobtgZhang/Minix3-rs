@@ -7,69 +7,58 @@
 //!   eax = return value
 //!
 //! The syscall number space starts at 0 (defined by the kernel).
-
-#![allow(dead_code)]
+//!
+//! The IDT trap gate at vector 0x80 (installed by `idt.rs`) pushes SS/ESP/
+//! EFLAGS/CS/EIP and transfers to `syscall_entry` with the user general
+//! registers still intact, so the number and arguments can be read straight
+//! from the registers and forwarded to the common kernel dispatcher
+//! `syscall_dispatch(call_nr, args) -> i32`. The return value is written
+//! back into EAX before `iretd` (performed by the IDT handler in `idt.rs`).
 
 use core::arch::asm;
 
+extern "C" {
+    fn syscall_dispatch(call_nr: u32, args: *const u64) -> i32;
+}
+
 /// Syscall entry point – called from the IDT gate at vector 0x80.
-/// The handler is invoked with interrupts enabled and the user-space
-/// register context saved on the kernel stack by the CPU's interrupt
-/// mechanism. The `syscall_entry` function is placed in the `.text` section
-/// so its address can be loaded into the IDT.
 #[link_section = ".text"]
 #[no_mangle]
 pub unsafe extern "C" fn syscall_entry() {
-    // We need to read the saved registers from the stack.
-    // When the interrupt gate fires, the CPU pushes (in order):
-    //   EFLAGS, CS, EIP, error code (if present)
-    // The `pusha` instruction was NOT used, so registers are in their
-    // natural positions. The syscall number is in EAX.
-    //
-    // For a minimal implementation, we just return -ENOSYS in EAX.
-    // Full syscalls are dispatched by the kernel's syscall table.
-
-    // Read EAX (syscall number) from the stack frame.
-    // The CPU has already saved EFLAGS and CS; EIP was pushed by `int`.
-    // The handler is invoked via `call`, so the return address is on the stack.
-    //
-    // A real implementation would switch to the kernel stack (from the TSS),
-    // read the syscall number, look it up in a dispatch table, and call
-    // the handler function. Here we implement the skeleton.
-
-    // Save caller-saved registers.
+    // User registers are still intact on entry via the interrupt gate.
+    let nr: u32;
+    let a0: u32;
+    let a1: u32;
+    let a2: u32;
+    let a3: u32;
+    let a4: u32;
+    let a5: u32;
     asm!(
-        "push eax",
-        options(nostack)
+        "mov {nr}, eax",
+        "mov {a0}, ebx",
+        "mov {a1}, ecx",
+        "mov {a2}, edx",
+        "mov {a3}, esi",
+        "mov {a4}, edi",
+        "mov {a5}, ebp",
+        nr = out(reg) nr,
+        a0 = out(reg) a0,
+        a1 = out(reg) a1,
+        a2 = out(reg) a2,
+        a3 = out(reg) a3,
+        a4 = out(reg) a4,
+        a5 = out(reg) a5,
+        options(nostack, preserves_flags)
     );
 
-    // Call the kernel syscall dispatcher.
-    // The dispatcher will look at the syscall number in EAX and handle it.
-    // We pass a pointer to the stack frame (where EAX is saved).
-    let sp: u32;
-    asm!("mov {v}, esp", v = out(reg) sp, options(nostack, preserves_flags));
+    let args: [u64; 6] = [
+        a0 as u64, a1 as u64, a2 as u64, a3 as u64, a4 as u64, a5 as u64,
+    ];
+    let ret: i32 = syscall_dispatch(nr, args.as_ptr());
 
-    // Dispatch (placeholder – the kernel will fill this in).
-    dispatch_syscall(sp);
-
-    // Restore and return to user space via iret.
-    asm!("pop eax", options(nostack));
-    asm!("iretd", options(nomem, preserves_flags));
-}
-
-/// Dispatch a syscall given a pointer to the register frame on the stack.
-unsafe fn dispatch_syscall(_sp: u32) {
-    // In a real kernel this would:
-    // 1. Read the syscall number from the saved EAX on the stack.
-    // 2. Read arguments from the saved EBX, ECX, EDX, ESI, EDI, EBP.
-    // 3. Look up the syscall in a dispatch table.
-    // 4. Call the handler function.
-    // 5. Write the return value back to the saved EAX.
-    //
-    // For now, return -ENOSYS (-38) in the saved EAX slot.
-    // We do this by writing to the stack location where EAX was saved.
-    let eax_ptr = (_sp - 4) as *mut u32;
-    core::ptr::write_volatile(eax_ptr, !38u32 + 1); // -38 as signed 32-bit
+    // Write the return value back into EAX; `idt.rs::syscall_handler`
+    // follows this call with `iretd`, returning to user space.
+    asm!("mov eax, {0}", in(reg) ret, options(nostack, preserves_flags));
 }
 
 /// Initialise the INT 0x80 syscall interface.
@@ -78,12 +67,11 @@ pub unsafe fn init() {
     common::info!("syscall: i386 INT 0x80 initialised");
 }
 
-/// Perform a system call from kernel space (used by kernel code to make calls).
-/// This is a no-op on i386 since the kernel is in the same address space.
+/// Perform a system call from kernel space (used by kernel code to make
+/// calls). Dispatches to the common syscall dispatcher with up to three
+/// arguments; remaining arguments are zero.
 #[inline(always)]
-pub fn kernel_syscall(nr: u32, _a0: usize, _a1: usize, _a2: usize) -> i32 {
-    // The kernel can call directly into syscall handlers.
-    // For now this is a placeholder.
-    let _ = nr;
-    0
+pub fn kernel_syscall(nr: u32, a0: usize, a1: usize, a2: usize) -> i32 {
+    let args: [u64; 6] = [a0 as u64, a1 as u64, a2 as u64, 0, 0, 0];
+    unsafe { syscall_dispatch(nr, args.as_ptr()) }
 }

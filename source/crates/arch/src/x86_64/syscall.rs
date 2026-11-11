@@ -51,10 +51,7 @@ pub unsafe extern "C" fn syscall_entry() {
 /// Configure the IA32_STAR / IA32_LSTAR / IA32_FMASK MSRs and switch
 /// CS/SS to use the SYSCALL/SYSRET selectors.
 pub unsafe fn init() {
-    let star: u64 = 0x0018_0010;
-    let lstar = syscall_entry as u64;
-    let fmask: u64 = 0x200;
-    super::asm::wrmsr(0xC000_0081, star);
-    super::asm::wrmsr(0xC000_0082, lstar);
-    super::asm::wrmsr(0xC000_0084, fmask);
+    // Correct STAR layout (the old 0x0018_0010 made every `sysretq` #GP):
+    //   SYSRET  CS=0x18 SS=0x20, SYSCALL CS=0x08 SS=0x10.
+    super::usermode::init_star();
 }

@@ -24,17 +24,21 @@ const TABLE_SIZE: usize = PTE_COUNT * 8;
 
 /// Page shift (12 bits for 4 KiB pages).
 const PAGE_SHIFT: usize = 12;
+const PAGE_SIZE: usize = 1 << PAGE_SHIFT;
 
 /// Mask to extract offset within a 4 KiB page.
 const PAGE_MASK: usize = (1 << PAGE_SHIFT) - 1;
 
 // PTE bits (ARMv8-A page table entry format)
 const PTE_VALID: u64 = 1 << 0;
-const PTE_TABLE: u64 = 1 << 1; // Entry is a table descriptor (not a block/page)
+const PTE_TYPE_BLOCK: u64 = 0b01; // Block descriptor, L1/L2 only
+const PTE_TYPE_TABLE: u64 = 0b11; // Table descriptor, L0/L1/L2
+const PTE_TYPE_PAGE: u64 = 0b11;  // Page descriptor, L3 only
 const PTE_ACCESS: u64 = 1 << 10; // Access flag
 const PTE_SH: u64 = 3 << 8; // Shareability (Inner Shareable)
 const PTE_AP_RW_EL1: u64 = 0 << 6; // EL1 read/write, EL0 no access
 const PTE_ATTR_IDX_NORMAL: u64 = 0 << 2; // MAIR_EL1 index 0 = normal cached memory
+const PTE_ATTR_IDX_DEVICE: u64 = 1 << 2; // MAIR_EL1 index 1 = device memory
 
 // ---------------------------------------------------------------------------
 // MMIO helpers
@@ -47,6 +51,7 @@ unsafe fn write_sysreg(val: u64, reg: &str) {
         "TTBR1_EL1" => asm!("msr ttbr1_el1, {v}", v = in(reg) val, options(nostack, preserves_flags)),
         "TCR_EL1"   => asm!("msr tcr_el1, {v}",   v = in(reg) val, options(nostack, preserves_flags)),
         "MAIR_EL1"  => asm!("msr mair_el1, {v}",  v = in(reg) val, options(nostack, preserves_flags)),
+        "SCTLR_EL1" => asm!("msr sctlr_el1, {v}", v = in(reg) val, options(nostack, preserves_flags)),
         _ => unreachable!(),
     }
 }
@@ -101,11 +106,13 @@ fn pte_is_table(pte: u64) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Allocate a zeroed page table frame. Returns the physical address of the frame.
+///
+/// Page tables are manipulated through *physical* pointers while the MMU is
+/// still off, and the identity window maps all RAM afterwards. Never use the
+/// upper-half `phys_to_virt` address here: TTBR1 has not been programmed yet.
 fn alloc_table() -> Option<usize> {
-    let phys = crate::mm_phys_alloc()?;
-    // Zero the table (page tables must start as all zeros).
-    let virt = super::phys_to_virt(phys);
-    let ptr = virt as *mut u64;
+    let phys = unsafe { crate::mm_phys_alloc() }?;
+    let ptr = phys as *mut u64;
     unsafe {
         core::ptr::write_bytes(ptr, 0, PTE_COUNT);
     }
@@ -126,47 +133,49 @@ fn idx_level1(va: u64) -> usize { ((va as usize) >> 30) & 0x1FF }
 fn idx_level2(va: u64) -> usize { ((va as usize) >> 21) & 0x1FF }
 fn idx_level3(va: u64) -> usize { ((va as usize) >> 12) & 0x1FF }
 
-/// Map a single 4 KiB page. `pgd_virt` is the virtual address of the PGD.
-unsafe fn map_page(pgd_virt: usize, virt: usize, phys: usize, flags: u64) -> Result<(), &'static str> {
+/// Map a single 4 KiB page. `pgd_phys` is the *physical* address of the PGD.
+/// The kernel's identity window maps all RAM, so physical pointers remain
+/// valid during and after MMU setup.
+unsafe fn map_page(pgd_phys: usize, virt: usize, phys: usize, flags: u64) -> Result<(), &'static str> {
     let l0_idx = idx_level0(virt as u64);
     let l1_idx = idx_level1(virt as u64);
     let l2_idx = idx_level2(virt as u64);
     let l3_idx = idx_level3(virt as u64);
 
     // Level 0: walk to PUD
-    let l0_pte = pte_ptr(pgd_virt, l0_idx);
+    let l0_pte = pte_ptr(pgd_phys, l0_idx);
     if !pte_is_valid(*l0_pte) {
         let l1_phys = alloc_table().ok_or("out of memory")?;
-        let l1_virt = super::phys_to_virt(l1_phys);
-        *l0_pte = l1_phys | PTE_TABLE | PTE_ACCESS | PTE_SH | PTE_AP_RW_EL1 | PTE_ATTR_IDX_NORMAL;
-        common::info!("  paging: L0[{}] → L1 @ {:#x}", l0_idx, l1_phys);
+        *l0_pte = (l1_phys as u64) | PTE_TYPE_TABLE | PTE_ACCESS | PTE_SH | PTE_AP_RW_EL1 | PTE_ATTR_IDX_NORMAL;
+
     }
 
     // Level 1: walk to PMD
-    let l1_pte = pte_ptr(super::phys_to_virt((*l0_pte & 0xFFFF_FFFF_F000) as usize), l1_idx);
+    let l1_phys = (*l0_pte & 0xFFFF_FFFF_F000) as usize;
+    let l1_pte = pte_ptr(l1_phys, l1_idx);
     if !pte_is_valid(*l1_pte) {
         let l2_phys = alloc_table().ok_or("out of memory")?;
-        let l2_virt = super::phys_to_virt(l2_phys);
-        *l1_pte = l2_phys | PTE_TABLE | PTE_ACCESS | PTE_SH | PTE_AP_RW_EL1 | PTE_ATTR_IDX_NORMAL;
-        common::info!("  paging: L1[{}] → L2 @ {:#x}", l1_idx, l2_phys);
+        *l1_pte = (l2_phys as u64) | PTE_TYPE_TABLE | PTE_ACCESS | PTE_SH | PTE_AP_RW_EL1 | PTE_ATTR_IDX_NORMAL;
+
     }
 
     // Level 2: walk to PT
-    let l2_pte = pte_ptr(super::phys_to_virt((*l1_pte & 0xFFFF_FFFF_F000) as usize), l2_idx);
+    let l2_phys = (*l1_pte & 0xFFFF_FFFF_F000) as usize;
+    let l2_pte = pte_ptr(l2_phys, l2_idx);
     if !pte_is_valid(*l2_pte) {
         let l3_phys = alloc_table().ok_or("out of memory")?;
-        let l3_virt = super::phys_to_virt(l3_phys);
-        *l2_pte = l3_phys | PTE_TABLE | PTE_ACCESS | PTE_SH | PTE_AP_RW_EL1 | PTE_ATTR_IDX_NORMAL;
-        common::info!("  paging: L2[{}] → L3 @ {:#x}", l2_idx, l3_phys);
+        *l2_pte = (l3_phys as u64) | PTE_TYPE_TABLE | PTE_ACCESS | PTE_SH | PTE_AP_RW_EL1 | PTE_ATTR_IDX_NORMAL;
+
     }
 
     // Level 3: install the final page table entry
-    let l3_pte = pte_ptr(super::phys_to_virt((*l2_pte & 0xFFFF_FFFF_F000) as usize), l3_idx);
+    let l3_phys = (*l2_pte & 0xFFFF_FFFF_F000) as usize;
+    let l3_pte = pte_ptr(l3_phys, l3_idx);
     if pte_is_valid(*l3_pte) {
         return Err("page already mapped");
     }
     // Page table entry for a 4 KiB page: physical base address [47:12] + attributes
-    let entry = (phys as u64 & !PAGE_MASK as u64) | PTE_VALID | PTE_ACCESS | PTE_SH | PTE_AP_RW_EL1 | PTE_ATTR_IDX_NORMAL | flags;
+    let entry = (phys as u64 & !PAGE_MASK as u64) | PTE_TYPE_PAGE | PTE_ACCESS | PTE_SH | PTE_AP_RW_EL1 | PTE_ATTR_IDX_NORMAL | flags;
     *l3_pte = entry;
     Ok(())
 }
@@ -178,13 +187,25 @@ unsafe fn map_page(pgd_virt: usize, virt: usize, phys: usize, flags: u64) -> Res
 /// Map a region of virtual memory to physical memory with the given flags.
 /// `flags` are additional PTE bits (e.g. PTE_XN for no-execute).
 pub unsafe fn map_region(virt: usize, phys: usize, size: usize, flags: u64) -> Result<(), &'static str> {
+    let pgd_phys = (read_sysreg("TTBR1_EL1") & 0xFFFF_FFFF_F000) as usize;
+    map_region_with_root(pgd_phys, virt, phys, size, flags)
+}
+
+/// Map a region using an explicit root table. Used during initial MMU setup
+/// before TTBR1 has been programmed.
+pub unsafe fn map_region_with_root(
+    pgd_phys: usize,
+    virt: usize,
+    phys: usize,
+    size: usize,
+    flags: u64,
+) -> Result<(), &'static str> {
     let mut cur_virt = virt & !PAGE_MASK;
     let end = virt + size;
-    let pgd_virt = super::phys_to_virt(read_sysreg("TTBR1_EL1") & 0xFFFF_FFFF_F000);
 
     while cur_virt < end {
         let page_phys = phys + (cur_virt - virt);
-        map_page(pgd_virt, cur_virt, page_phys, flags)?;
+        map_page(pgd_phys, cur_virt, page_phys, flags)?;
         cur_virt += 1 << PAGE_SHIFT;
     }
     Ok(())
@@ -194,7 +215,7 @@ pub unsafe fn map_region(virt: usize, phys: usize, size: usize, flags: u64) -> R
 pub unsafe fn unmap_region(virt: usize, size: usize) {
     let mut cur_virt = virt & !PAGE_MASK;
     let end = virt + size;
-    let pgd_virt = super::phys_to_virt(read_sysreg("TTBR1_EL1") & 0xFFFF_FFFF_F000);
+    let pgd_phys = (read_sysreg("TTBR1_EL1") & 0xFFFF_FFFF_F000) as usize;
 
     while cur_virt < end {
         let l3_idx = idx_level3(cur_virt as u64);
@@ -202,16 +223,16 @@ pub unsafe fn unmap_region(virt: usize, size: usize) {
         let l1_idx = idx_level1(cur_virt as u64);
         let l0_idx = idx_level0(cur_virt as u64);
 
-        let l0_pte = pte_ptr(pgd_virt, l0_idx);
+        let l0_pte = pte_ptr(pgd_phys, l0_idx);
         if !pte_is_valid(*l0_pte) { cur_virt += 1usize << 39; continue; }
-        let l1_virt = super::phys_to_virt((*l0_pte & 0xFFFF_FFFF_F000) as usize);
-        let l1_pte = pte_ptr(l1_virt, l1_idx);
+        let l1_phys = (*l0_pte & 0xFFFF_FFFF_F000) as usize;
+        let l1_pte = pte_ptr(l1_phys, l1_idx);
         if !pte_is_valid(*l1_pte) { cur_virt += 1usize << 30; continue; }
-        let l2_virt = super::phys_to_virt((*l1_pte & 0xFFFF_FFFF_F000) as usize);
-        let l2_pte = pte_ptr(l2_virt, l2_idx);
+        let l2_phys = (*l1_pte & 0xFFFF_FFFF_F000) as usize;
+        let l2_pte = pte_ptr(l2_phys, l2_idx);
         if !pte_is_valid(*l2_pte) { cur_virt += 1usize << 21; continue; }
-        let l3_virt = super::phys_to_virt((*l2_pte & 0xFFFF_FFFF_F000) as usize);
-        let l3_pte = pte_ptr(l3_virt, l3_idx);
+        let l3_phys = (*l2_pte & 0xFFFF_FFFF_F000) as usize;
+        let l3_pte = pte_ptr(l3_phys, l3_idx);
 
         if pte_is_valid(*l3_pte) {
             *l3_pte = 0;
@@ -233,67 +254,91 @@ pub unsafe fn init() {
     common::info!("paging: aarch64 init (4 KiB granule, 48-bit VA, 4-level)");
 
     // --- MAIR_EL1 ---
-    // Attr0 = 0xFF → Normal, Outer Write-Back, Inner Write-Back, Read/Write Allocate
-    write_sysreg(0xFFFF_FFFF_0000_00FFu64, "MAIR_EL1");
-
-    // --- TCR_EL1 ---
-    // T0SZ = 16 (lower half: VA[55:48] = 0 → 2^(64-16) = 2^48 bytes of user space)
-    // T1SZ = 16 (upper half: VA[55:48] = 1 → kernel space starts at 0xFFFF_0000_0000_0000)
-    // TG0 = 0b00 → 4 KiB granule for TTBR0
-    // TG1 = 0b01 → 4 KiB granule for TTBR1
-    // SH0 = 0b11 → Inner Shareable
-    // SH1 = 0b11 → Inner Shareable
-    // ORGN0 = 0b11 → Outer Write-Back Read-Allocate, Write-Allocate
-    // ORGN1 = 0b11 → Outer Write-Back Read-Allocate, Write-Allocate
-    // IRGN0 = 0b11 → Inner Write-Back Read-Allocate, Write-Allocate
-    // IRGN1 = 0b11 → Inner Write-Back Read-Allocate, Write-Allocate
-    // EPD0 = 0    → TTBR0_EL1 valid (allow user space)
-    // EPD1 = 0    → TTBR1_EL1 valid (kernel space enabled)
-    // IPS = 0b101 → 48-bit physical address space
-    let tcr = (16u64 << 0)   // T0SZ = 16
-            | (16u64 << 16)   // T1SZ = 16
-            | (0b01u64 << 14) // TG1 = 4 KiB
-            | (0b11u64 << 12) // SH1 = Inner Shareable
-            | (0b11u64 << 10) // ORGN1 = WB
-            | (0b11u64 << 8)  // IRGN1 = WB
-            | (0b00u64 << 6)  // TG0 = 4 KiB
-            | (0b11u64 << 4)  // SH0 = Inner Shareable
-            | (0b11u64 << 2)  // ORGN0 = WB
-            | (0b11u64 << 0)  // IRGN0 = WB  ← this gives 0xB5C0 combined
-            | (0b101u64 << 32); // IPS = 48-bit PA
-    write_sysreg(tcr, "TCR_EL1");
-    common::info!("paging: TCR_EL1 = {:#018x}", tcr);
+    // Attr0 = 0xFF: Normal, outer/inner write-back, read/write allocate.
+    // PTE_ATTR_IDX_NORMAL selects attr0 for all RAM pages.
+    write_sysreg(0x0000_0000_0000_00FFu64, "MAIR_EL1");
 
     // --- Allocate the PGD (root of both TTBR0 and TTBR1 page tables) ---
+    // Build the page tables first, using physical pointers and an explicit
+    // root, while the firmware page table still maps the running kernel.
     let pgd_phys = alloc_table().expect("failed to allocate PGD");
     let pgd_virt = super::phys_to_virt(pgd_phys);
     common::info!("paging: PGD @ phys={:#x}, virt={:#x}", pgd_phys, pgd_virt);
 
-    // --- TTBR0_EL1: lower half identity mapping (user space) ---
-    // Start with an identity mapping so we don't crash before we set up user tables.
+    // --- Map physical RAM ---
+    // QEMU's AArch64 `virt` machine places RAM at 0x40000000, matching the
+    // kernel's physical load address. Two windows are installed from the same
+    // shared root table:
+    //   TTBR0 (lower half) identity-maps RAM so the kernel image, its BSS
+    //   (boot stack/heap), and the UEFI framebuffer stay reachable.
+    //   TTBR1 (upper half) maps RAM at `phys_to_virt`, which is the address
+    //   returned by the architecture's physical-memory helper for heap/page
+    //   table accesses.
+    const RAM_BASE: usize = 0x40000000;
+    const RAM_WINDOW: usize = 1024 * 1024 * 1024; // 1 GiB covers QEMU RAM.
+    // TTBR0 and TTBR1 share one root table. A lower-half VA and its TTBR1
+    // alias (VA + 0xFFFF_0000_0000_0000) have the same bits [47:39], so the
+    // same PTE maps both views. One identity mapping therefore serves both
+    // the kernel image and `phys_to_virt()` accesses.
+    map_region_with_root(pgd_phys, RAM_BASE, RAM_BASE, RAM_WINDOW, 0)
+        .expect("failed to identity-map RAM");
+    let upper = super::phys_to_virt(RAM_BASE);
+    common::info!(
+        "paging: mapped RAM identity=[{:#x},{:#x}) (TTBR1 alias [{:#x},{:#x}))",
+        RAM_BASE,
+        RAM_BASE + RAM_WINDOW,
+        upper,
+        upper + RAM_WINDOW
+    );
+
+    // The firmware identity map covers MMIO, but the kernel's new TTBR0
+    // tree replaces it. Map the MMIO pages used by the console, GIC and RTC.
+    const MMIO_PAGES: [(usize, usize); 4] = [
+        (0x0800_0000, 0x0800_0000), // GIC distributor
+        (0x0801_0000, 0x0801_0000), // GIC CPU interface
+        (0x0900_0000, 0x0900_0000), // PL011 UART
+        (0x0901_0000, 0x0901_0000), // PL031 RTC
+    ];
+    for (virt, phys) in MMIO_PAGES {
+        map_region_with_root(pgd_phys, virt, phys, PAGE_SIZE, PTE_ATTR_IDX_DEVICE)
+            .expect("failed to map MMIO page");
+    }
+    common::info!("paging: mapped MMIO pages (GIC, UART, RTC)");
+
+    // --- TCR_EL1 ---
+    // T0SZ = 16 (lower half covers 2^48 bytes)
+    // T1SZ = 16 (upper half starts at 0xFFFF_0000_0000_0000)
+    // TG0 = 0b00, TG1 = 0b00 -> 4 KiB granule
+    // SH0/SH1 = 0b11 -> inner shareable
+    // ORGN0/ORGN1 = 0b11 -> outer write-back
+    // IRGN0/IRGN1 = 0b11 -> inner write-back
+    // IPS = 0b100 -> 48-bit physical address space
+    let tcr = (16u64 << 0)
+        | (16u64 << 16)
+        | (0b00u64 << 14)
+        | (0b00u64 << 30)
+        | (0b11u64 << 12)
+        | (0b11u64 << 28)
+        | (0b11u64 << 10)
+        | (0b11u64 << 26)
+        | (0b11u64 << 8)
+        | (0b11u64 << 24)
+        | (0b100u64 << 32);
+    write_sysreg(tcr, "TCR_EL1");
+    common::info!("paging: TCR_EL1 = {:#018x}", tcr);
+
+    // --- Install the fully populated root tables ---
     write_sysreg(pgd_phys as u64, "TTBR0_EL1");
-
-    // --- TTBR1_EL1: kernel mapping ---
     write_sysreg(pgd_phys as u64, "TTBR1_EL1");
+    tlbi_vmalle1is();
 
-    // --- Identity-map the kernel region ---
-    // The kernel lives at super::kernel_phys_base() (e.g. 0x4008_0000).
-    // Identity-map the first 64 MiB of kernel memory in the upper half.
-    let kernel_base = super::kernel_phys_base();
-    let kernel_size = 64 * 1024 * 1024; // 64 MiB window
-    map_region(kernel_base, kernel_base, kernel_size, 0)
-        .expect("failed to identity-map kernel region");
-    common::info!("paging: identity-mapped kernel {:#x}..{:#x}", kernel_base, kernel_base + kernel_size);
-
-    // --- Enable MMU via SCTLR_EL1 ---
-    // Read-modify-write to preserve other bits.
+    // --- Enable MMU via SCTLR_EL1 (firmware already enables it; make sure). ---
     let sctlr = read_sysreg("SCTLR_EL1");
-    write_sysreg(sctlr | (1 << 0)  // M  = MMU enable
-                      | (1 << 2)  // C  = data cache enable
-                      | (1 << 12) // I  = instruction cache enable
-                      | (1 << 1), // A  = alignment check
+    write_sysreg(sctlr | (1 << 0)  // M = MMU enable
+                      | (1 << 1)  // A = alignment check
+                      | (1 << 2)  // C = data cache enable
+                      | (1 << 12), // I = instruction cache enable
                  "SCTLR_EL1");
-
     isb();
     common::info!("paging: aarch64 MMU enabled (SCTLR_EL1 = {:#018x})", read_sysreg("SCTLR_EL1"));
 }

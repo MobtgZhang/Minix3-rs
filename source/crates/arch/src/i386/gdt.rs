@@ -132,9 +132,9 @@ pub unsafe fn init() {
     // Far jump to reload CS with the kernel code selector (0x08).
     core::arch::asm!(
         "push 0x08",
-        "push 1f",
+        "push 2f",
         "retf",
-        "1:",
+        "2:",
         // Reload all data segment registers with kernel data selector 0x10.
         "mov ax, 0x10",
         "mov ds, ax",
@@ -153,5 +153,9 @@ pub unsafe fn init() {
 
 /// Set the kernel stack pointer (ESP0) for ring 0.
 pub fn set_rsp0(esp: u32) {
-    unsafe { core::ptr::write_volatile(&mut TSS.esp0, esp) }
+    unsafe {
+        // TSS layout (packed): prev @0, esp0 @2, ss0 @6, reserved @8.
+        let esp0_ptr: *mut u32 = (&raw mut TSS as *mut u8).add(2) as *mut u32;
+        core::ptr::write_unaligned(esp0_ptr, esp);
+    }
 }

@@ -68,8 +68,13 @@ pub unsafe fn flush_tlb() {
 
 #[inline(never)]
 pub unsafe fn switch_context(prev: *mut Context, next: *const Context) {
+    // Save the outgoing context into *prev, restore *next, then tail-call
+    // through next's saved return address.  We cannot use `offset(reg)` memory
+    // operands in inline asm on RISC-V, so materialise the context pointers
+    // into scratch registers first.
     asm!(
-        "addi sp, sp, -8",
+        // --- save outgoing (prev) ---
+        "addi sp, sp, -240",
         "sd ra, 0(sp)",
         "sd sp, 8(sp)",
         "sd gp, 16(sp)",
@@ -97,8 +102,13 @@ pub unsafe fn switch_context(prev: *mut Context, next: *const Context) {
         "sd a5, 192(sp)",
         "sd a6, 200(sp)",
         "sd a7, 208(sp)",
-        "sd sp, 0({p})",
-        "sd ra, 8({p})",
+        // prev_sp = sp (after all stores)
+        "addi t3, sp, 0",
+        "addi t4, {p}, 0",
+        "sd t3, 0(t4)",
+        // prev_ra = ra
+        "sd ra, 8(t4)",
+        // --- restore incoming (next) ---
         "ld ra, 0({n})",
         "ld sp, 8({n})",
         "ld gp, 16({n})",

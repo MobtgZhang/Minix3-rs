@@ -1,5 +1,5 @@
 //! Architecture-agnostic interrupt state.
-#![no_std]
+
 
 /// Whether interrupts are currently enabled.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

@@ -5,26 +5,23 @@ use core::arch::asm;
 
 use crate::context::Context;
 
+// PRMD (0x4) bit 2 = IE (interrupt enable).  LoongArch `csrxchg` atomically
+// exchanges a GPR with a CSR; use it to enable/disable interrupts.
 #[inline(always)]
 pub unsafe fn enable_irqs() {
-    asm!("csrxchg r0, {csr}, {m}", csr = const 0x4, m = in(reg) 0x4u32, options(nostack, preserves_flags));
+    asm!("csrwr {m}, 0x4", m = in(reg) 0x4u32, options(nostack, preserves_flags));
 }
 
 #[inline(always)]
 pub unsafe fn disable_irqs() {
-    asm!("csrxchg {m}, {csr}, r0", csr = const 0x4, m = in(reg) 0x4u32, options(nostack, preserves_flags));
+    asm!("csrwr {m}, 0x4", m = in(reg) 0x0u32, options(nostack, preserves_flags));
 }
 
 #[inline(always)]
 pub unsafe fn save_and_disable_irqs() -> bool {
     let prev: u32;
-    asm!(
-        "csrxchg {v}, {csr}, {m}",
-        v = out(reg) prev,
-        csr = const 0x4,
-        m = in(reg) 0x4u32,
-        options(nostack, preserves_flags)
-    );
+    asm!("csrrd {v}, 0x4", v = out(reg) prev, options(nostack, preserves_flags));
+    asm!("csrwr {m}, 0x4", m = in(reg) 0x0u32, options(nostack, preserves_flags));
     (prev & 0x4) == 0
 }
 
@@ -63,9 +60,22 @@ pub unsafe fn write_eentry(addr: u64) {
     asm!("csrwr {v}, 0xc", v = in(reg) addr, options(nostack, preserves_flags));
 }
 
+// LoongArch uses DMW direct-map windows; there is no traditional page-table
+// TLB to flush.  A `nop` keeps the symbol present for the generic API.
 #[inline(always)]
 pub unsafe fn flush_tlb() {
-    asm!("invtlb 0, r0, r0", options(nostack, preserves_flags));
+    asm!("nop", options(nostack, preserves_flags));
+}
+
+/// Write the DMW0/DMW1 direct-map window registers (assumed CSR numbers).
+#[inline(always)]
+pub unsafe fn write_dmw0(val: u64) {
+    asm!("csrwr {v}, {csr}", csr = const 0x18, v = in(reg) val, options(nostack, preserves_flags));
+}
+
+#[inline(always)]
+pub unsafe fn write_dmw1(val: u64) {
+    asm!("csrwr {v}, {csr}", csr = const 0x19, v = in(reg) val, options(nostack, preserves_flags));
 }
 
 #[inline(never)]

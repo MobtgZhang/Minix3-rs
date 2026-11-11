@@ -1,7 +1,7 @@
 //! x86_64 PIT (Programmable Interval Timer).
 
 
-use super::asm::{inb, outb};
+use super::asm::outb;
 use crate::timer as arch_timer;
 
 const PIT_CH0: u16 = 0x40;

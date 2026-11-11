@@ -1,3 +1,7 @@
+#![allow(missing_docs)]
+
+#![allow(asm_sub_register)]
+
 //! Architecture abstraction layer for Minix3-Rust.
 //!
 //! This crate is the **single source of truth** for all architecture
@@ -54,14 +58,13 @@ pub mod riscv64;
 #[cfg(target_arch = "loongarch64")]
 pub mod loongarch64;
 
-/// Hook used by the architecture-specific paging code to allocate a
-/// physical frame. The actual allocator lives in the kernel and is
-/// wired up at init time. The default implementation returns `None`;
-/// the kernel can override it via a weak symbol.
+// Hook used by the architecture-specific paging code to allocate a
+// physical frame. The actual allocator lives in the kernel and is
+// wired up at init time; the kernel crate provides the strong
+// `mm_phys_alloc` symbol, resolved at link time.
 #[allow(non_snake_case)]
-#[no_mangle]
-pub extern "Rust" fn mm_phys_alloc() -> Option<usize> {
-    None
+extern "Rust" {
+    fn mm_phys_alloc() -> Option<usize>;
 }
 
 /// Architecture name used in boot logs.
@@ -74,8 +77,10 @@ pub fn init() {
     current::init();
 }
 
-/// Enter the scheduler idle loop. Never returns.
-pub fn idle() -> ! {
+/// Wait for the next interrupt, then return so the caller can re-check the
+/// run queues. (The scheduler's idle task calls this in a loop; a
+/// non-returning idle would starve the run queues forever.)
+pub fn idle() {
     current::idle()
 }
 
@@ -128,6 +133,71 @@ pub unsafe fn context_switch(prev: *mut context::Context, next: *const context::
 pub fn flush_tlb() {
     // Safety: flush_tlb is safe to call from anywhere
     current::flush_tlb();
+}
+
+/// Switch the active user address space to `root`.
+///
+/// On x86 this writes CR3. On AArch64 it writes TTBR0_EL1 (the user half);
+/// on RISC-V it writes `satp`; on LoongArch it writes the lower page-table
+/// root CSR. The kernel's own address space is architecture-provided (TTBR1
+/// on AArch64, the DMW/upper table on LoongArch), so switching the user root
+/// never unmaps kernel mappings.
+pub fn write_page_table_root(root: u64) {
+    current::write_page_table_root(root);
+}
+
+/// Set the kernel stack pointer used when the CPU traps from ring 3.
+/// On x86_64 this is the TSS `rsp0` field; other architectures keep their
+/// own trap-frame state and this is a no-op.
+pub fn set_kernel_stack(top: u64) {
+    current::set_kernel_stack(top);
+}
+
+/// Seed a context for the idle/kernel task.
+pub fn set_kernel_context(ctx: &mut context::Context, entry: u64, stack_top: u64) {
+    current::set_kernel_context(ctx, entry, stack_top);
+}
+
+/// Entry address stored in a context (ISA-neutral accessor).
+pub fn context_entry(ctx: &context::Context) -> u64 {
+    current::context_entry(ctx)
+}
+
+/// Stack pointer stored in a context (ISA-neutral accessor).
+pub fn context_stack(ctx: &context::Context) -> u64 {
+    current::context_stack(ctx)
+}
+
+/// Return the resume address used when a forked child re-enters user mode.
+pub fn user_syscall_resume() -> u64 {
+    current::user_syscall_resume()
+}
+
+/// Seed a fresh user context on a process kernel stack.
+///
+/// # Safety
+/// `ctx` must belong to a process that is not currently running, and
+/// `kstack` must point to a `kstack_size` byte kernel stack reserved for it.
+pub unsafe fn seed_user_context(
+    ctx: &mut context::Context,
+    kstack: *mut u8,
+    kstack_size: usize,
+    entry: u64,
+    user_sp: u64,
+    argc: u64,
+    argv_base: u64,
+) {
+    current::seed_user_context(ctx, kstack, kstack_size, entry, user_sp, argc, argv_base);
+}
+
+/// Map a fixed virtual address to a physical page.
+pub fn fixmap_set(virt: usize, phys: usize) {
+    current::fixmap_set(virt, phys);
+}
+
+/// Remove a fixed mapping.
+pub fn fixmap_clear(virt: usize) {
+    current::fixmap_clear(virt);
 }
 
 /// Get current CR3 value (page table root)

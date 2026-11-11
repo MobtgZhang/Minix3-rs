@@ -48,7 +48,7 @@ pub fn frequency() -> u64 {
 #[inline(always)]
 pub fn set_alarm(ticks: u32) {
     unsafe {
-        asm!("msr cntp_tval_el0, {v}", v = in(reg) ticks, options(nostack, preserves_flags));
+        asm!("msr cntp_tval_el0, {v:w}", v = in(reg) ticks, options(nomem, nostack, preserves_flags));
     }
 }
 

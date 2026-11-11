@@ -195,6 +195,21 @@ pub unsafe fn flush_tlb() {
 
 /// Switch CPU contexts. Saves the outgoing `prev` state and restores the
 /// incoming `next` state.
+///
+/// Coroutine semantics:
+///   * Save path — the outgoing registers are stored into `*prev`; its
+///     rflags are *also* left on its kernel stack so the resume path
+///     (`2:`) can `popfq` them back, and control returns to the caller
+///     through the compiler's epilogue.
+///   * Switch-in path — the incoming registers are loaded from `*next`;
+///     rip and rflags are staged on the incoming stack and consumed by
+///     `ret`/`popfq`, so both fresh contexts (jump to their entry) and
+///     resumed ones (jump to label 2) re-enter with the right state.
+///
+/// `prev` and `next` are pinned to rdi/rsi: every other register is
+/// restored from `*next`, so the pointers must live in registers the
+/// restore sequence reads through, and the restore order must keep them
+/// valid until their last use (rsi is reloaded last).
 #[inline(never)]
 pub unsafe fn switch_context(
     prev: *mut Context,
@@ -203,66 +218,71 @@ pub unsafe fn switch_context(
     // The order of saves and loads must match the layout of
     // `X86_64Context` in `arch::context::x86_64`.
     asm!(
+        // ---- save the outgoing context (rdi = prev) ----
         "push rbx",
         "push rbp",
         "push r12",
         "push r13",
         "push r14",
         "push r15",
-        "mov [{p} + 0x00], r15", // r15
-        "mov [{p} + 0x08], r14",
-        "mov [{p} + 0x10], r13",
-        "mov [{p} + 0x18], r12",
-        "mov [{p} + 0x20], rbp",
-        "mov [{p} + 0x28], rbx",
-        "mov [{p} + 0x30], r11",
-        "mov [{p} + 0x38], r10",
-        "mov [{p} + 0x40], r9",
-        "mov [{p} + 0x48], r8",
-        "mov [{p} + 0x50], rcx",
-        "mov [{p} + 0x58], rdx",
-        "mov [{p} + 0x60], rsi",
-        "mov [{p} + 0x68], rdi",
-        "mov [{p} + 0x70], rax",
+        "mov [rdi + 0x00], r15",
+        "mov [rdi + 0x08], r14",
+        "mov [rdi + 0x10], r13",
+        "mov [rdi + 0x18], r12",
+        "mov [rdi + 0x20], rbp",
+        "mov [rdi + 0x28], rbx",
+        "mov [rdi + 0x30], r11",
+        "mov [rdi + 0x38], r10",
+        "mov [rdi + 0x40], r9",
+        "mov [rdi + 0x48], r8",
+        "mov [rdi + 0x50], rcx",
+        "mov [rdi + 0x58], rdx",
+        "mov [rdi + 0x60], rsi",
+        "mov [rdi + 0x68], rdi",
+        "mov [rdi + 0x70], rax",
         "pushfq",
         "pop rax",
-        "mov [{p} + 0x78], rax", // rflags
+        "mov [rdi + 0x78], rax", // rflags
         "lea rax, [rip + 2f]",
-        "mov [{p} + 0x80], rax", // rip = label 2
-        "mov [{p} + 0x88], rsp",
-        "mov [{p} + 0x90], ss",
-        // Restore next context
-        "mov r15, [{n} + 0x00]",
-        "mov r14, [{n} + 0x08]",
-        "mov r13, [{n} + 0x10]",
-        "mov r12, [{n} + 0x18]",
-        "mov rbp, [{n} + 0x20]",
-        "mov rbx, [{n} + 0x28]",
-        "mov r11, [{n} + 0x30]",
-        "mov r10, [{n} + 0x38]",
-        "mov r9,  [{n} + 0x40]",
-        "mov r8,  [{n} + 0x48]",
-        "mov rcx, [{n} + 0x50]",
-        "mov rdx, [{n} + 0x58]",
-        "mov rsi, [{n} + 0x60]",
-        "mov rdi, [{n} + 0x68]",
-        "mov rax, [{n} + 0x70]",
-        "push qword ptr [{n} + 0x78]", // rflags
-        "pop rax",
-        "mov rax, [{n} + 0x88]",       // rsp
-        "mov rsp, rax",
-        "mov ss,  [{n} + 0x90]",
-        "push qword ptr [{n} + 0x80]", // rip
-        "ret",
-        "2:",
-        "pop rbx",
-        "pop rbp",
-        "pop r12",
-        "pop r13",
-        "pop r14",
+        "mov [rdi + 0x80], rax", // rip = resume path
+        "mov [rdi + 0x88], rsp",
+        "mov [rdi + 0x90], ss",
+        // ---- restore the incoming context (rsi = next) ----
+        "mov r15, [rsi + 0x00]",
+        "mov r14, [rsi + 0x08]",
+        "mov r13, [rsi + 0x10]",
+        "mov r12, [rsi + 0x18]",
+        "mov rbp, [rsi + 0x20]",
+        "mov rbx, [rsi + 0x28]",
+        "mov r11, [rsi + 0x30]",
+        "mov r10, [rsi + 0x38]",
+        "mov r9,  [rsi + 0x40]",
+        "mov r8,  [rsi + 0x48]",
+        "mov rcx, [rsi + 0x50]",
+        "mov rdx, [rsi + 0x58]",
+        "mov rdi, [rsi + 0x68]", // rdi restored; rsi still valid
+        "mov rsp, [rsi + 0x88]", // switch to the incoming kernel stack
+        "push [rsi + 0x80]",     // rip, below the flags on the new stack
+        "push [rsi + 0x78]",     // rflags on top
+        "popfq",                 // restore flags; rsp now at the rip slot
+        "mov rax, [rsi + 0x70]", // restore rax (rsi still valid)
+        "mov rsi, [rsi + 0x60]", // restore rsi last (final use of the ptr)
+        "ret",                   // enter the incoming context
+        "2:",                    // resume path (jumped to via saved rip)
+                                 // NOTE: no popfq here — the switch-in path
+                                 // already restored RFLAGS from the context
+                                 // before `ret` landed on this label; the
+                                 // six registers pushed by the save path
+                                 // begin directly at the current rsp.
         "pop r15",
-        p = in(reg) prev,
-        n = in(reg) next,
-        options(noreturn)
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        // the compiler's epilogue returns to the caller
+        in("rdi") prev,
+        in("rsi") next,
+        clobber_abi("C"),
     );
 }

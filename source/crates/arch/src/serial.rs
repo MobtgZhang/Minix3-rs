@@ -1,6 +1,6 @@
 //! Kernel serial console abstraction.
 
-#![no_std]
+
 
 /// Write a string to the kernel console (currently the UART).
 pub fn write_str(s: &str) {

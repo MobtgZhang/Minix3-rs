@@ -31,13 +31,13 @@ const GICC_EOIR: usize = 0x010;
 #[inline(always)]
 unsafe fn gic_read(addr: usize) -> u32 {
     let v: u32;
-    asm!("ldr {v}, [{a}]", v = out(reg) v, a = in(reg) addr, options(nostack, preserves_flags));
+    asm!("ldr {v:w}, [{a}]", v = out(reg) v, a = in(reg) addr, options(nostack, preserves_flags));
     v
 }
 
 #[inline(always)]
 unsafe fn gic_write(addr: usize, val: u32) {
-    asm!("str {v}, [{a}]", v = in(reg) val, a = in(reg) addr, options(nostack, preserves_flags));
+    asm!("str {v:w}, [{a}]", v = in(reg) val, a = in(reg) addr, options(nostack, preserves_flags));
 }
 
 pub struct GicV2;

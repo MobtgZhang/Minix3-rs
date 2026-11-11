@@ -11,7 +11,6 @@ const LAPIC_VERSION: usize = 0x30;
 const LAPIC_TASK_PRIORITY: usize = 0x80;
 const LAPIC_EOI: usize = 0xB0;
 const LAPIC_SPURIOUS_VECTOR: usize = 0xF0;
-const LAPIC_ERROR_STATUS: usize = 0x280;
 const LAPIC_LVT_TIMER: usize = 0x320;
 const LAPIC_TIMER_DIVIDE: usize = 0x3E0;
 const LAPIC_TIMER_INITIAL_COUNT: usize = 0x380;
@@ -57,14 +56,14 @@ impl Lapic {
         base & 0xFFFF_FFFFF_000
     }
 
-    /// Read LAPIC register
+    /// Read LAPIC register (reg is the MMIO offset, e.g. LAPIC_ID).
     pub fn read(reg: usize) -> u32 {
         let base = Self::get_base();
         if base == 0 {
             return 0;
         }
         unsafe {
-            core::ptr::read_volatile(base as *const u32)
+            core::ptr::read_volatile((base + (reg as u64 & !0xF)) as *const u32)
         }
     }
 

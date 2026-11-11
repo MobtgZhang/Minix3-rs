@@ -33,15 +33,15 @@ unsafe fn read_time() -> u64 {
 #[inline(always)]
 unsafe fn read_mtime() -> u64 {
     let v: u64;
-    asm!("lwu {v}, {a}(zero)", v = out(reg) v, a = "r"(CLINT_BASE + CLINT_MTIME), options(nostack, preserves_flags));
+    asm!("addi t5, {a}, 0; lwu {v}, 0(t5)", v = out(reg) v, a = in(reg) CLINT_BASE + CLINT_MTIME, options(nostack, preserves_flags));
     v
 }
 
 #[inline(always)]
 unsafe fn write_mtimecmp(val: u64) {
-    asm!("sw {v}, {a}(zero)", v = in(reg) val as u32, a = "r"(CLINT_BASE + CLINT_MTIMECMP), options(nostack, preserves_flags));
+    asm!("addi t5, {a}, 0; sw {v}, 0(t5)", v = in(reg) val as u32, a = in(reg) CLINT_BASE + CLINT_MTIMECMP, options(nostack, preserves_flags));
     // Also write the high 32 bits for 64-bit mtimecmp.
-    asm!("sw {v}, {a}(zero)", v = in(reg) (val >> 32) as u32, a = "r"(CLINT_BASE + CLINT_MTIMECMP + 4), options(nostack, preserves_flags));
+    asm!("addi t5, {a}, 0; sw {v}, 0(t5)", v = in(reg) (val >> 32) as u32, a = in(reg) CLINT_BASE + CLINT_MTIMECMP + 4, options(nostack, preserves_flags));
 }
 
 /// Frequency of the `time` CSR in Hz (set by the firmware/SBI).

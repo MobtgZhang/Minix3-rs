@@ -75,7 +75,7 @@ static mut IDT: [IdtEntry; IDT_ENTRIES] = [IdtEntry::missing(); IDT_ENTRIES];
 #[link_section = ".idt_ptr"]
 static mut IDT_PTR: IdtPtr = IdtPtr { limit: 0, base: 0 };
 
-// ── Exception / IRQ handler stubs ──────────────────────────────────────────
+// ── Exception / IRQ handlers ───────────────────────────────────────────────
 
 #[link_section = ".text"]
 #[no_mangle]
