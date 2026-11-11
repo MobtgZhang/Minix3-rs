@@ -99,14 +99,17 @@ pub fn do_fork(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
         }
     };
 
-    // Copy parent's mproc slot to child
-    // In Rust we need to do field-by-field copy since Copy is not implemented for MProc
-    child.mp_exitstatus = caller.mp_exitstatus;
-    child.mp_sigstatus = caller.mp_sigstatus;
+    // Copy parent's mproc slot to child (field-by-field, MProc is not Copy).
+    // POSIX fork semantics: the child inherits credentials, signal masks and
+    // dispositions, scheduling (nice), session/process group and the initial
+    // stack arguments frame; pending signals and timers start empty.
+    child.mp_exitstatus = 0; // fresh slot: no inherited exit state
+    child.mp_sigstatus = 0;
     child.mp_eventsub = caller.mp_eventsub;
     child.mp_pid = 0; // Will be set below
     child.mp_endpoint = child_ep;
     child.mp_procgrp = caller.mp_procgrp;
+    child.mp_sid = caller.mp_sid; // child stays in the parent's session
     child.mp_wpid = 0;
     child.mp_waddr = 0;
     child.mp_parent = 0; // Will be set below
@@ -117,6 +120,10 @@ pub fn do_fork(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
     };
     child.mp_child_utime = 0;
     child.mp_child_stime = 0;
+    // Per-process timer state is inherited by the child (POSIX fork
+    // semantics); per-child CPU accounting starts empty.
+    child.mp_alarm_ticks = caller.mp_alarm_ticks;
+    child.mp_interval = caller.mp_interval;
     child.mp_realuid = caller.mp_realuid;
     child.mp_effuid = caller.mp_effuid;
     child.mp_svuid = caller.mp_svuid;
@@ -137,22 +144,26 @@ pub fn do_fork(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
     child.mp_ksigpending = 0;
     child.mp_sigtrace = 0;
     child.mp_sigreturn = caller.mp_sigreturn;
-    child.mp_alarm_ticks = 0;
-    child.mp_interval = [0; crate::proc::NR_ITIMERS];
-    child.mp_started = 0; // Would be getticks() in real implementation
+    child.mp_started = crate::time::uptime_ticks();
+    // Exec context: the child keeps a copy of the parent's (pre-exec) frame
+    // arguments; entry/sp are only meaningful after an exec, and the child
+    // re-enters at the parent's current return point, so inherit them too.
+    child.mp_frame_addr = caller.mp_frame_addr;
+    child.mp_frame_len = caller.mp_frame_len;
+    child.mp_exec_entry = caller.mp_exec_entry;
+    child.mp_exec_sp = caller.mp_exec_sp;
+    child.mp_name = caller.mp_name;
 
     // Inherit only these flags
     child.mp_flags = caller.mp_flags & (ProcFlags::IN_USE | ProcFlags::DELAY_CALL | ProcFlags::TAINTED);
     child.mp_trace_flags = crate::proc::TraceFlags::empty();
 
-    child.mp_frame_addr = caller.mp_frame_addr;
-    child.mp_frame_len = caller.mp_frame_len;
+    // Scheduling: inherit the parent's nice value and scheduler assignment.
     child.mp_nice = caller.mp_nice;
+    child.mp_scheduler = caller.mp_scheduler;
 
-    // For system processes, PM takes care of scheduling
-    if caller.mp_flags.contains(ProcFlags::PRIV_PROC) {
-        child.mp_scheduler = 0; // Would be SCHED_PROC_NR
-    }
+    // Sanity marker for the fresh slot
+    child.mp_magic = crate::proc::MP_MAGIC;
 
     // Set parent relationship
     child.mp_parent = 0; // Will be set below
@@ -321,6 +332,11 @@ pub fn do_exit(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
     // Set EXITING flag
     caller.mp_flags |= ProcFlags::EXITING;
 
+    // Mark as zombie so the parent's wait4 can reap this slot. (A full
+    // implementation only sets ZOMBIE when the parent is waiting and
+    // otherwise notifies it with SIGCHLD first.)
+    caller.mp_flags |= ProcFlags::ZOMBIE;
+
     // If session leader, send SIGHUP to process group
     if caller.mp_pid == caller.mp_procgrp && caller.mp_pid == caller.mp_sid {
         common::info!("pm: exit - session leader pid={}, sending SIGHUP to pgrp={}",
@@ -371,16 +387,33 @@ pub fn do_exit(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
 
 /// Handle PM_WAIT4 (0x003).
 ///
-/// Wait for child process to exit. Complete implementation that:
-/// 1. Finds dead children of the caller
-/// 2. Returns child's PID and exit status
-/// 3. Cleans up the child process entry
+/// Wait for child process to exit. Message layout:
+///   offset  0-3  = caller endpoint
+///   offset  4-7  = pid (0 or u32::MAX = any child, else specific pid)
+///   offset  8-11 = options (WNOHANG=1, WUNTRACED=2, ...)
+///   offset 12-15 = address of the caller's `struct rusage` buffer
+///
+/// Complete implementation that:
+/// 1. Finds dead (zombie) children of the caller matching the pid filter
+/// 2. Reports stopped children when WUNTRACED is set (without reaping)
+/// 3. Encodes the exit status POSIX-style (WIFEXITED / WIFSIGNALED bits)
+/// 4. Fills the rusage fields from the child's accumulated CPU ticks
+/// 5. Accumulates the child's resource usage into the parent's totals
+/// 6. Cleans up the child process entry
 pub fn do_wait4(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
     let mut reply = common::RawMessage::zeroed();
     reply.set_m_type(callnr::PM_WAIT4);
 
+    // POSIX wait option bits (from <sys/wait.h>)
+    const WNOHANG: u32 = 1;
+    const WUNTRACED: u32 = 2;
+    /// Any pid (also 0 means "any child in my process group"; the table has
+    /// no process-group membership, so treat 0 like -1 = any child)
+    const WAIT_ANY: u32 = u32::MAX;
+
     let caller_ep = msg.get_u32(0);
-    let _options = msg.get_u32(4); // Wait options (WNOHANG, WUNTRACED, etc.)
+    let want_pid = msg.get_u32(4);
+    let options = msg.get_u32(8);
 
     // Find caller
     let caller_idx = {
@@ -402,59 +435,154 @@ pub fn do_wait4(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
 
     let procs = get_mprocs_mut();
 
-    // Search for zombie children
-    for (idx, p) in procs.iter_mut().enumerate() {
-        if p.mp_parent == caller_idx as i32 && p.mp_flags.contains(ProcFlags::ZOMBIE) {
-            let child_pid = p.mp_pid;
-            let exit_status = p.mp_exitstatus as i32;
+    // Does the child match the pid requested by the caller?
+    let matches = |p: &crate::proc::MProc| -> bool {
+        want_pid == 0 || want_pid == WAIT_ANY || p.mp_pid == want_pid
+    };
 
-            // Clear the child slot
-            *p = crate::proc::MProc::empty();
+    // Search for zombie children first (reapable)
+    let mut zombie: Option<(usize, u32, u64, u64)> = None;
+    for (idx, p) in procs.iter().enumerate() {
+        if p.mp_parent != caller_idx as i32 || !p.is_in_use() || !p.is_zombie() || !matches(p) {
+            continue;
+        }
 
-            common::info!(
-                "pm: wait4 found zombie child pid={} status={}",
-                child_pid, exit_status
-            );
+        // POSIX exit status encoding:
+        // - exited:  low 8 bits clear, exit code in bits 8..15
+        // - killed:  signal in bits 0..6, core-dump flag in bit 7.
+        //   do_exit() stores the raw exit code; do_kill() stores the
+        //   signal-format byte (0x80 | sig) in mp_exitstatus and sets
+        //   mp_sigstatus, so distinguish on mp_sigstatus.
+        let w_status: u32 = if p.mp_sigstatus != 0 {
+            p.mp_exitstatus as u32
+        } else {
+            (p.mp_exitstatus as u32) << 8
+        };
+        // The system tracks per-child CPU time in clock ticks
+        // (mp_child_utime / mp_child_stime); convert to timevals using the
+        // system tick rate (common::consts::HZ).
+        zombie = Some((idx, w_status, p.mp_child_utime, p.mp_child_stime));
+        break;
+    }
 
-            reply.set_u32(4, 0);                    // error = 0
-            reply.set_u32(8, exit_status as u32);   // w_status
-            reply.set_u32(12, child_pid);           // w_pid
-            reply.set_u32(16, 0);                    // rusage (stub)
+    if let Some((idx, w_status, utime_ticks, stime_ticks)) = zombie {
+        let child_pid = procs[idx].mp_pid;
 
-            return (0, reply);
+        // Accumulate the dead child's usage into the parent's totals
+        // (mirrors Minix3's tell_parent / wait bookkeeping).
+        procs[caller_idx as usize].mp_child_utime += utime_ticks;
+        procs[caller_idx as usize].mp_child_stime += stime_ticks;
+
+        // Clear the child slot
+        procs[idx] = crate::proc::MProc::empty();
+
+        common::info!(
+            "pm: wait4 found zombie child pid={} status={:#x}",
+            child_pid, w_status
+        );
+
+        reply.set_u32(4, 0);                    // error = 0
+        reply.set_u32(8, w_status);             // w_status (WIFEXITED layout)
+        reply.set_u32(12, child_pid);           // w_pid
+        // struct rusage (32-bit timevals, same layout as PM_GETRUSAGE):
+        set_rusage_reply(&mut reply, utime_ticks, stime_ticks);
+
+        return (0, reply);
+    }
+
+    // WUNTRACED: report stopped children without reaping them
+    if options & WUNTRACED != 0 {
+        for p in procs.iter_mut() {
+            if p.mp_parent != caller_idx as i32 || !p.is_in_use() || !matches(p) {
+                continue;
+            }
+            if p.is_stopped() || p.mp_flags.contains(ProcFlags::TRACE_STOPPED) {
+                let child_pid = p.mp_pid;
+                // WIFSTOPPED: 0x7f in bits 8..15, stop signal in low 7 bits
+                let sig = if p.mp_sigstatus != 0 { p.mp_sigstatus as u32 } else { 19 /* SIGSTOP */ };
+                let w_status = 0x7f00 | (sig & 0x7f);
+
+                common::info!(
+                    "pm: wait4 found stopped child pid={} status={:#x}",
+                    child_pid, w_status
+                );
+
+                reply.set_u32(4, 0);
+                reply.set_u32(8, w_status);
+                reply.set_u32(12, child_pid);
+                set_rusage_reply(&mut reply, 0, 0);
+                return (0, reply);
+            }
         }
     }
 
     // No zombie children found
-    // In real implementation, this would block if WNOHANG is not set
     common::info!("pm: wait4 - no zombie children for ep={:?}", caller_ep);
 
     // Check if there are any children at all
     let mut has_children = false;
     for p in procs.iter() {
-        if p.mp_parent == caller_idx as i32 && p.is_in_use() {
+        if p.mp_parent == caller_idx as i32 && p.is_in_use() && matches(p) {
             has_children = true;
             break;
         }
     }
 
     if has_children {
-        // Children exist but none are zombies - would block
-        // For now, return EAGAIN to indicate non-blocking wait
+        if options & WNOHANG != 0 {
+            // WNOHANG: do not block - report "no child ready" with pid 0
+            reply.set_u32(4, 0);
+            reply.set_u32(8, 0);
+            reply.set_u32(12, 0);
+            set_rusage_reply(&mut reply, 0, 0);
+            return (0, reply);
+        }
+        // Children exist but none are ready - would block here. The scaffold
+        // has no suspend mechanism, so report EAGAIN (non-blocking wait).
         reply.set_u32(4, Error::Again.errno() as u32);
         reply.set_u32(8, 0);
         reply.set_u32(12, 0);
-        reply.set_u32(16, 0);
+        set_rusage_reply(&mut reply, 0, 0);
         return (Error::Again.errno(), reply);
     }
 
-    // No children at all
+    // No children at all - ECHILD
     reply.set_u32(4, Error::Child.errno() as u32);
     reply.set_u32(8, 0);
     reply.set_u32(12, 0);
-    reply.set_u32(16, 0);
+    set_rusage_reply(&mut reply, 0, 0);
 
     (Error::Child.errno(), reply)
+}
+
+/// Write the rusage portion of a wait4 reply.
+///
+/// `struct rusage` uses `struct timeval` fields (tv_sec + tv_usec). The
+/// process table tracks CPU time in clock ticks, so convert with the
+/// system tick rate (common::consts::HZ). The reply payload only has room
+/// for fields up to `ru_majflt` (the message is 64 bytes total); the rest
+/// stay zero, which is correct since the system does not track them.
+fn set_rusage_reply(reply: &mut common::RawMessage, utime_ticks: u64, stime_ticks: u64) {
+    let hz = common::consts::HZ as u64;
+    let ticks_to_timeval = |ticks: u64| -> (u32, u32) {
+        let sec = (ticks / hz) as u32;
+        let usec = ((ticks % hz) * 1_000_000 / hz) as u32;
+        (sec, usec)
+    };
+    let (u_sec, u_usec) = ticks_to_timeval(utime_ticks);
+    let (s_sec, s_usec) = ticks_to_timeval(stime_ticks);
+
+    reply.set_u32(16, u_sec);   // ru_utime.tv_sec
+    reply.set_u32(20, u_usec);  // ru_utime.tv_usec
+    reply.set_u32(24, s_sec);   // ru_stime.tv_sec
+    reply.set_u32(28, s_usec);  // ru_stime.tv_usec
+    reply.set_u32(32, 0);       // ru_maxrss (not tracked)
+    reply.set_u32(36, 0);       // ru_ixrss
+    reply.set_u32(40, 0);       // ru_idrss
+    reply.set_u32(44, 0);       // ru_isrss
+    reply.set_u32(48, 0);       // ru_minflt
+    reply.set_u32(52, 0);       // ru_cminflt
+    reply.set_u32(56, 0);       // ru_majflt
 }
 
 /// Handle PM_KILL (0x00C).
@@ -478,7 +606,9 @@ pub fn do_kill(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
                     // SIGKILL or SIGSTOP - terminate/stop the process
                     if sig == 9 {
                         p.mp_flags |= ProcFlags::EXITING;
-                        p.mp_exitstatus = 0x80 | 9; // WIFSIGNALED
+                        // Signal-format status byte: WIFSIGNALED, core-dump bit set
+                        p.mp_exitstatus = 0x80 | 9;
+                        p.mp_sigstatus = 9;
                         let _ = tell_vfs_exit(p);
                     } else {
                         p.mp_flags |= ProcFlags::PROC_STOPPED;
@@ -518,97 +648,23 @@ pub fn do_srv_kill(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
 
 /// Handle PM_EXEC (0x010).
 ///
-/// Execute new program. First phase - validate and forward to VFS.
-/// In a complete implementation:
-/// 1. Verify the executable exists and is valid
-/// 2. Check execute permissions
-/// 3. Forward to VFS for file validation
-/// 4. Return SUSPEND to wait for VFS reply
+/// First phase of exec - validate and forward to VFS. The real
+/// implementation lives in `crate::exec`; this wrapper keeps the legacy
+/// entry point in this module working.
 pub fn do_exec(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
-    let mut reply = common::RawMessage::zeroed();
-    reply.set_m_type(callnr::PM_EXEC);
-
-    let caller_ep = msg.get_u32(0);
-
-    common::info!("pm: exec ep={:?}", caller_ep);
-
-    // Find the process
-    let caller = match find_by_endpoint_mut(caller_ep) {
-        Some(p) => p,
-        None => {
-            reply.set_u32(4, Error::NoEnt.errno() as u32);
-            return (Error::NoEnt.errno(), reply);
-        }
-    };
-
-    // Mark as waiting for VFS
-    caller.mp_flags |= ProcFlags::VFS_CALL;
-
-    // Notify VFS about exec
-    let _ = tell_vfs_exec(caller);
-
-    // In a real implementation, we would SUSPEND here
-    // and continue after VFS reply with do_newexec
-
-    reply.set_u32(4, 0u32);  // success
-    reply.set_u32(8, 0u32);  // entry point (placeholder)
-    reply.set_u32(12, 0u32); // sp (placeholder)
-
-    (0, reply)
+    crate::exec::do_exec(msg)
 }
 
 /// Handle PM_NEWEXEC (0x052).
 ///
 /// Second phase of exec - update credentials after successful exec.
 pub fn do_newexec(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
-    let mut reply = common::RawMessage::zeroed();
-    reply.set_m_type(callnr::PM_NEWEXEC);
-
-    let caller_ep = msg.get_u32(0);
-
-    common::info!("pm: newexec by ep={:?}", caller_ep);
-
-    // Find the process
-    let caller = match find_by_endpoint_mut(caller_ep) {
-        Some(p) => p,
-        None => {
-            reply.set_u32(4, Error::NoEnt.errno() as u32);
-            return (Error::NoEnt.errno(), reply);
-        }
-    };
-
-    // Clear VFS_CALL flag
-    caller.mp_flags -= ProcFlags::VFS_CALL;
-
-    // Clear PARTIAL_EXEC if set
-    caller.mp_flags -= ProcFlags::PARTIAL_EXEC;
-
-    // Clear the tainted flag on successful exec
-    // (The executable was validated by VFS)
-    caller.mp_flags -= ProcFlags::TAINTED;
-
-    // Reset signal handlers (exec resets signal handling)
-    caller.reset_signal_state();
-
-    reply.set_u32(4, 0);
-    (0, reply)
+    crate::exec::do_newexec(msg)
 }
 
 /// Handle PM_EXVRIFY (0x053).
 ///
 /// Verify executable permission.
 pub fn do_exvverify(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
-    let mut reply = common::RawMessage::zeroed();
-    reply.set_m_type(callnr::PM_EXVRIFY);
-
-    let caller_ep = msg.get_u32(0);
-
-    common::info!("pm: exvverify by ep={:?}", caller_ep);
-
-    // In a real implementation, this would check if the process
-    // has permission to execute the given file
-    // For now, always allow
-
-    reply.set_u32(4, 0);
-    (0, reply)
+    crate::exec::do_exvverify(msg)
 }

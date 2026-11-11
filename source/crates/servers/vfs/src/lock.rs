@@ -5,7 +5,7 @@
 
 use spin::Mutex;
 use common::error::Error;
-use heapless::Vec;
+use alloc::vec::Vec;
 
 /// Maximum number of file locks
 pub const MAX_FILE_LOCKS: usize = 256;
@@ -93,7 +93,7 @@ impl FileLock {
             return start <= req_end;
         }
         if req_end == u64::MAX {
-            return self_start <= req_end;
+            return self.start <= req_end;
         }
         
         self.start < req_end && self_end > start
@@ -141,13 +141,14 @@ pub struct LockConflict {
 #[derive(Debug, Default)]
 pub struct VnodeLockList {
     /// List of locks on this vnode
-    locks: Vec<FileLock, 16>,
+    locks: Vec<FileLock>,
 }
 
 impl VnodeLockList {
     /// Add a lock
     pub fn add(&mut self, lock: FileLock) -> bool {
-        self.locks.push(lock).is_ok()
+        self.locks.push(lock);
+        true
     }
 
     /// Remove a lock by PID and type
@@ -177,7 +178,7 @@ impl VnodeLockList {
     }
 
     /// Get all locks for a process
-    pub fn get_by_pid(&self, pid: u32) -> Vec<&FileLock, 16> {
+    pub fn get_by_pid(&self, pid: u32) -> Vec<&FileLock> {
         self.locks.iter().filter(|l| l.pid == pid).collect()
     }
 
@@ -200,12 +201,12 @@ impl VnodeLockList {
 /// File lock manager
 pub struct LockManager {
     /// Lock table indexed by vnode index
-    locks: Mutex<Vec<(u16, VnodeLockList), MAX_FILE_LOCKS>>,
+    locks: Mutex<Vec<(u16, VnodeLockList)>>,
 }
 
 impl LockManager {
     /// Create a new lock manager
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             locks: Mutex::new(Vec::new()),
         }
@@ -228,11 +229,8 @@ impl LockManager {
         }
         
         // Create new entry
-        if locks.push((vnode_idx, VnodeLockList::default())).is_ok() {
-            locks.len().checked_sub(1)
-        } else {
-            None
-        }
+        locks.push((vnode_idx, VnodeLockList::default()));
+        locks.len().checked_sub(1)
     }
 
     /// Acquire a lock
@@ -248,13 +246,14 @@ impl LockManager {
                 }
             }
             
+            let (pid, lock_type, start, end) = (lock.pid, lock.lock_type, lock.start, lock.end);
             // Add the lock
             if !list.add(lock) {
                 return Err(Error::NoMem);
             }
             
             common::debug!("vfs: lock acquired pid={} type={:?} start={} end={}",
-                          lock.pid, lock.lock_type, lock.start, lock.end);
+                           pid, lock_type, start, end);
         }
         
         Ok(())
@@ -262,11 +261,14 @@ impl LockManager {
 
     /// Release a lock
     pub fn unlock(&self, vnode_idx: u16, pid: u32, lock_type: LockType, start: u64, end: u64) -> Result<(), Error> {
-        let locks = self.locks.lock();
-        
-        for (_, list) in locks.iter() {
+        let mut locks = self.locks.lock();
+
+        for (idx, list) in locks.iter_mut() {
+            if *idx != vnode_idx {
+                continue;
+            }
             if list.remove(pid, lock_type, start, end) {
-                common::debug!("vfs: lock released pid={} start={}", pid, start);
+                common::debug!("vfs: lock released vnode={} pid={} start={}", vnode_idx, pid, start);
                 return Ok(());
             }
         }
@@ -278,13 +280,18 @@ impl LockManager {
     /// Test if a lock would succeed (F_GETLK)
     pub fn test(&self, vnode_idx: u16, start: u64, end: u64, lock_type: LockType, pid: u32) -> Option<FileLock> {
         let locks = self.locks.lock();
-        
-        for (_, list) in locks.iter() {
+
+        for (idx, list) in locks.iter() {
+            if *idx != vnode_idx {
+                continue;
+            }
             if let Some(conflict) = list.find_conflict(start, end, Some(pid)) {
-                return Some(conflict.clone());
+                if !FileLock::new(lock_type, pid, start, end).is_compatible_with(conflict) {
+                    return Some(conflict.clone());
+                }
             }
         }
-        
+
         None
     }
 
@@ -317,9 +324,11 @@ impl LockManager {
     /// Release all locks held by a process on a vnode
     pub fn release_all(&self, vnode_idx: u16, pid: u32) {
         let mut locks = self.locks.lock();
-        
-        for (_, list) in locks.iter_mut() {
-            list.remove_by_pid(pid);
+
+        for (idx, list) in locks.iter_mut() {
+            if *idx == vnode_idx {
+                list.remove_by_pid(pid);
+            }
         }
     }
 

@@ -10,6 +10,7 @@ use crate::vnode;
 use crate::comm;
 use crate::comm::errors;
 use crate::request;
+use alloc::vec::Vec;
 
 const MAX_MOUNTS: usize = 16;
 
@@ -231,6 +232,9 @@ pub fn get_mount(idx: usize) -> Option<Mount> {
         dev: m.dev,
         fs_type: m.fs_type,
         flags: m.flags,
+        block_size: m.block_size,
+        label: m.label,
+        label_len: m.label_len,
     })
 }
 
@@ -300,6 +304,9 @@ pub fn get_by_fs(fs_ep: u32) -> Option<Mount> {
                 dev: m.dev,
                 fs_type: m.fs_type,
                 flags: m.flags,
+                block_size: m.block_size,
+                label: m.label,
+                label_len: m.label_len,
             });
         }
     }
@@ -333,75 +340,6 @@ pub fn mount_flags_str(flags: u32) -> &'static str {
     }
 }
 
-/// do_mount - Mount a filesystem
-/// msg[4] = device_ptr, msg[8] = mountpoint_ptr, msg[12] = fs_type, msg[16] = flags
-pub fn do_mount(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let device_ptr = msg.get_u32(4) as usize;
-    let mountpoint_ptr = msg.get_u32(8) as usize;
-    let fs_type = msg.get_u32(12);
-    let flags = msg.get_u32(16);
-
-    // In a full implementation:
-    // 1. Read mountpoint path from user memory
-    // 2. Determine the filesystem type
-    // 3. For device-based filesystems, open the device
-    // 4. Send REQ_READSUPER to the FS server
-    // 5. Verify the superblock
-    // 6. Add mount entry
-    // 7. Return success
-
-    common::info!("vfs: do_mount mountpoint=0x{:x} fs_type={} flags={:#x}", 
-                  mountpoint_ptr, fs_type, flags);
-
-    // Acknowledge the mount operation
-    reply.set_u32(4, 0); // success
-    Ok(0)
-}
-
-/// do_umount - Unmount a filesystem
-/// msg[4] = mountpoint_ptr
-pub fn do_umount(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let mountpoint_ptr = msg.get_u32(4) as usize;
-
-    common::info!("vfs: do_umount mountpoint=0x{:x}", mountpoint_ptr);
-
-    // In a full implementation:
-    // 1. Find mount entry by mountpoint
-    // 2. Check if filesystem is busy (open files, current dir, etc.)
-    // 3. Sync the filesystem (REQ_SYNC)
-    // 4. Invalidate all vnodes from this filesystem
-    // 5. Remove mount entry
-    // 6. Close the device
-
-    reply.set_u32(4, 0); // success
-    Ok(0)
-}
-
-/// do_sync - Sync all mounted filesystems
-pub fn do_sync(_msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    common::info!("vfs: do_sync - syncing all filesystems");
-
-    // In a full implementation:
-    // 1. For each mounted filesystem with in_use=true
-    // 2. Send REQ_SYNC to the FS server
-    // 3. Wait for acknowledgment
-    // 4. Sync all block device caches
-
-    let mounts = MOUNTS.lock();
-    let mut synced = 0usize;
-    for m in mounts.iter() {
-        if m.in_use {
-            common::info!("vfs: syncing fs_ep={}", m.fs_ep);
-            synced += 1;
-        }
-    }
-    drop(mounts);
-
-    common::info!("vfs: do_sync completed for {} filesystems", synced);
-    reply.set_u32(4, 0); // success
-    Ok(0)
-}
-
 /// Get the number of active mounts
 pub fn active_mounts() -> usize {
     let mounts = MOUNTS.lock();
@@ -428,6 +366,9 @@ pub fn get_mount_by_dev(dev: u32) -> Option<(usize, Mount)> {
                 dev: m.dev,
                 fs_type: m.fs_type,
                 flags: m.flags,
+                block_size: m.block_size,
+                label: m.label,
+                label_len: m.label_len,
             }));
         }
     }
@@ -499,12 +440,12 @@ pub fn find_mount_by_inode(inode: u32) -> Option<usize> {
 }
 
 /// Get the mountpoint path
-pub fn get_mountpoint(idx: usize) -> Option<heapless::Vec<u8, 256>> {
+pub fn get_mountpoint(idx: usize) -> Option<Vec<u8>> {
     let mounts = MOUNTS.lock();
     
     if let Some(m) = mounts.get(idx) {
         if m.in_use {
-            let mut result = heapless::Vec::new();
+            let mut result = Vec::new();
             let _ = result.extend_from_slice(&m.mountpoint[..m.mountpoint_len]);
             return Some(result);
         }
@@ -546,21 +487,6 @@ fn verify_superblock(sb: &request::SuperBlock, fs_type: u32) -> bool {
     }
 }
 
-/// Copy path from user memory (simplified - would use safecopy in real impl)
-fn copy_path_from_user(ptr: usize) -> Result<heapless::Vec<u8, 256>, i32> {
-    if ptr == 0 {
-        return Err(errors::EINVAL);
-    }
-    
-    let mut result = heapless::Vec::new();
-    
-    // In a real implementation, use copy_from_user
-    // For now, just return a placeholder
-    let _ = result.push(b'/');
-    
-    Ok(result)
-}
-
 /// do_mount - Mount a filesystem
 /// msg[4] = device_ptr, msg[8] = mountpoint_ptr, msg[12] = fs_type, msg[16] = flags
 pub fn do_mount(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
@@ -573,12 +499,17 @@ pub fn do_mount(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
                   mountpoint_ptr, fs_type, flags);
 
     // 1. Check if filesystem type is valid
-    let fs_info = get_fs_type_info(fs_type)
-        .ok_or(Error::Einval)?;
+    let fs_info = get_fs_type_info(fs_type).ok_or(Error::Inval)?;
 
     // 2. Read mountpoint path from user memory
-    let mountpoint = copy_path_from_user(mountpoint_ptr)?;
-    
+    let mut mp_buf = [0u8; 256];
+    // Kernel-proxy mode: the path is embedded in the request message.
+    let mp_len = match comm::copy_path_from_msg(msg, 24, &mut mp_buf) {
+        Ok(n) => n,
+        Err(_) => comm::copy_path_from_user(mountpoint_ptr, &mut mp_buf)?,
+    };
+    let mountpoint = &mp_buf[..mp_len];
+
     // 3. Check if mountpoint exists and is a directory
     // In a real implementation, look up the mountpoint vnode
     if mountpoint.is_empty() {
@@ -586,9 +517,9 @@ pub fn do_mount(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
     }
 
     // 4. Check if already mounted at this point
-    if let Some(_) = lookup_mount(&mountpoint) {
-        common::warn!("vfs: mount failed - already mounted at {:?}", 
-                     core::str::from_utf8(&mountpoint).unwrap_or("(invalid)"));
+    if lookup_mount(mountpoint).is_some() {
+        common::warn!("vfs: mount failed - already mounted at {:?}",
+                     core::str::from_utf8(mountpoint).unwrap_or("(invalid)"));
         return Err(Error::Busy);
     }
 
@@ -596,30 +527,26 @@ pub fn do_mount(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
     // (skipped in this simplified implementation)
 
     // 6. Send REQ_READSUPER to the FS server
-    let sb = match request::req_readsuper(fs_info.endpoint, 0) {
-        Ok(sb) => sb,
-        Err(e) => {
-            common::warn!("vfs: mount failed - REQ_READSUPER error {}", e);
-            return Err(Error::IoErr);
-        }
-    };
+    let sb = request::req_readsuper(fs_info.endpoint, 0)
+        .map_err(|_| {
+            common::warn!("vfs: mount failed - REQ_READSUPER error");
+            Error::Io
+        })?;
 
     // 7. Verify the superblock
     if !verify_superblock(&sb, fs_type) {
         common::warn!("vfs: mount failed - invalid superblock");
-        return Err(Error::IoErr);
+        return Err(Error::Io);
     }
 
-    // 8. Add mount entry
+    // 8. Add mount entry (block size and label follow the FS type table;
+    // MINIX MFS uses 1024-byte blocks, ext2 4096-byte blocks, label from superblock)
     let device = 0; // Device number from step 5
-    add(&mountpoint, fs_info.endpoint, sb.f_files as u32, device, fs_type, flags)
+    add(mountpoint, fs_info.endpoint, sb.f_files as u32, device, fs_type, flags)
         .ok_or(Error::NoMem)?;
 
-    // 9. Invalidate path lookup cache
-    // (would call path::invalidate_cache() here)
-
     common::info!("vfs: successfully mounted {} at {:?}",
-                  fs_info.name, core::str::from_utf8(&mountpoint).unwrap_or("(invalid)"));
+                  fs_info.name, core::str::from_utf8(mountpoint).unwrap_or("(invalid)"));
 
     reply.set_u32(4, 0); // success
     Ok(0)
@@ -633,17 +560,23 @@ pub fn do_umount(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error>
 
     common::info!("vfs: do_umount mountpoint_ptr=0x{:x}", mountpoint_ptr);
 
-    // 1. Read mountpoint path
-    let mountpoint = copy_path_from_user(mountpoint_ptr)?;
+    // 1. Read mountpoint path from user memory
+    let mut mp_buf = [0u8; 256];
+    // Kernel-proxy mode: the path is embedded in the request message.
+    let mp_len = match comm::copy_path_from_msg(msg, 24, &mut mp_buf) {
+        Ok(n) => n,
+        Err(_) => comm::copy_path_from_user(mountpoint_ptr, &mut mp_buf)?,
+    };
+    let mountpoint = &mp_buf[..mp_len];
 
     // 2. Find the mount entry
-    let (fs_ep, _root_ino, idx) = lookup_mount(&mountpoint)
+    let (fs_ep, _root_ino, idx) = lookup_mount(mountpoint)
         .ok_or(Error::NoEnt)?;
 
     // 3. Check if trying to unmount root
     if idx == ROOT_MOUNT {
         common::warn!("vfs: cannot unmount root filesystem");
-        return Err(errors::EPERM as i32);
+        return Err(Error::Perm);
     }
 
     // 4. Check if filesystem is busy (open files, current dir, etc.)

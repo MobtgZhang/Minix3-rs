@@ -9,11 +9,13 @@
 //! - trusted.* - Attributes only accessible to privileged processes
 //! - user.* - User-defined attributes
 
-extern crate heapless;
 
 use spin::Mutex;
-use heapless::Vec;
-use crate::comm::errors::{self, Error};
+use crate::comm;
+use crate::comm::errors as errors;
+use crate::filedes;
+use crate::vnode;
+use alloc::vec::Vec;
 
 /// Maximum number of xattrs per inode
 pub const MAX_XATTRS_PER_INODE: usize = 16;
@@ -73,7 +75,7 @@ pub struct XattrEntry {
     pub inode: u32,
     pub name: [u8; MAX_XATTR_NAME],
     pub name_len: usize,
-    pub value: heapless::Vec<u8, { MAX_XATTR_VALUE }>,
+    pub value: Vec<u8>,
 }
 
 impl XattrEntry {
@@ -88,7 +90,7 @@ impl XattrEntry {
         let mut n = [0u8; MAX_XATTR_NAME];
         n[..name.len()].copy_from_slice(name);
 
-        let mut v = heapless::Vec::new();
+        let mut v = Vec::new();
         let _ = v.extend_from_slice(value);
 
         Some(Self {
@@ -115,13 +117,13 @@ impl XattrEntry {
 /// Xattr hash table entry
 #[derive(Debug, Clone)]
 struct XattrBucket {
-    entries: heapless::FnvIndexMap<[u8; MAX_XATTR_NAME], XattrEntry, MAX_XATTRS_PER_INODE>,
+    entries: FixedMap<[u8; MAX_XATTR_NAME], XattrEntry, MAX_XATTRS_PER_INODE>,
 }
 
 impl Default for XattrBucket {
     fn default() -> Self {
         Self {
-            entries: heapless::FnvIndexMap::new(),
+            entries: FixedMap::new(),
         }
     }
 }
@@ -133,8 +135,8 @@ impl XattrBucket {
 }
 
 /// Global xattr table (indexed by inode)
-static XATTR_TABLE: Mutex<heapless::FnvIndexMap<u32, XattrBucket, MAX_XATTRS>> =
-    Mutex::new(heapless::FnvIndexMap::new());
+static XATTR_TABLE: Mutex<FixedMap<u32, XattrBucket, MAX_XATTRS>> =
+    Mutex::new(FixedMap::new());
 
 /// Xattr flags for listxattr
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,7 +195,15 @@ pub fn set(
     let mut table = XATTR_TABLE.lock();
 
     // Get or create bucket for this inode
-    let bucket = table.entry(inode).or_insert_with(XattrBucket::new);
+    let bucket = match table.get_mut(&inode) {
+        Some(b) => b,
+        None => {
+            if table.insert(inode, XattrBucket::new()).is_err() {
+                return Err(errors::ENOSPC);
+            }
+            table.get_mut(&inode).expect("inserted just above")
+        }
+    };
 
     // Check if attribute exists
     let exists = bucket.entries.contains_key(name);
@@ -208,8 +218,10 @@ pub fn set(
     let entry = XattrEntry::new(inode, name, value)
         .ok_or(errors::ENOSPC)?;
 
-    // Insert or replace
-    match bucket.entries.insert(name, entry) {
+    // Insert or replace (heapless map keys are fixed-size arrays)
+    let mut key = [0u8; MAX_XATTR_NAME];
+    key[..name.len()].copy_from_slice(name);
+    match bucket.entries.insert(key, entry) {
         Ok(_) => {
             common::debug!("vfs: xattr set inode={} name={:?}", inode, core::str::from_utf8(name).unwrap_or("(binary)"));
             Ok(())
@@ -228,12 +240,12 @@ pub fn set(
 /// # Returns
 /// * `Ok(value)` - Attribute value
 /// * `Err(errno)` - Error code
-pub fn get(inode: u32, name: &[u8], _uid: u32) -> Result<heapless::Vec<u8, MAX_XATTR_VALUE>, i32> {
+pub fn get(inode: u32, name: &[u8], _uid: u32) -> Result<Vec<u8>, i32> {
     let table = XATTR_TABLE.lock();
 
     if let Some(bucket) = table.get(&inode) {
         if let Some(entry) = bucket.entries.get(name) {
-            let mut result = heapless::Vec::new();
+            let mut result = Vec::new();
             let _ = result.extend_from_slice(entry.get_value());
             return Ok(result);
         }
@@ -251,13 +263,13 @@ pub fn get(inode: u32, name: &[u8], _uid: u32) -> Result<heapless::Vec<u8, MAX_X
 /// # Returns
 /// * `Ok(names)` - List of attribute names
 /// * `Err(errno)` - Error code
-pub fn list(inode: u32, _uid: u32) -> Result<heapless::Vec<heapless::Vec<u8, MAX_XATTR_NAME>, MAX_XATTRS_PER_INODE>, i32> {
+pub fn list(inode: u32, _uid: u32) -> Result<Vec<Vec<u8>>, i32> {
     let table = XATTR_TABLE.lock();
-    let mut result = heapless::Vec::new();
+    let mut result = Vec::new();
 
     if let Some(bucket) = table.get(&inode) {
         for name in bucket.entries.keys() {
-            let mut n = heapless::Vec::new();
+            let mut n = Vec::new();
             let _ = n.extend_from_slice(name);
             let _ = result.push(n);
         }
@@ -327,7 +339,8 @@ pub fn list_size(inode: u32) -> usize {
     if let Some(bucket) = table.get(&inode) {
         let mut size = 0;
         for name in bucket.entries.keys() {
-            size += name.len() + 1; // +1 for null terminator
+            let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            size += name_len + 1; // +1 for null terminator
         }
         return size;
     }
@@ -344,8 +357,8 @@ pub mod handlers {
     use super::*;
 
     /// Get SELinux context
-    pub fn get_selinux_context(inode: u32) -> Option<heapless::Vec<u8, 256>> {
-        let mut result = heapless::Vec::new();
+    pub fn get_selinux_context(inode: u32) -> Option<Vec<u8>> {
+        let mut result = Vec::new();
         let _ = result.extend_from_slice(b"unconfined_u:object_r:user_tmp_t:s0");
         Some(result)
     }
@@ -357,17 +370,17 @@ pub mod handlers {
         Ok(())
     }
 
-    /// Get socket protocol name
-    pub fn get_sockprotoname(inode: u32) -> Option<heapless::Vec<u8, 16>> {
-        // In a real implementation, look up socket by inode
-        // For now, return a placeholder
-        let mut result = heapless::Vec::new();
-        let _ = result.extend_from_slice(b"tcp");
-        Some(result)
+    /// Get socket protocol name ("system.sockprotoname.*", Linux interface).
+    ///
+    /// The socket table does not track inode numbers, so there is no mapping
+    /// to consult: per POSIX xattr semantics this reports ENODATA (None)
+    /// rather than a fabricated protocol name.
+    pub fn get_sockprotoname(_inode: u32) -> Option<Vec<u8>> {
+        None
     }
 
     /// Get file capability (security.capability)
-    pub fn get_capability(_inode: u32) -> Option<heapless::Vec<u8, 128>> {
+    pub fn get_capability(_inode: u32) -> Option<Vec<u8>> {
         // In a real implementation, look up file capabilities
         None
     }
@@ -425,7 +438,7 @@ pub mod security {
     pub const EVMSIG: &[u8] = b"security.evm";
 
     /// Get security.selinux context
-    pub fn get_selinux(inode: u32) -> Option<heapless::Vec<u8, 256>> {
+    pub fn get_selinux(inode: u32) -> Option<Vec<u8>> {
         handlers::get_selinux_context(inode)
     }
 
@@ -435,14 +448,14 @@ pub mod security {
     }
 
     /// Get all security.* xattrs for an inode
-    pub fn list_security(inode: u32) -> heapless::Vec<heapless::Vec<u8, MAX_XATTR_NAME>, 8> {
+    pub fn list_security(inode: u32) -> Vec<Vec<u8>> {
         let table = XATTR_TABLE.lock();
-        let mut result = heapless::Vec::new();
+        let mut result = Vec::new();
 
         if let Some(bucket) = table.get(&inode) {
             for name in bucket.entries.keys() {
                 if name.starts_with(b"security.") {
-                    let mut n = heapless::Vec::new();
+                    let mut n = Vec::new();
                     let _ = n.extend_from_slice(name);
                     let _ = result.push(n);
                 }
@@ -474,19 +487,19 @@ pub mod system {
     pub const TRUSTED_KEY: &[u8] = b"trusted.key";
 
     /// Get socket protocol name
-    pub fn get_sockprotoname(inode: u32) -> Option<heapless::Vec<u8, 16>> {
+    pub fn get_sockprotoname(inode: u32) -> Option<Vec<u8>> {
         handlers::get_sockprotoname(inode)
     }
 
     /// Get all system.* xattrs for an inode
-    pub fn list_system(inode: u32) -> heapless::Vec<heapless::Vec<u8, MAX_XATTR_NAME>, 8> {
+    pub fn list_system(inode: u32) -> Vec<Vec<u8>> {
         let table = XATTR_TABLE.lock();
-        let mut result = heapless::Vec::new();
+        let mut result = Vec::new();
 
         if let Some(bucket) = table.get(&inode) {
             for name in bucket.entries.keys() {
                 if name.starts_with(b"system.") {
-                    let mut n = heapless::Vec::new();
+                    let mut n = Vec::new();
                     let _ = n.extend_from_slice(name);
                     let _ = result.push(n);
                 }
@@ -529,55 +542,136 @@ pub fn get_stats() -> XattrStats {
 
 use common::error::Error;
 use common::RawMessage;
+use crate::FixedMap;
 
 /// Handle getxattr() system call
 pub fn do_getxattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let _fd = msg.get_u32(4) as usize;
-    let _name_ptr = msg.get_u32(8) as usize;
-    let _value_ptr = msg.get_u32(12) as usize;
-    let _size = msg.get_u32(16) as usize;
+    let fd = msg.get_u32(4) as usize;
+    let name_ptr = msg.get_u32(8) as usize;
+    let value_ptr = msg.get_u32(12) as usize;
+    let size = msg.get_u32(16) as usize;
+    let proc_idx = 0usize;
 
-    common::info!("vfs: do_getxattr");
+    let mut name_buf = [0u8; MAX_XATTR_NAME];
+    // Kernel-proxy mode: the name is embedded in the request message.
+    let name_len = match comm::copy_path_from_msg(msg, 24, &mut name_buf) {
+        Ok(n) => n,
+        Err(_) => comm::copy_path_from_user(name_ptr, &mut name_buf)?,
+    };
+    let name = &name_buf[..name_len];
 
-    // Simplified: return no data
-    reply.set_u32(4, 0);
-    Ok(0)
+    let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;
+    let vnode = vnode::get(of.vnode_idx as u16).ok_or(Error::NoEnt)?;
+
+    match get(vnode.inode, name, 0) {
+        Ok(value) => {
+            let copy_len = value.len().min(size);
+            if copy_len > 0 {
+                comm::copy_to_user(&value[..copy_len], value_ptr, copy_len)?;
+            }
+            // Return the total attribute size (like the POSIX getxattr)
+            reply.set_u32(4, value.len() as u32);
+            Ok(0)
+        }
+        Err(errors::ENOATTR) => Err(Error::NoData),
+        Err(e) => Err(Error::from_errno(e)),
+    }
 }
 
 /// Handle setxattr() system call
 pub fn do_setxattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let _fd = msg.get_u32(4) as usize;
-    let _name_ptr = msg.get_u32(8) as usize;
-    let _value_ptr = msg.get_u32(12) as usize;
-    let _size = msg.get_u32(16) as usize;
-    let _flags = msg.get_u32(20);
+    let fd = msg.get_u32(4) as usize;
+    let name_ptr = msg.get_u32(8) as usize;
+    let value_ptr = msg.get_u32(12) as usize;
+    let size = msg.get_u32(16) as usize;
+    let flags = msg.get_u32(20);
+    let proc_idx = 0usize;
 
-    common::info!("vfs: do_setxattr");
+    let mut name_buf = [0u8; MAX_XATTR_NAME];
+    // Kernel-proxy mode: the name is embedded in the request message.
+    let name_len = match comm::copy_path_from_msg(msg, 24, &mut name_buf) {
+        Ok(n) => n,
+        Err(_) => comm::copy_path_from_user(name_ptr, &mut name_buf)?,
+    };
+    let name = &name_buf[..name_len];
 
-    // Simplified: acknowledge
-    Ok(0)
+    let mut value_buf: Vec<u8> = Vec::new();
+    let copy_size = size.min(4096);
+    let mut copied = 0usize;
+    while copied < copy_size {
+        let mut tmp = [0u8; 64];
+        let want = (copy_size - copied).min(tmp.len());
+        let n = comm::copy_from_user(value_ptr + copied, &mut tmp[..want], want)?;
+        if n == 0 {
+            return Err(Error::Fault);
+        }
+        let _ = value_buf.extend_from_slice(&tmp[..n]);
+        copied += n;
+    }
+
+    let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;
+    let vnode = vnode::get(of.vnode_idx as u16).ok_or(Error::NoEnt)?;
+
+    let xflags = match flags {
+        0 => XattrFlags::None,    // no flags
+        1 => XattrFlags::Create,  // XATTR_CREATE: fail if exists
+        2 => XattrFlags::Replace, // XATTR_REPLACE: fail if missing
+        _ => return Err(Error::Inval),
+    };
+
+    match set(vnode.inode, name, &value_buf, xflags, 0) {
+        Ok(()) => Ok(0),
+        Err(errors::EEXIST) => Err(Error::Exist),
+        Err(errors::ENOATTR) => Err(Error::NoData),
+        Err(e) => Err(Error::from_errno(e)),
+    }
 }
 
 /// Handle listxattr() system call
 pub fn do_listxattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let _fd = msg.get_u32(4) as usize;
-    let _list_ptr = msg.get_u32(8) as usize;
-    let _size = msg.get_u32(12) as usize;
+    let fd = msg.get_u32(4) as usize;
+    let list_ptr = msg.get_u32(8) as usize;
+    let size = msg.get_u32(12) as usize;
+    let proc_idx = 0usize;
 
-    common::info!("vfs: do_listxattr");
+    let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;
+    let vnode = vnode::get(of.vnode_idx as u16).ok_or(Error::NoEnt)?;
 
-    // Simplified: return no xattrs
-    reply.set_u32(4, 0);
+    let names = list(vnode.inode, 0).map_err(Error::from_errno)?;
+    let mut flat: Vec<u8> = Vec::new();
+    for name in names.iter() {
+        let _ = flat.extend_from_slice(name);
+        let _ = flat.push(b'\0');
+    }
+    let copy_len = flat.len().min(size);
+    if copy_len > 0 {
+        comm::copy_to_user(&flat[..copy_len], list_ptr, copy_len)?;
+    }
+    // Return the total buffer size needed
+    reply.set_u32(4, flat.len() as u32);
     Ok(0)
 }
 
 /// Handle removexattr() system call
 pub fn do_removexattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let _fd = msg.get_u32(4) as usize;
-    let _name_ptr = msg.get_u32(8) as usize;
+    let fd = msg.get_u32(4) as usize;
+    let name_ptr = msg.get_u32(8) as usize;
+    let proc_idx = 0usize;
 
-    common::info!("vfs: do_removexattr");
+    let mut name_buf = [0u8; MAX_XATTR_NAME];
+    // Kernel-proxy mode: the name is embedded in the request message.
+    let name_len = match comm::copy_path_from_msg(msg, 24, &mut name_buf) {
+        Ok(n) => n,
+        Err(_) => comm::copy_path_from_user(name_ptr, &mut name_buf)?,
+    };
+    let name = &name_buf[..name_len];
 
-    // Simplified: acknowledge
-    Ok(0)
+    let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;
+    let vnode = vnode::get(of.vnode_idx as u16).ok_or(Error::NoEnt)?;
+
+    match remove(vnode.inode, name, 0) {
+        Ok(()) => Ok(0),
+        Err(errors::ENOATTR) => Err(Error::NoData),
+        Err(e) => Err(Error::from_errno(e)),
+    }
 }

@@ -6,8 +6,9 @@
 //! - Write locks: exclusive access for modifications
 //! - Lock inheritance: locks can be passed between threads
 
-use spin::Mutex;
+use spin::{Lazy, Mutex};
 use core::sync::atomic::{AtomicUsize, AtomicU32, Ordering};
+use alloc::vec::Vec;
 
 /// Maximum number of TLL-protected objects
 pub const TLL_MAX_OBJECTS: usize = 1024;
@@ -181,14 +182,14 @@ impl TllWaitEntry {
 /// TLL wait queue
 #[derive(Debug, Default)]
 pub struct TllWaitQueue {
-    entries: heapless::Vec<TllWaitEntry, 16>,
+    entries: Vec<TllWaitEntry>,
 }
 
 impl TllWaitQueue {
     /// Create a new empty wait queue
     pub const fn new() -> Self {
         Self {
-            entries: heapless::Vec::new(),
+            entries: Vec::new(),
         }
     }
 
@@ -246,8 +247,10 @@ impl TllManager {
     /// Create a new TLL manager
     pub fn new() -> Self {
         let mut locks = [const { None }; TLL_MAX_OBJECTS];
-        for i in 0..TLL_MAX_OBJECTS {
+        let mut i = 0;
+        while i < TLL_MAX_OBJECTS {
             locks[i] = Some(TLL::new());
+            i += 1;
         }
 
         Self {
@@ -256,60 +259,48 @@ impl TllManager {
         }
     }
 
-    /// Get a TLL by index
-    pub fn get(&self, index: usize) -> Option<&'static TLL> {
+    /// Run `f` on the TLL object at `index`.
+    ///
+    /// The per-object operations only touch atomics, so the table lock is
+    /// released as soon as the object has been looked up. Returns `None` when
+    /// `index` is out of range or the slot is empty.
+    pub fn with<R>(&self, index: usize, f: impl FnOnce(&TLL) -> R) -> Option<R> {
         if index >= TLL_MAX_OBJECTS {
             return None;
         }
-        self.locks.lock()[index].as_ref()
+        let locks = self.locks.lock();
+        locks[index].as_ref().map(f)
     }
 
     /// Acquire a read lock
     pub fn lock_read(&self, index: usize) -> bool {
-        if let Some(tll) = self.get(index) {
-            tll.lock_read(0)
-        } else {
-            false
-        }
+        self.with(index, |tll| tll.lock_read(0)).unwrap_or(false)
     }
 
     /// Release a read lock
     pub fn unlock_read(&self, index: usize) {
-        if let Some(tll) = self.get(index) {
-            tll.unlock_read();
-        }
+        self.with(index, |tll| tll.unlock_read());
     }
 
     /// Acquire a write lock
     pub fn lock_write(&self, index: usize, tid: u32) -> bool {
-        if let Some(tll) = self.get(index) {
-            tll.lock_write(tid)
-        } else {
-            false
-        }
+        self.with(index, |tll| tll.lock_write(tid)).unwrap_or(false)
     }
 
     /// Release a write lock
     pub fn unlock_write(&self, index: usize, tid: u32) {
-        if let Some(tll) = self.get(index) {
-            tll.unlock_write(tid);
-        }
+        self.with(index, |tll| tll.unlock_write(tid));
     }
 
     /// Convert a read lock to a write lock
     pub fn upgrade_read_to_write(&self, index: usize, tid: u32) -> bool {
-        if let Some(tll) = self.get(index) {
-            tll.upgrade_read_to_write(tid)
-        } else {
-            false
-        }
+        self.with(index, |tll| tll.upgrade_read_to_write(tid))
+            .unwrap_or(false)
     }
 
     /// Convert a write lock to a read lock
     pub fn downgrade_write_to_read(&self, index: usize) {
-        if let Some(tll) = self.get(index) {
-            tll.downgrade_write_to_read();
-        }
+        self.with(index, |tll| tll.downgrade_write_to_read());
     }
 
     /// Get statistics
@@ -344,8 +335,11 @@ impl Default for TllManager {
     }
 }
 
-/// Global TLL manager
-static TLL_MANAGER: TllManager = TllManager::new();
+/// Global TLL manager.
+///
+/// Built lazily: the wait queues inside each `TLL` have a destructor, so the
+/// table cannot be constructed in a `const` context.
+static TLL_MANAGER: Lazy<TllManager> = Lazy::new(TllManager::new);
 
 /// Initialize the TLL subsystem
 pub fn init() {

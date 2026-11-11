@@ -4,11 +4,11 @@
 //! named pipe - a pipe with a name in the filesystem that allows unrelated
 //! processes to access it.
 
-use spin::Mutex;
+use spin::{Lazy, Mutex};
 use crate::vnode;
 use crate::pipe;
 use crate::filedes;
-use crate::comm::errors::{self, Error};
+use crate::comm::errors as errors;
 
 /// Maximum number of FIFOs
 pub const MAX_FIFOS: usize = 64;
@@ -142,8 +142,9 @@ impl FifoEntry {
 }
 
 /// Global FIFO table
-static FIFO_TABLE: Mutex<[FifoEntry; MAX_FIFOS]> =
-    Mutex::new([FifoEntry::default(); MAX_FIFOS]);
+// `FifoEntry::default()` is not const; build the table lazily.
+static FIFO_TABLE: Lazy<Mutex<[FifoEntry; MAX_FIFOS]>> =
+    Lazy::new(|| Mutex::new(core::array::from_fn(|_| FifoEntry::default())));
 
 /// Initialize the FIFO subsystem
 pub fn init() {
@@ -205,12 +206,10 @@ pub fn open(fifo_idx: usize, flags: u32) -> Result<(), i32> {
     }
     
     let mut table = FIFO_TABLE.lock();
-    let fifo = table[fifo_idx].as_mut()
-        .ok_or(errors::EBADF)?;
-    
-    if !fifo.in_use {
+    if fifo_idx >= MAX_FIFOS || !table[fifo_idx].in_use {
         return Err(errors::EBADF);
     }
+    let fifo = &mut table[fifo_idx];
     
     let mode = FifoMode::from_flags(flags);
     let nonblock = (flags & 0o4000) != 0; // O_NONBLOCK
@@ -260,12 +259,10 @@ pub fn close(fifo_idx: usize) -> Result<(), i32> {
     }
     
     let mut table = FIFO_TABLE.lock();
-    let fifo = table[fifo_idx].as_mut()
-        .ok_or(errors::EBADF)?;
-    
-    if !fifo.in_use {
+    if fifo_idx >= MAX_FIFOS || !table[fifo_idx].in_use {
         return Err(errors::EBADF);
     }
+    let fifo = &mut table[fifo_idx];
     
     // Update pipe state
     pipe::remove_reader(fifo.pipe_idx);
@@ -295,12 +292,10 @@ pub fn read(fifo_idx: usize, buf: &mut [u8]) -> Result<usize, i32> {
     }
     
     let table = FIFO_TABLE.lock();
-    let fifo = table[fifo_idx].as_ref()
-        .ok_or(errors::EBADF)?;
-    
-    if !fifo.in_use {
+    if fifo_idx >= MAX_FIFOS || !table[fifo_idx].in_use {
         return Err(errors::EBADF);
     }
+    let fifo = &table[fifo_idx];
     
     // Read from the underlying pipe
     let n = pipe::read(fifo.pipe_idx, buf);
@@ -320,12 +315,10 @@ pub fn write(fifo_idx: usize, buf: &[u8]) -> Result<usize, i32> {
     }
     
     let table = FIFO_TABLE.lock();
-    let fifo = table[fifo_idx].as_ref()
-        .ok_or(errors::EBADF)?;
-    
-    if !fifo.in_use {
+    if fifo_idx >= MAX_FIFOS || !table[fifo_idx].in_use {
         return Err(errors::EBADF);
     }
+    let fifo = &table[fifo_idx];
     
     // If no readers, return SIGPIPE/EPIPE
     if !fifo.is_read_end_open() {
@@ -345,10 +338,10 @@ pub fn can_read(fifo_idx: usize) -> bool {
         return false;
     }
     
-    let fifo = match table[fifo_idx].as_ref() {
-        Some(f) if f.in_use => f,
-        _ => return false,
-    };
+    let fifo = &table[fifo_idx];
+    if !fifo.in_use {
+        return false;
+    }
     
     pipe::can_read(fifo.pipe_idx) || !fifo.is_write_end_open()
 }
@@ -360,10 +353,10 @@ pub fn can_write(fifo_idx: usize) -> bool {
         return false;
     }
     
-    let fifo = match table[fifo_idx].as_ref() {
-        Some(f) if f.in_use => f,
-        _ => return false,
-    };
+    let fifo = &table[fifo_idx];
+    if !fifo.in_use {
+        return false;
+    }
     
     // Can write if there are readers and pipe has space
     fifo.is_read_end_open() && pipe::can_write(fifo.pipe_idx)

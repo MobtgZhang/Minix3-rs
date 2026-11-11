@@ -5,7 +5,8 @@
 //! Unlike hard links, symbolic links can span across filesystems.
 
 use crate::vnode;
-use crate::comm::errors::{self, Error};
+use crate::comm::errors;
+use alloc::vec::Vec;
 
 /// Maximum symbolic link depth to prevent infinite loops
 pub const MAX_SYMLINK_DEPTH: usize = 8;
@@ -65,13 +66,13 @@ impl SymlinkEntry {
 
 /// Global symbolic link table (for symlinks that don't have vnodes)
 static SYMLINK_TABLE: spin::Mutex<
-    Option<heapless::FnvIndexMap<u32, SymlinkEntry, 64>>
+    Option<FixedMap<u32, SymlinkEntry, 64>>
 > = spin::Mutex::new(None);
 
 /// Initialize the symbolic link subsystem
 pub fn init() {
     let mut table = SYMLINK_TABLE.lock();
-    *table = Some(heapless::FnvIndexMap::new());
+    *table = Some(FixedMap::new());
     common::info!("vfs: symlink subsystem initialized (max symlinks=64)");
 }
 
@@ -120,11 +121,11 @@ pub fn create(inode: u32, target: &[u8], uid: u32, gid: u32) -> Result<(), i32> 
 /// # Returns
 /// * `Ok(target)` - Target path
 /// * `Err(errno)` - Error code
-pub fn readlink(inode: u32) -> Result<heapless::Vec<u8, MAX_SYMLINK_TARGET>, i32> {
+pub fn readlink(inode: u32) -> Result<Vec<u8>, i32> {
     let table = SYMLINK_TABLE.lock();
     if let Some(ref map) = *table {
         if let Some(entry) = map.get(&inode) {
-            let mut result = heapless::Vec::new();
+            let mut result = Vec::new();
             let _ = result.extend_from_slice(entry.get_target());
             return Ok(result);
         }
@@ -247,8 +248,12 @@ pub fn resolve_path(
             continue;
         }
         
-        // Look up the component
-        let next_inode = path::lookup_component(current_inode, component)?;
+        // Look up the component (path layer works on vnode indices and
+        // reports errors through `common::Error`).
+        let next_inode = match path::lookup_component(current_inode, component) {
+            Ok(i) => i as u32,
+            Err(_) => return Err(errors::ENOENT),
+        };
         
         // Check if it's a symlink
         if is_symlink(next_inode) {
@@ -306,8 +311,8 @@ pub fn would_cross_mount(_inode: u32, _target_inode: u32) -> bool {
 // ============================================================================
 
 /// Normalize a path, resolving . and .. components
-pub fn normalize_path(path: &[u8]) -> heapless::Vec<u8, 512> {
-    let mut result = heapless::Vec::new();
+pub fn normalize_path(path: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
     let mut components = path.split(|&b| b == b'/');
     
     // Handle leading /
@@ -357,8 +362,8 @@ pub fn normalize_path(path: &[u8]) -> heapless::Vec<u8, 512> {
 }
 
 /// Join a directory path with a name
-pub fn join_path(dir: &[u8], name: &[u8]) -> heapless::Vec<u8, 512> {
-    let mut result = heapless::Vec::new();
+pub fn join_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
     
     // Add directory
     let _ = result.extend_from_slice(dir);
@@ -435,6 +440,7 @@ pub fn get_stats() -> SymlinkStats {
 
 use common::error::Error;
 use common::RawMessage;
+use crate::FixedMap;
 
 /// Handle symlink() system call
 pub fn do_symlink(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {

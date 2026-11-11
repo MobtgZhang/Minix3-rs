@@ -218,6 +218,13 @@ pub struct MProc {
     /// Size of process' initial stack arguments
     pub mp_frame_len: u64,
 
+    /// Entry point of the executable loaded by the most recent exec
+    /// (from the ELF header's e_entry as reported by the loader).
+    pub mp_exec_entry: u64,
+    /// Initial stack pointer of the executable loaded by the most recent
+    /// exec (stack top laid out by the loader after ELF load).
+    pub mp_exec_sp: u64,
+
     /// Nice value (PRIO_MIN..PRIO_MAX, standard 0)
     pub mp_nice: i32,
 
@@ -271,6 +278,8 @@ impl MProc {
             mp_trace_flags: TraceFlags::empty(),
             mp_frame_addr: 0,
             mp_frame_len: 0,
+            mp_exec_entry: 0,
+            mp_exec_sp: 0,
             mp_nice: 0,
             mp_scheduler: 0,
             mp_name: [0; PROC_NAME_LEN],

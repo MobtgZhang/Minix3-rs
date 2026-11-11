@@ -5,18 +5,60 @@
 
 #![allow(unused_variables)]
 
+use common::consts::{HZ, SYSTEM_ENDPOINT};
 use common::error::Error;
 use common::message::callnr;
-use common::RawMessage;
+use common::{Endpoint, RawMessage};
+use libsys::ipc::sendrec;
+
+/// Clock IDs (POSIX `clockid_t`) carried by `PM_CLOCK_GETTIME` at payload
+/// offset 4.
+const CLOCK_REALTIME: u32 = 0;
+const CLOCK_MONOTONIC: u32 = 1;
+
+/// Return the kernel uptime in clock ticks (monotonic time since boot).
+///
+/// Reads the tick counter through `SYS_GETINFO` (`GET_UPTIME` request 1)
+/// addressed to the system task — the same mechanism used by the clock
+/// driver (`drivers/clock`) and RS. This is the PM server's real time
+/// source; this scaffold has no RTC or time-of-day daemon.
+pub fn uptime_ticks() -> u64 {
+    let mut msg = RawMessage::zeroed();
+    msg.set_m_type(7); // SYS_GETINFO
+    msg.set_u32(0, 1); // GET_UPTIME request
+    let _ = sendrec(Endpoint::new(SYSTEM_ENDPOINT), &mut msg);
+    msg.get_u32(0) as u64
+}
+
+/// Convert clock ticks to `(tv_sec, tv_nsec)` using the system tick rate
+/// (`common::consts::HZ`).
+fn ticks_to_timespec(ticks: u64) -> (u32, u32) {
+    let hz = HZ as u64;
+    let sec = (ticks / hz) as u32;
+    let nsec = ((ticks % hz) * 1_000_000_000 / hz) as u32;
+    (sec, nsec)
+}
+
+/// Convert clock ticks to `(tv_sec, tv_usec)` (struct timeval).
+fn ticks_to_timeval(ticks: u64) -> (u32, u32) {
+    let hz = HZ as u64;
+    let sec = (ticks / hz) as u32;
+    let usec = ((ticks % hz) * 1_000_000 / hz) as u32;
+    (sec, usec)
+}
 
 /// Handle PM_GETTIMEOFDAY (0x040).
 ///
-/// Get current time of day.
+/// Get current time of day. This scaffold has no RTC or time-of-day
+/// daemon, so the value is derived from the kernel uptime (monotonic time
+/// since boot) until a clock server maintains wall-clock time.
 pub fn do_gettimeofday(msg: &RawMessage) -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_GETTIMEOFDAY);
-    reply.set_u32(4, 0);  // tv_sec
-    reply.set_u32(8, 0);  // tv_usec
+    let ticks = uptime_ticks();
+    let (sec, usec) = ticks_to_timeval(ticks);
+    reply.set_u32(4, sec);  // tv_sec
+    reply.set_u32(8, usec); // tv_usec
     (0, reply)
 }
 
@@ -33,12 +75,30 @@ pub fn do_settimeofday(msg: &RawMessage) -> (i32, RawMessage) {
 
 /// Handle PM_CLOCK_GETTIME (0x044).
 ///
-/// Get time for a specific clock.
+/// Get time for a specific clock. Payload offset 4 holds the clock id
+/// (`CLOCK_REALTIME`/`CLOCK_MONOTONIC`); the reply carries `(tv_sec,
+/// tv_nsec)` at offsets 4/8, converted from kernel uptime ticks.
 pub fn do_clock_gettime(msg: &RawMessage) -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_CLOCK_GETTIME);
-    reply.set_u32(4, 0);  // tv_sec
-    reply.set_u32(8, 0);  // tv_nsec
+
+    let clockid = msg.get_u32(4);
+    let ticks = uptime_ticks();
+
+    let (sec, nsec) = match clockid {
+        CLOCK_REALTIME | CLOCK_MONOTONIC => ticks_to_timespec(ticks),
+        _ => {
+            reply.set_u32(4, Error::Inval.errno() as u32);
+            return (Error::Inval.errno(), reply);
+        }
+    };
+
+    // NOTE: without a RTC/time daemon CLOCK_REALTIME reports the same
+    // uptime-based value as CLOCK_MONOTONIC here. Once a clock server
+    // maintains wall-clock time, CLOCK_REALTIME must be offset by the
+    // current epoch instead.
+    reply.set_u32(4, sec);  // tv_sec
+    reply.set_u32(8, nsec); // tv_nsec
     (0, reply)
 }
 
@@ -55,13 +115,22 @@ pub fn do_clock_settime(msg: &RawMessage) -> (i32, RawMessage) {
 
 /// Handle PM_CLOCK_GETRES (0x046).
 ///
-/// Get resolution of a clock.
+/// Get resolution of a clock: one system tick, converted to
+/// `(tv_sec, tv_nsec)` with the system tick rate.
 pub fn do_clock_getres(msg: &RawMessage) -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_CLOCK_GETRES);
-    reply.set_u32(4, 0);   // tv_sec
-    reply.set_u32(8, 0);   // tv_nsec (stub: 0 = default)
-    reply.set_u32(12, 0);  // clk_id
+
+    let clockid = msg.get_u32(4);
+    if clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
+        reply.set_u32(4, Error::Inval.errno() as u32);
+        return (Error::Inval.errno(), reply);
+    }
+
+    let (sec, nsec) = ticks_to_timespec(1);
+    reply.set_u32(4, sec);   // tv_sec
+    reply.set_u32(8, nsec);  // tv_nsec
+    reply.set_u32(12, clockid); // clk_id
     (0, reply)
 }
 

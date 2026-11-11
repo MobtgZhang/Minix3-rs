@@ -2,7 +2,9 @@
 //!
 //! This module implements pipe objects for inter-process communication.
 
-use spin::Mutex;
+use spin::{Lazy, Mutex};
+use alloc::vec::Vec;
+
 use common::error::Error;
 use common::RawMessage;
 use crate::filedes;
@@ -88,7 +90,9 @@ impl Pipe {
 
 static PIPES: Mutex<[Option<Pipe>; MAX_PIPES]> = Mutex::new([const { None }; MAX_PIPES]);
 
-static FREE_PIPES: Mutex<Vec<u16>> = Mutex::new(Vec::with_capacity(MAX_PIPES));
+// `Vec::with_capacity` is not const yet; build the free list lazily.
+static FREE_PIPES: Lazy<Mutex<Vec<u16>>> =
+    Lazy::new(|| Mutex::new(Vec::with_capacity(MAX_PIPES)));
 
 pub fn init() {
     let mut free = FREE_PIPES.lock();
@@ -155,6 +159,13 @@ pub fn read(pipe_idx: u16, buf: &mut [u8]) -> usize {
         pipe.full = false;
         n += 1;
     }
+    let writers_vnode = pipe.writers_vnode;
+    drop(p);
+
+    // Buffer space freed up: select(2) waiters on the write end are ready.
+    if n > 0 && writers_vnode != 0 {
+        crate::select::notify_vnode(writers_vnode as u16, crate::select::SelectEvent::Write);
+    }
 
     n
 }
@@ -180,6 +191,13 @@ pub fn write(pipe_idx: u16, buf: &[u8]) -> usize {
 
     if n > 0 {
         pipe.full = pipe.len >= pipe.capacity;
+    }
+    let readers_vnode = pipe.readers_vnode;
+    drop(p);
+
+    // Data arrived: select(2) waiters on the read end are ready.
+    if n > 0 && readers_vnode != 0 {
+        crate::select::notify_vnode(readers_vnode as u16, crate::select::SelectEvent::Read);
     }
 
     n
@@ -459,12 +477,13 @@ pub fn get_stats() -> PipeStats {
 
 // ─── Blocking read/write operations ───────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PipeOp {
     Read,
     Write,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct PipeWaiter {
     pub vnode: u32,
     pub pid: u32,

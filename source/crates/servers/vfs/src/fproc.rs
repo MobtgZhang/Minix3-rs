@@ -42,8 +42,21 @@ pub struct FdEntry {
 }
 
 impl FdEntry {
+    /// A free table slot. `const` so that fd tables can be built statically;
+    /// `Default` alone cannot be used in a `const` item.
+    pub const fn empty() -> Self {
+        Self {
+            fd: 0,
+            vnode_idx: 0,
+            offset_low: 0,
+            offset_high: 0,
+            mode: 0,
+            refcount: 0,
+        }
+    }
+
     /// Create a new fd entry
-    pub fn new(fd: u16, vnode_idx: u16) -> Self {
+    pub const fn new(fd: u16, vnode_idx: u16) -> Self {
         Self {
             fd,
             vnode_idx,
@@ -84,9 +97,9 @@ pub struct FdTable {
 
 impl FdTable {
     /// Create a new empty fd table
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            entries: [const { FdEntry::default() }; 16],
+            entries: [const { FdEntry::empty() }; 16],
             count: 0,
         }
     }
@@ -174,7 +187,7 @@ pub struct ProcessCreds {
 
 impl ProcessCreds {
     /// Create default root credentials
-    pub fn root() -> Self {
+    pub const fn root() -> Self {
         Self {
             ruid: 0,
             euid: 0,
@@ -243,7 +256,7 @@ pub struct Fproc {
 
 impl Fproc {
     /// Create a new process entry
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             fp_endpoint: 0,
             fp_pid: 0,
@@ -375,13 +388,9 @@ pub struct FprocTable {
 
 impl FprocTable {
     /// Create a new process table
-    pub fn new() -> Self {
-        let mut entries = [const { Fproc::new() }; NR_PROCS];
-        for entry in entries.iter_mut() {
-            *entry = Fproc::new();
-        }
+    pub const fn new() -> Self {
         Self {
-            entries: Mutex::new(entries),
+            entries: Mutex::new([const { Fproc::new() }; NR_PROCS]),
         }
     }
 

@@ -4,10 +4,11 @@
 //! support for network applications. It integrates with the net crate for
 //! actual socket operations and provides vnode-like interface for file descriptors.
 
-use spin::Mutex;
+use spin::{Lazy, Mutex};
+use common::error::Error;
 use crate::vnode;
 use crate::filedes;
-use crate::comm::errors::{self, Error};
+use crate::comm::errors as errors;
 
 /// Maximum number of sockets per process
 pub const MAX_SOCKETS: usize = 64;
@@ -50,7 +51,7 @@ impl SocketType {
 pub enum AddressFamily {
     Unspecified,  // AF_UNSPEC
     Unix,        // AF_UNIX / AF_LOCAL
-   _INET,        // AF_INET - IPv4
+    INET,        // AF_INET - IPv4
     INET6,       // AF_INET6 - IPv6
 }
 
@@ -396,9 +397,17 @@ impl Default for SocketEntry {
     }
 }
 
+impl SocketEntry {
+    /// Mutable access to the embedded socket endpoint.
+    pub fn socket_mut(&mut self) -> &mut SocketEndpoint {
+        &mut self.socket
+    }
+}
+
 /// Global socket table
-static SOCKET_TABLE: Mutex<[SocketEntry; MAX_SOCKETS]> =
-    Mutex::new([SocketEntry::default(); MAX_SOCKETS]);
+// `SocketEntry::default()` is not const; build the table lazily.
+static SOCKET_TABLE: Lazy<Mutex<[SocketEntry; MAX_SOCKETS]>> =
+    Lazy::new(|| Mutex::new(core::array::from_fn(|_| SocketEntry::default())));
 
 /// Process socket mappings
 static PROC_SOCKETS: Mutex<[[Option<usize>; MAX_SOCKETS]; 256]> =
@@ -575,10 +584,10 @@ pub fn listen(socket_idx: usize, backlog: i32) -> Result<(), i32> {
         return Err(errors::EINVAL);
     }
     
-    // Set backlog
-    let somax = SOMAXCONN as i32;
+    // Set backlog (POSIX: SOMAXCONN clamps the user-supplied value)
+    let somax = SOMAXCONN;
     sock.backlog = if backlog <= 0 {
-        somax as usize
+        somax
     } else {
         (backlog as usize).min(somax)
     };
@@ -596,13 +605,19 @@ pub fn accept(socket_idx: usize, non_blocking: bool) -> Result<usize, i32> {
     }
     
     let mut table = SOCKET_TABLE.lock();
-    let sock = table[socket_idx].socket_mut();
+    // Copy the listening socket's parameters up front: the table is then
+    // only borrowed immutably to find a free slot, and the mutable borrow
+    // of the listener has ended.
+    let (sock_type, sock_state, domain, local_addr, remote_addr) = {
+        let sock = &table[socket_idx].socket;
+        (sock.socket_type, sock.state, sock.domain, sock.local_addr, sock.remote_addr)
+    };
     
-    if sock.socket_type != SocketType::Stream {
+    if sock_type != SocketType::Stream {
         return Err(errors::EOPNOTSUPP);
     }
     
-    if sock.state != SocketState::Listening {
+    if sock_state != SocketState::Listening {
         return Err(errors::EINVAL);
     }
     
@@ -619,10 +634,9 @@ pub fn accept(socket_idx: usize, non_blocking: bool) -> Result<usize, i32> {
         .ok_or(errors::EMFILE)?;
     
     // Create new connected socket
-    let new_sock = SocketEndpoint::new_stream(sock.domain);
-    let mut new_sock = new_sock;
-    new_sock.local_addr = sock.local_addr;
-    new_sock.remote_addr = sock.remote_addr;
+    let mut new_sock = SocketEndpoint::new_stream(domain);
+    new_sock.local_addr = local_addr;
+    new_sock.remote_addr = remote_addr;
     new_sock.state = SocketState::Connected;
     new_sock.non_blocking = non_blocking;
     
@@ -1000,7 +1014,6 @@ pub fn get_stats() -> SocketStats {
 // VFS Message Handler Interface (do_* functions)
 // ============================================================================
 
-use common::error::Error;
 use common::RawMessage;
 
 /// Handle socket() system call
@@ -1018,7 +1031,7 @@ pub fn do_socket(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error>
             reply.set_u32(4, socket_idx as u32);
             Ok(0)
         }
-        Err(e) => Err(Error::from_kernel(e)),
+        Err(e) => Err(Error::from_errno(e)),
     }
 }
 
@@ -1034,7 +1047,7 @@ pub fn do_bind(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
     let addr = SockaddrIn::new();
     match bind(socket_idx, &addr) {
         Ok(_) => Ok(0),
-        Err(e) => Err(Error::from_kernel(e)),
+        Err(e) => Err(Error::from_errno(e)),
     }
 }
 
@@ -1047,7 +1060,7 @@ pub fn do_listen(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error>
 
     match listen(socket_idx, backlog) {
         Ok(_) => Ok(0),
-        Err(e) => Err(Error::from_kernel(e)),
+        Err(e) => Err(Error::from_errno(e)),
     }
 }
 
@@ -1066,7 +1079,7 @@ pub fn do_accept(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error>
             reply.set_u32(4, new_socket as u32);
             Ok(0)
         }
-        Err(e) => Err(Error::from_kernel(e)),
+        Err(e) => Err(Error::from_errno(e)),
     }
 }
 
@@ -1083,7 +1096,7 @@ pub fn do_connect(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error
     let addr = SockaddrIn::new();
     match connect(socket_idx, &addr) {
         Ok(_) => Ok(0),
-        Err(e) => Err(Error::from_kernel(e)),
+        Err(e) => Err(Error::from_errno(e)),
     }
 }
 
@@ -1107,10 +1120,10 @@ pub fn do_socketpair(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Er
             }
             Err(e) => {
                 close(socket1).ok();
-                Err(Error::from_kernel(e))
+                Err(Error::from_errno(e))
             }
         },
-        Err(e) => Err(Error::from_kernel(e)),
+        Err(e) => Err(Error::from_errno(e)),
     }
 }
 
@@ -1180,7 +1193,7 @@ pub fn do_shutdown(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Erro
 
     match shutdown(socket_idx, how) {
         Ok(_) => Ok(0),
-        Err(e) => Err(Error::from_kernel(e)),
+        Err(e) => Err(Error::from_errno(e)),
     }
 }
 
@@ -1226,7 +1239,7 @@ pub fn do_getsockname(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, E
             reply.set_u32(4, 0);
             Ok(0)
         }
-        Err(e) => Err(Error::from_kernel(e)),
+        Err(e) => Err(Error::from_errno(e)),
     }
 }
 
@@ -1243,6 +1256,6 @@ pub fn do_getpeername(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, E
             reply.set_u32(4, 0);
             Ok(0)
         }
-        Err(e) => Err(Error::from_kernel(e)),
+        Err(e) => Err(Error::from_errno(e)),
     }
 }

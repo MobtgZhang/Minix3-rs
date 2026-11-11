@@ -3,6 +3,7 @@
 //! This module implements the vnode cache for the VFS layer.
 
 use spin::Mutex;
+use alloc::vec::Vec;
 
 const NR_VNODES: usize = 128;
 const VNODE_HASH_SIZE: usize = 128;
@@ -161,6 +162,16 @@ pub fn get(idx: u16) -> Option<Vnode> {
     }
 }
 
+/// Refresh an entry's cached attributes from an authoritative source
+/// (e.g. a REQ_LOOKUP reply from the FS server).
+pub fn set_attr(idx: u16, mode: u32, size: u64) {
+    let mut table = VNODE_TABLE.lock();
+    if let Some(ref mut v) = table[idx as usize] {
+        v.mode = mode;
+        v.size = size;
+    }
+}
+
 pub fn hold(idx: u16) {
     let mut table = VNODE_TABLE.lock();
     if let Some(ref mut v) = table[idx as usize] {
@@ -308,11 +319,11 @@ pub fn set_symlink_target(idx: u16, target: &[u8]) -> bool {
 }
 
 /// Get symlink target from a vnode
-pub fn get_symlink_target(idx: u16) -> Option<heapless::Vec<u8, MAX_SYMLINK_TARGET>> {
+pub fn get_symlink_target(idx: u16) -> Option<Vec<u8>> {
     let table = VNODE_TABLE.lock();
     if let Some(ref v) = table[idx as usize] {
         if v.symlink_len > 0 {
-            let mut result = heapless::Vec::new();
+            let mut result = Vec::new();
             let _ = result.extend_from_slice(&v.symlink_target[..v.symlink_len]);
             return Some(result);
         }

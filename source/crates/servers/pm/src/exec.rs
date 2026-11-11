@@ -58,9 +58,16 @@ pub fn do_exec(msg: &mut common::RawMessage) -> (i32, common::RawMessage) {
         caller_ep, caller.mp_pid
     );
 
-    reply.set_u32(4, 0u32);
-    reply.set_u32(8, 0u32);
-    reply.set_u32(12, 0u32);
+    reply.set_u32(4, 0u32);                                     // error = 0
+    // Entry point and initial stack pointer of the image being exec'd.
+    // They live in MProc (mp_exec_entry / mp_exec_sp, see proc.rs) and are
+    // inherited across fork. The ELF loader fills them on exec: the loader
+    // parses the ELF header with common::elf (ElfHeader::entry) and passes
+    // the entry through VM_EXEC_NEWMEM; in this scaffold the PM<->VM load
+    // wiring is stubbed, so the stored values (zero unless inherited from
+    // a parent that exec'd) are returned here.
+    reply.set_u64(8, caller.mp_exec_entry);  // entry point (u64)
+    reply.set_u64(16, caller.mp_exec_sp);    // initial stack pointer (u64)
 
     (0, reply)
 }

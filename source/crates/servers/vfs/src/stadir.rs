@@ -10,7 +10,10 @@
 
 use common::error::Error;
 use common::RawMessage;
+use crate::comm;
 use crate::filedes;
+use crate::path;
+use crate::request;
 use crate::vnode;
 use crate::mount;
 
@@ -188,30 +191,66 @@ pub fn do_stat(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
     let path_ptr = msg.get_u32(4) as usize;
     let stat_buf_ptr = msg.get_u32(8) as usize;
 
-    // In a full implementation:
-    // 1. Read path string from user memory
-    // 2. Look up path to get the inode
-    // 3. Send REQ_STAT to FS server
-    // 4. Copy stat structure to user buffer at stat_buf_ptr
-
     common::info!("vfs: do_stat path_ptr=0x{:x} stat_buf=0x{:x}", path_ptr, stat_buf_ptr);
 
-    // Return a skeleton stat structure
-    reply.set_u32(4, 0);           // st_dev
-    reply.set_u32(8, 0);           // st_ino
-    reply.set_u32(12, 0o100644);   // st_mode
-    reply.set_u32(16, 1);          // st_nlink
-    reply.set_u32(20, 0);           // st_uid
-    reply.set_u32(24, 0);          // st_gid
-    reply.set_u32(28, 0);           // st_rdev
-    reply.set_u64(32, 0);           // st_size
-    reply.set_u32(48, 4096);        // st_blksize
-    reply.set_u64(52, 0);           // st_blocks
-    reply.set_u64(56, 0);           // st_atime
-    reply.set_u64(64, 0);           // st_mtime
-    reply.set_u64(72, 0);           // st_ctime
+    // 1. Kernel-proxy mode: the path is embedded in the request message.
+    let mut path_buf = [0u8; 256];
+    let path_len = comm::copy_path_from_msg(msg, 24, &mut path_buf)
+        .map_err(|_| Error::Fault)?;
+    let path = &path_buf[..path_len];
 
+    // 2. Resolve the path to a vnode in the cache.
+    let vnode_idx = path::lookup(0, path, 0).ok_or(Error::NoEnt)?;
+    let vp = vnode::get(vnode_idx).ok_or(Error::NoEnt)?;
+
+    // 3. Ask the FS server for the authoritative stat data.
+    let stat: Stat = if vp.fs_ep != 0 {
+        match request::req_stat(vp.fs_ep, vp.inode) {
+            Ok(fs) => Stat {
+                st_dev: fs.dev as u64,
+                st_ino: fs.ino as u64,
+                st_mode: fs.mode,
+                st_nlink: fs.nlink as u32,
+                st_uid: fs.uid,
+                st_gid: fs.gid,
+                st_rdev: 0,
+                st_size: fs.size as i64,
+                st_blksize: 4096,
+                st_blocks: 0,
+                st_atime: fs.atime as i64,
+                st_atime_nsec: 0,
+                st_mtime: fs.mtime as i64,
+                st_mtime_nsec: 0,
+                st_ctime: fs.ctime as i64,
+                st_ctime_nsec: 0,
+            },
+            Err(e) => return Err(Error::from_errno(e)),
+        }
+    } else {
+        // Vnode cache data only (e.g. special devices VFS tracks itself).
+        Stat::from_vnode(&vp)
+    };
+
+    // 4. Copy the stat structure into the reply (kernel proxy embeds it).
+    fill_stat_reply(reply, &stat);
     Ok(0)
+}
+
+/// Serialize a Stat into the reply message (kernel-proxy stat layout).
+fn fill_stat_reply(reply: &mut RawMessage, stat: &Stat) {
+    reply.set_u32(4, stat.st_dev as u32);     // st_dev
+    reply.set_u32(8, stat.st_ino as u32);     // st_ino
+    reply.set_u32(12, stat.st_mode);          // st_mode
+    reply.set_u32(16, stat.st_nlink);         // st_nlink
+    reply.set_u32(20, stat.st_uid);           // st_uid
+    reply.set_u32(24, stat.st_gid);           // st_gid
+    reply.set_u32(28, stat.st_rdev as u32);   // st_rdev
+    reply.set_u64(32, stat.st_size as u64);   // st_size
+    reply.set_u32(48, stat.st_blksize as u32);// st_blksize
+    reply.set_u64(52, stat.st_blocks as u64); // st_blocks
+    reply.set_u64(56, stat.st_atime as u64);  // st_atime
+    reply.set_u64(64, stat.st_mtime as u64);  // st_mtime
+    reply.set_u64(72, stat.st_ctime as u64);  // st_ctime
 }
 
 /// Fstat. msg[4]=fd, msg[8]=stat_buf_ptr.
@@ -228,8 +267,33 @@ pub fn do_fstat(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
 
     // Try to get vnode information
     if let Some(vnode) = vnode::get(vnode_idx) {
-        // Fill in stat structure from vnode
-        let mut stat = Stat::from_vnode(&vnode);
+        // Authoritative data comes from the FS server; the vnode cache is
+        // the fallback (e.g. special devices VFS tracks itself).
+        let stat = if vnode.fs_ep != 0 {
+            match request::req_stat(vnode.fs_ep, vnode.inode) {
+                Ok(fs) => Stat {
+                    st_dev: fs.dev as u64,
+                    st_ino: fs.ino as u64,
+                    st_mode: fs.mode,
+                    st_nlink: fs.nlink as u32,
+                    st_uid: fs.uid,
+                    st_gid: fs.gid,
+                    st_rdev: 0,
+                    st_size: fs.size as i64,
+                    st_blksize: 4096,
+                    st_blocks: 0,
+                    st_atime: fs.atime as i64,
+                    st_atime_nsec: 0,
+                    st_mtime: fs.mtime as i64,
+                    st_mtime_nsec: 0,
+                    st_ctime: fs.ctime as i64,
+                    st_ctime_nsec: 0,
+                },
+                Err(_) => Stat::from_vnode(&vnode),
+            }
+        } else {
+            Stat::from_vnode(&vnode)
+        };
 
         reply.set_u64(4, stat.st_dev);           // st_dev
         reply.set_u64(8, stat.st_ino);           // st_ino
@@ -249,23 +313,9 @@ pub fn do_fstat(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
                       fd, stat.st_ino, stat.st_size, stat.st_mode);
         Ok(0)
     } else {
-        // Return skeleton stat structure with fd-derived values
-        reply.set_u64(4, 0);           // st_dev
-        reply.set_u64(8, fd as u64);   // st_ino
-        reply.set_u32(16, 0o100644);   // st_mode
-        reply.set_u32(20, 1);          // st_nlink
-        reply.set_u32(24, 0);          // st_uid
-        reply.set_u32(28, 0);          // st_gid
-        reply.set_u64(32, 0);          // st_rdev
-        reply.set_u64(40, of.offset as u64); // st_size
-        reply.set_u32(48, 4096);       // st_blksize
-        reply.set_u64(52, 0);          // st_blocks
-        reply.set_u64(56, 0);          // st_atime
-        reply.set_u64(64, 0);          // st_mtime
-        reply.set_u64(72, 0);          // st_ctime
-
-        common::info!("vfs: do_fstat fd={} (no vnode, using offset as size)", fd);
-        Ok(0)
+        // A descriptor without a vnode is a dangling fd: POSIX reports EBADF.
+        common::warn!("vfs: do_fstat fd={} has no vnode", fd);
+        Err(Error::BadF)
     }
 }
 
@@ -311,43 +361,38 @@ pub fn do_getdents(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Erro
         return Ok(0);
     }
 
-    // Return skeleton directory entries
-    // In a real implementation, this would come from the FS server
-    let mut total_written = 0usize;
-
-    // Add "." entry
-    let mut entry = Dirent::new();
-    entry.d_ino = 2; // root inode is typically 2
-    entry.d_type = DT_DIR;
-    entry.d_name[0] = b'.';
-    entry.d_name[1] = 0;
-    entry.d_reclen = entry.total_len();
-
-    let entry_size = entry.d_reclen as usize;
-    if total_written + entry_size <= count {
-        // In real implementation, copy to user buffer at buf_ptr
-        total_written += entry_size;
+    // Forward REQ_GETDENTS to the FS server; entries come back in the
+    // message payload and are embedded in the reply for the kernel proxy.
+    let vp = vnode::get(vnode_idx).ok_or(Error::NoEnt)?;
+    if vp.fs_ep == 0 {
+        common::warn!("vfs: do_getdents fd={} no FS endpoint bound", fd);
+        return Err(Error::Io);
     }
 
-    // Add ".." entry
-    let mut entry = Dirent::new();
-    entry.d_ino = 2; // parent directory
-    entry.d_type = DT_DIR;
-    entry.d_name[0] = b'.';
-    entry.d_name[1] = b'.';
-    entry.d_name[2] = 0;
-    entry.d_reclen = entry.total_len();
+    const GETDENTS_BUF: usize = common::consts::MSG_SIZE - 24; // payload capacity
+    let want = count.min(GETDENTS_BUF);
+    let mut buf = [0u8; GETDENTS_BUF];
 
-    let entry_size = entry.d_reclen as usize;
-    if total_written + entry_size <= count {
-        total_written += entry_size;
+    let n = request::req_getdents(vp.fs_ep, vp.inode, of.offset, &mut buf[..want])
+        .map_err(|e| {
+            common::warn!("vfs: do_getdents fd={} FS error errno={}", fd, e);
+            Error::Io
+        })?;
+
+    // Embed the raw dirent bytes in the reply (offset 32, like read data).
+    for i in 0..n {
+        let off = 32 + i;
+        if off < 64 {
+            reply.set_u8(off, buf[i]);
+        }
     }
 
-    common::info!("vfs: do_getdents fd={} -> {} bytes ({} entries)",
-                  fd, total_written, total_written / entry_size);
+    // Advance the directory offset by the bytes consumed.
+    let _ = filedes::set_offset(proc_idx, fd, of.offset + n as u64);
 
-    reply.set_u32(4, total_written as u32);  // number of bytes written
-    reply.set_u32(8, 0);                     // remaining bytes
+    common::info!("vfs: do_getdents fd={} -> {} bytes", fd, n);
+    reply.set_u32(4, n as u32);              // number of bytes returned
+    reply.set_u32(8, (count.saturating_sub(n)) as u32); // bytes remaining
     Ok(0)
 }
 
@@ -359,12 +404,34 @@ pub fn do_statvfs(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error
 
     common::info!("vfs: do_statvfs path_ptr=0x{:x}", _path_ptr);
 
-    // In a full implementation:
-    // 1. Look up path to find the mounted filesystem
-    // 2. Get filesystem info from mount table or forward to FS server
-    // 3. Return statvfs structure
+    // Resolve the path to a mounted filesystem and ask the FS server.
+    // Without an embedded path there is no reachable filesystem, so fall
+    // back to safe defaults (matches POSIX statvfs of an unmounted root).
+    let mut path_buf = [0u8; 256];
+    let fs_ep = comm::copy_path_from_msg(msg, 24, &mut path_buf).ok()
+        .and_then(|len| path::lookup(0, &path_buf[..len], 0))
+        .and_then(|idx| vnode::get(idx))
+        .map(|vp| vp.fs_ep)
+        .unwrap_or(0);
 
-    // Return skeleton statvfs structure (matches Linux statvfs)
+    if fs_ep != 0 {
+        if let Ok(sb) = request::req_statvfs(fs_ep) {
+            reply.set_u32(4, sb.f_bsize);   // f_bsize
+            reply.set_u32(8, sb.f_bsize);   // f_frsize
+            reply.set_u64(12, sb.f_blocks); // f_blocks
+            reply.set_u64(20, sb.f_bfree);  // f_bfree
+            reply.set_u64(28, sb.f_bavail); // f_bavail
+            reply.set_u64(36, sb.f_files);  // f_files
+            reply.set_u64(44, sb.f_ffree);  // f_ffree
+            reply.set_u64(52, sb.f_ffree);  // f_favail
+            reply.set_u64(60, sb.f_fsid);   // f_fsid
+            reply.set_u32(68, sb.f_flag);   // f_flag
+            reply.set_u32(72, sb.f_namelen);// f_namemax
+            return Ok(0);
+        }
+    }
+
+    // Defaults (matches Linux statvfs)
     reply.set_u32(4, 4096);   // f_bsize
     reply.set_u32(8, 4096);   // f_frsize
     reply.set_u64(12, 0);     // f_blocks

@@ -53,7 +53,7 @@ pub struct SefServer {
 
 impl SefServer {
     /// Create a new SEF server
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             state: spin::Mutex::new(SefState::Initializing),
             signal_callback: None,

@@ -4,9 +4,9 @@
 //! that are waiting for I/O operations. It mirrors the suspend/revive
 //! functionality in Minix3's VFS server.
 
-use spin::Mutex;
+use spin::{Lazy, Mutex};
 use common::error::Error;
-use heapless::Vec;
+use alloc::vec::Vec;
 
 /// Maximum number of suspended processes
 pub const MAX_SUSPENDED: usize = 64;
@@ -75,7 +75,7 @@ impl SuspendEntry {
 /// Suspend table
 pub struct SuspendTable {
     /// Suspend entries
-    entries: Mutex<Vec<Option<SuspendEntry>, MAX_SUSPENDED>>,
+    entries: Mutex<Vec<Option<SuspendEntry>>>,
     /// Head of wait queue
     head: Mutex<Option<usize>>,
     /// Free list
@@ -343,7 +343,7 @@ impl SuspendTable {
     }
 
     /// Get all suspended entries for a vnode
-    pub fn get_waiters(&self, vnode: u16) -> Vec<u32, 16> {
+    pub fn get_waiters(&self, vnode: u16) -> Vec<u32> {
         let mut result = Vec::new();
         let head = self.head.lock();
         let entries = self.entries.lock();
@@ -370,8 +370,11 @@ impl Default for SuspendTable {
     }
 }
 
-// Global suspend table
-static SUSPEND_TABLE: SuspendTable = SuspendTable::new();
+// Global suspend table.
+//
+// Built lazily: the entry list is a `heapless` vector, whose destructor cannot
+// run in a `const` context.
+static SUSPEND_TABLE: Lazy<SuspendTable> = Lazy::new(SuspendTable::new);
 
 /// Initialize the global suspend table
 pub fn init() {

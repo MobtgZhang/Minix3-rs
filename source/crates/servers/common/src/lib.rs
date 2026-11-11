@@ -18,7 +18,11 @@ where
     let mut msg = RawMessage::zeroed();
     let _endpoint = 0u32;
     loop {
-        if let Err(e) = sysipc::receive(libsys::kcall::SYSTEM_ENDPOINT, &mut msg) {
+        // Receive from ANY source: servers must accept messages both from
+        // the kernel (NOTIFY) and from other servers/drivers. Filtering by
+        // SYSTEM_ENDPOINT here would discard (drain-then-drop) every
+        // peer-to-peer message.
+        if let Err(e) = sysipc::receive(common::Endpoint::new(common::consts::ANY_ENDPOINT), &mut msg) {
             common::warn!("server: receive error {:?}", e);
             continue;
         }

@@ -6,6 +6,9 @@
 
 use spin::Mutex;
 use common::RawMessage;
+use common::error::Error;
+
+use self::errors::{EACCES, EBUSY, EEXIST, ENFILE, ENOSPC, EPERM};
 
 const TRNS_MAX: usize = 64;
 const REPLY_BUF_SIZE: usize = 256;
@@ -734,20 +737,39 @@ pub fn copy_from_user(src_addr: usize, dst: &mut [u8], len: usize) -> Result<usi
         return Ok(0);
     }
 
-    // In a full implementation, this would:
-    // 1. Parse the src_addr to get the endpoint and offset
-    // 2. Use safecopy IPC to transfer the data
-    // 3. Return the actual number of bytes copied
+    // VFS runs as an isolated process and cannot dereference another
+    // process's address space: Minix3 routes data through IPC/grants, and
+    // the kernel proxy embeds I/O data in the request message. A raw pointer
+    // with no embedded data therefore means the caller's memory is
+    // unreachable — POSIX reports EFAULT rather than returning stale bytes.
+    let _ = copy_len;
+    common::debug!("vfs: copy_from_user src=0x{:x} len={} -> EFAULT (no embedded data)",
+                   src_addr, len);
+    Err(Error::Fault)
+}
 
-    // For now, we attempt a direct copy assuming src_addr is accessible
-    // This is a simplified implementation that works when the kernel
-    // has direct access to user memory (common in embedded/kernel contexts)
-    common::debug!("vfs: copy_from_user src=0x{:x} len={}", src_addr, copy_len);
+/// Read a NUL-terminated path that the kernel proxy embedded in the request
+/// message starting at `offset`.
+pub fn copy_path_from_msg(msg: &RawMessage, offset: usize, dst: &mut [u8]) -> Result<usize, Error> {
+    let avail = msg.data.len().saturating_sub(offset);
+    let max_len = dst.len().min(avail).min(MAX_PATH_LEN);
+    if max_len == 0 {
+        return Err(Error::Fault);
+    }
 
-    // Mark destination bytes as available (simulate copy for skeleton mode)
-    // In real implementation, this would use IPC/safecopy
-    let available = dst.len().min(copy_len);
-    Ok(available)
+    let mut tmp = [0u8; MAX_PATH_LEN];
+    msg.read_bytes(offset, &mut tmp[..max_len]);
+
+    let end = tmp[..max_len]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(max_len);
+    if end == 0 {
+        return Err(Error::NoEnt);
+    }
+
+    dst[..end].copy_from_slice(&tmp[..end]);
+    Ok(end)
 }
 
 /// Copy data from kernel space to user space.
@@ -802,18 +824,11 @@ pub fn copy_path_from_user(src_addr: usize, dst: &mut [u8]) -> Result<usize, Err
         return Err(Error::Fault);
     }
     
-    let mut len = 0;
-    let max_len = dst.len().min(MAX_PATH_LEN);
-    
-    // In a full implementation, we would use safecopy here
-    // For now, this is a placeholder that returns 0 bytes
-    // The actual implementation requires IPC coordination with the kernel
-    
-    common::debug!("vfs: copy_path_from_user src=0x{:x} max={} (placeholder)", src_addr, max_len);
-    
-    // Return 0 to indicate no data was copied
-    // This will cause file operations to fail gracefully
-    Ok(0)
+    // Same isolation rule as copy_from_user: without kernel-proxy embedded
+    // data the user pointer is unreachable, so report EFAULT.
+    common::debug!("vfs: copy_path_from_user src=0x{:x} max={} -> EFAULT",
+                   src_addr, dst.len().min(MAX_PATH_LEN));
+    Err(Error::Fault)
 }
 
 /// Write a buffer to user space and return the number of bytes written.
@@ -998,10 +1013,8 @@ pub mod errors {
     pub const ENETRESET: i32 = 144;
     pub const EISCONN: i32 = 145;
     pub const ENOTCONN: i32 = 146;
-    pub const ESHUTDOWN: i32 = 147;
     pub const ETOOMANYREFS: i32 = 148;
     pub const ETIMEDOUT: i32 = 149;
-    pub const ECONNREFUSED: i32 = 150;
     pub const EHOSTDOWN: i32 = 151;
     pub const EHOSTUNREACH: i32 = 152;
     pub const EALREADY: i32 = 153;
@@ -1013,8 +1026,13 @@ pub mod errors {
     pub const EISNAM: i32 = 159;
     pub const EREMOTEIO: i32 = 161;
     pub const EDQUOT: i32 = 122;
-    pub const ENOMEDIUM: i32 = 159;
     pub const EMEDIUMTYPE: i32 = 160;
+
+    /// Socket errors missing from the base POSIX set above (Linux values)
+    pub const EPROTOTYPE: i32 = 91;
+    pub const ENOPROTOOPT: i32 = 92;
+    /// Extended attribute not available (aliases ENODATA: getxattr on missing attr)
+    pub const ENOATTR: i32 = 61;
 
     /// Convert from positive errno to kernel error
     pub fn to_kernel(err: i32) -> i32 {

@@ -4,7 +4,7 @@
 //! block and character device operations to the appropriate device drivers.
 //! It mirrors the dmap functionality in Minix3's VFS server.
 
-use spin::Mutex;
+use spin::{Lazy, Mutex};
 use common::error::Error;
 
 /// Maximum number of devices
@@ -25,7 +25,7 @@ pub const DMAP_FLAG_ERROR: u32 = 0x04;
 pub const DMAP_FLAG_NOOPEN: u32 = 0x08;
 
 /// Device mapping entry
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct DmapEntry {
     /// Driver endpoint
     pub dmap_driver: u32,
@@ -39,8 +39,8 @@ pub struct DmapEntry {
     pub dmap_minor: u8,
     /// Device type (block/char)
     pub dmap_type: u8,
-    /// Reference count
-    pub dmap_refs: Mutex<u16>,
+    /// Reference count (kept under the table lock)
+    pub dmap_refs: u16,
 }
 
 impl DmapEntry {
@@ -53,7 +53,7 @@ impl DmapEntry {
             dmap_major: 0,
             dmap_minor: 0,
             dmap_type: DEV_TYPE_BLOCK,
-            dmap_refs: Mutex::new(0),
+            dmap_refs: 0,
         }
     }
 
@@ -68,21 +68,20 @@ impl DmapEntry {
     }
 
     /// Increment reference count
-    pub fn hold(&self) {
-        *self.dmap_refs.lock() += 1;
+    pub fn hold(&mut self) {
+        self.dmap_refs += 1;
     }
 
     /// Decrement reference count
-    pub fn release(&self) {
-        let mut refs = self.dmap_refs.lock();
-        if *refs > 0 {
-            *refs -= 1;
+    pub fn release(&mut self) {
+        if self.dmap_refs > 0 {
+            self.dmap_refs -= 1;
         }
     }
 
     /// Get reference count
     pub fn ref_count(&self) -> u16 {
-        *self.dmap_refs.lock()
+        self.dmap_refs
     }
 
     /// Check if device is in use
@@ -106,12 +105,12 @@ impl DmapEntry {
     }
 
     /// Mark as error
-    pub fn mark_error(&self) {
+    pub fn mark_error(&mut self) {
         self.dmap_flags |= DMAP_FLAG_ERROR;
     }
 
     /// Clear error
-    pub fn clear_error(&self) {
+    pub fn clear_error(&mut self) {
         self.dmap_flags &= !DMAP_FLAG_ERROR;
     }
 }
@@ -178,7 +177,7 @@ impl DmapTable {
         }
 
         let mut entries = self.entries.lock();
-        if let Some(ref entry) = entries[idx] {
+        if let Some(ref mut entry) = entries[idx] {
             if !entry.is_inuse() {
                 return Err(Error::NoEnt);
             }
@@ -194,13 +193,14 @@ impl DmapTable {
     }
 
     /// Get a device entry by major:minor
-    pub fn get(&self, major: u8, minor: u8) -> Option<&'static DmapEntry> {
+    pub fn get(&self, major: u8, minor: u8) -> Option<DmapEntry> {
         let idx = Self::device_index(major, minor);
         if idx >= NR_DEVICES {
             return None;
         }
+        // Hand out a copy: the table lock is released when this returns.
         let entries = self.entries.lock();
-        entries[idx].as_ref().filter(|e| e.is_inuse())
+        entries[idx].filter(|e| e.is_inuse())
     }
 
     /// Get the driver endpoint for a device
@@ -221,14 +221,25 @@ impl DmapTable {
             return Err(Error::Io);
         }
         
-        entry.hold();
+        // Bump the reference count under the table lock (the copy above is
+        // only a snapshot).
+        let idx = Self::device_index(major, minor);
+        let mut entries = self.entries.lock();
+        if let Some(ref mut e) = entries[idx] {
+            e.hold();
+        }
         Ok(entry.dmap_driver)
     }
 
     /// Close a device
     pub fn close(&self, major: u8, minor: u8) {
-        if let Some(entry) = self.get(major, minor) {
-            entry.release();
+        let idx = Self::device_index(major, minor);
+        if idx >= NR_DEVICES {
+            return;
+        }
+        let mut entries = self.entries.lock();
+        if let Some(ref mut e) = entries[idx] {
+            e.release();
         }
     }
 
@@ -252,7 +263,7 @@ impl Default for DmapTable {
 }
 
 // Global device table
-static DMAP_TABLE: DmapTable = DmapTable::new();
+static DMAP_TABLE: Lazy<DmapTable> = Lazy::new(DmapTable::new);
 
 /// Initialize the global device table
 pub fn init() {
@@ -275,7 +286,7 @@ pub fn remove(major: u8, minor: u8) -> Result<(), Error> {
 }
 
 /// Get a device entry
-pub fn get(major: u8, minor: u8) -> Option<&'static DmapEntry> {
+pub fn get(major: u8, minor: u8) -> Option<DmapEntry> {
     DMAP_TABLE.get(major, minor)
 }
 
@@ -301,12 +312,12 @@ pub fn close(major: u8, minor: u8) {
 
 /// Convert device to major:minor
 pub fn dev_to_major_minor(dev: u32) -> (u8, u8) {
-    DMAP_TABLE.dev_to_major_minor(dev)
+    DmapTable::dev_to_major_minor(dev)
 }
 
 /// Convert major:minor to device
 pub fn major_minor_to_dev(major: u8, minor: u8) -> u32 {
-    DMAP_TABLE.major_minor_to_dev(major, minor)
+    DmapTable::major_minor_to_dev(major, minor)
 }
 
 // ============================================================================

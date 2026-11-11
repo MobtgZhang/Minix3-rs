@@ -6,6 +6,7 @@
 
 use common::error::Error;
 use spin::Mutex;
+use alloc::vec::Vec;
 
 /// Maximum size for core dump file
 pub const MAX_CORE_SIZE: usize = 64 * 1024 * 1024; // 64MB
@@ -38,7 +39,7 @@ pub enum CoreState {
 }
 
 /// Core dump entry
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CoreEntry {
     /// Process ID
     pub pid: u32,
@@ -107,17 +108,21 @@ pub struct CoreManager {
     /// Current core dump entry
     current: Mutex<Option<CoreEntry>>,
     /// Maximum core size
-    max_size: usize,
+    max_size: Mutex<usize>,
     /// Default output directory
     output_dir: Mutex<[u8; 256]>,
 }
 
 impl CoreManager {
     /// Create a new core manager
-    pub fn new() -> Self {
-        let mut output_dir = [0; 256];
-        output_dir[..5].copy_from_slice(b"/core");
-        output_dir[5] = 0;
+    pub const fn new() -> Self {
+        // Default to "/core"; the remaining bytes stay NUL.
+        let mut output_dir = [0u8; 256];
+        output_dir[0] = b'/';
+        output_dir[1] = b'c';
+        output_dir[2] = b'o';
+        output_dir[3] = b'r';
+        output_dir[4] = b'e';
 
         Self {
             current: Mutex::new(None),
@@ -132,10 +137,15 @@ impl CoreManager {
     }
 
     /// Get the default output directory
-    pub fn output_dir(&self) -> Option<String> {
+    ///
+    /// Returns `None` if the directory is not valid UTF-8.
+    pub fn output_dir(&self) -> Option<Vec<u8>> {
         let dir = *self.output_dir.lock();
-        let end = dir.iter().position(|&b| b == 0).unwrap_or(256);
-        String::from_utf8(dir[..end].to_vec()).ok()
+        let end = dir.iter().position(|&b| b == 0).unwrap_or(dir.len());
+        if core::str::from_utf8(&dir[..end]).is_err() {
+            return None;
+        }
+        Some(Vec::from(&dir[..end]))
     }
 
     /// Set the default output directory
@@ -165,19 +175,18 @@ impl CoreManager {
         }
 
         let mut entry = CoreEntry::new(pid, endpoint);
-        
-        // Generate default path: /core.<pid>
-        let mut path = Vec::new();
-        let default_dir = self.output_dir();
-        if let Some(dir) = default_dir {
-            path.extend_from_slice(dir.as_bytes());
+
+        // Generate default path: <output_dir>/core.<pid>
+        let mut path: Vec<u8> = Vec::new();
+        if let Some(dir) = self.output_dir() {
+            let _ = path.extend_from_slice(&dir);
             if !path.is_empty() && path.last() != Some(&b'/') {
-                path.push(b'/');
+                let _ = path.push(b'/');
             }
         }
-        path.extend_from_slice(b"core.");
-        path.extend_from_slice(pid.to_string().as_bytes());
-        
+        let _ = path.extend_from_slice(b"core.");
+        push_decimal(&mut path, pid);
+
         entry.set_path(&path);
         entry.start_dump();
         
@@ -198,7 +207,7 @@ impl CoreManager {
                 return Err(Error::Inval);
             }
 
-            let write_size = data.len().min(self.max_size.saturating_sub(entry.bytes_written));
+            let write_size = data.len().min(self.max_size().saturating_sub(entry.bytes_written));
             entry.bytes_written += write_size;
             
             // In a full implementation, we would write to the core file here
@@ -255,13 +264,34 @@ impl CoreManager {
 
     /// Get current core dump info
     pub fn current_info(&self) -> Option<CoreEntry> {
-        self.current.lock().clone()
+        self.current.lock().as_ref().cloned()
     }
 }
 
 impl Default for CoreManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Append `value` to `buf` as a decimal number, without allocating.
+fn push_decimal(buf: &mut Vec<u8>, value: u32) {
+    let mut digits = [0u8; 10];
+    let mut n = 0;
+    let mut rest = value;
+
+    loop {
+        digits[n] = b'0' + (rest % 10) as u8;
+        n += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+
+    while n > 0 {
+        n -= 1;
+        let _ = buf.push(digits[n]);
     }
 }
 

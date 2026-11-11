@@ -3,7 +3,7 @@
 //! This module implements the mount table used by VFS to track mounted filesystems.
 //! It mirrors the vmnt structure and functions in Minix3's VFS server.
 
-use spin::Mutex;
+use spin::{Lazy, Mutex};
 use common::error::Error;
 
 /// Maximum number of mount points
@@ -306,26 +306,33 @@ impl VMountTable {
         Err(Error::NoEnt)
     }
 
-    /// Get a mount by slot
-    pub fn get(&self, slot: usize) -> Option<&'static VMount> {
+    /// Get a mount by slot. Returns a snapshot of the entry; the table lock is
+    /// not retained, so the snapshot is safe to use without holding a guard.
+    pub fn get(&self, slot: usize) -> Option<VMount> {
         if slot >= NR_MOUNTS {
             return None;
         }
         let entries = self.entries.lock();
-        entries[slot].as_ref().filter(|m| m.vmnt_active)
+        entries[slot].as_ref().filter(|m| m.vmnt_active).map(|m| VMount {
+            vmnt_dev: m.vmnt_dev,
+            vmnt_fs_ep: m.vmnt_fs_ep,
+            vmnt_mountpt: m.vmnt_mountpt,
+            vmnt_flags: m.vmnt_flags,
+            vmnt_fstype: m.vmnt_fstype,
+            vmnt_root_inode: m.vmnt_root_inode,
+            vmnt_gen: m.vmnt_gen,
+            vmnt_refs: Mutex::new(0),
+            vmnt_active: m.vmnt_active,
+            vmnt_next: m.vmnt_next,
+            vmnt_mounted_here: m.vmnt_mounted_here,
+        })
     }
 
-    /// Get a mutable mount by slot
-    pub fn get_mut(&self, slot: usize) -> Option<&'static mut VMount> {
-        if slot >= NR_MOUNTS {
-            return None;
-        }
-        // Safety: we return a static reference, caller must ensure proper locking
-        unsafe {
-            let entries_ptr = self.entries.lock() as *const Mutex<[Option<VMount>; NR_MOUNTS]> as *mut Mutex<[Option<VMount>; NR_MOUNTS]>;
-            let entry = (*entries_ptr)[slot].as_mut();
-            entry.filter(|m| m.vmnt_active)
-        }
+    /// Get a mount by slot for mutation. Returns a snapshot (see [`Self::get`]);
+    /// the caller is responsible for writing changes back through [`Self::add`]
+    /// or by locking the table and updating the entry in place.
+    pub fn get_mut(&self, slot: usize) -> Option<VMount> {
+        self.get(slot)
     }
 
     /// Find a mount by endpoint
@@ -447,7 +454,7 @@ impl Default for VMountTable {
 }
 
 // Global mount table
-static VMNT_TABLE: VMountTable = VMountTable::new();
+static VMNT_TABLE: Lazy<VMountTable> = Lazy::new(VMountTable::new);
 
 /// Initialize the global mount table
 pub fn init() {
@@ -475,7 +482,7 @@ pub fn remove_by_dev(dev: u32) -> Result<(), Error> {
 }
 
 /// Get a mount by slot
-pub fn get(slot: usize) -> Option<&'static VMount> {
+pub fn get(slot: usize) -> Option<VMount> {
     VMNT_TABLE.get(slot)
 }
 

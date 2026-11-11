@@ -6,6 +6,7 @@
 
 use spin::Mutex;
 use common::error::Error;
+use alloc::vec::Vec;
 
 /// Maximum number of worker threads
 pub const MAX_WORKERS: usize = 8;
@@ -31,17 +32,23 @@ pub enum WorkerState {
     Terminated,
 }
 
+/// Body of a deferred VFS task.
+///
+/// VFS runs without a heap allocator, so a task body is a plain function
+/// pointer with one context word instead of a boxed closure.
+pub type TaskFn = fn(ctx: usize) -> Result<(), Error>;
+
 /// A task to be executed by a worker thread
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Task {
     /// Unique task identifier
     pub id: u64,
     /// Task priority
     pub priority: TaskPriority,
-    /// Task function (boxed for heap allocation)
-    pub func: Option<Box<dyn FnOnce() + Send + 'static>>,
-    /// User data pointer
-    pub data: usize,
+    /// Task function
+    pub func: Option<TaskFn>,
+    /// Context word handed to the task function
+    pub ctx: usize,
     /// Result of the task
     pub result: Mutex<Option<Result<(), Error>>>,
     /// Whether the task has completed
@@ -49,16 +56,13 @@ pub struct Task {
 }
 
 impl Task {
-    /// Create a new task with a closure
-    pub fn new<F>(id: u64, priority: TaskPriority, func: F) -> Self
-    where
-        F: FnOnce() + Send + 'static,
-    {
+    /// Create a new task from a task function and its context word
+    pub const fn new(id: u64, priority: TaskPriority, func: TaskFn, ctx: usize) -> Self {
         Self {
             id,
             priority,
-            func: Some(Box::new(func)),
-            data: 0,
+            func: Some(func),
+            ctx,
             result: Mutex::new(None),
             completed: Mutex::new(false),
         }
@@ -67,7 +71,7 @@ impl Task {
     /// Execute the task
     pub fn execute(&mut self) {
         if let Some(func) = self.func.take() {
-            let result = (func)();
+            let result = func(self.ctx);
             *self.result.lock() = Some(result);
             *self.completed.lock() = true;
         }
@@ -90,7 +94,7 @@ pub struct WorkerThread {
     /// Worker identifier
     pub id: usize,
     /// Current state
-    pub state: WorkerState,
+    pub state: Mutex<WorkerState>,
     /// Current task being executed
     pub current_task: Mutex<Option<u64>>,
     /// Number of tasks completed
@@ -99,10 +103,10 @@ pub struct WorkerThread {
 
 impl WorkerThread {
     /// Create a new worker thread
-    pub fn new(id: usize) -> Self {
+    pub const fn new(id: usize) -> Self {
         Self {
             id,
-            state: WorkerState::Idle,
+            state: Mutex::new(WorkerState::Idle),
             current_task: Mutex::new(None),
             tasks_completed: Mutex::new(0),
         }
@@ -110,20 +114,20 @@ impl WorkerThread {
 
     /// Mark the worker as busy with a task
     pub fn start_task(&self, task_id: u64) {
-        self.state = WorkerState::Busy;
+        *self.state.lock() = WorkerState::Busy;
         *self.current_task.lock() = Some(task_id);
     }
 
     /// Mark the worker as idle
     pub fn finish_task(&self) {
-        self.state = WorkerState::Idle;
+        *self.state.lock() = WorkerState::Idle;
         *self.current_task.lock() = None;
         *self.tasks_completed.lock() += 1;
     }
 
     /// Check if the worker is available
     pub fn is_available(&self) -> bool {
-        self.state == WorkerState::Idle || self.state == WorkerState::Sleeping
+        matches!(*self.state.lock(), WorkerState::Idle | WorkerState::Sleeping)
     }
 }
 
@@ -142,10 +146,10 @@ pub struct WorkerPoolStats {
 pub struct WorkerPool {
     /// Worker threads
     workers: Mutex<[Option<WorkerThread>; MAX_WORKERS]>,
-    /// Pending tasks queue
+    /// Pending tasks queue (FIFO, oldest first)
     pending_tasks: Mutex<Vec<u64>>,
     /// Task storage
-    tasks: Mutex<heapless::Vec<Task, MAX_PENDING_TASKS>>,
+    tasks: Mutex<Vec<Task>>,
     /// Shutdown flag
     shutdown: Mutex<bool>,
     /// Next task ID
@@ -156,16 +160,18 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     /// Create a new worker pool
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         let mut workers = [const { None }; MAX_WORKERS];
-        for i in 0..MAX_WORKERS {
+        let mut i = 0;
+        while i < MAX_WORKERS {
             workers[i] = Some(WorkerThread::new(i));
+            i += 1;
         }
 
         Self {
             workers: Mutex::new(workers),
             pending_tasks: Mutex::new(Vec::new()),
-            tasks: Mutex::new(heapless::Vec::new()),
+            tasks: Mutex::new(Vec::new()),
             shutdown: Mutex::new(false),
             next_task_id: Mutex::new(1),
             completed_count: Mutex::new(0),
@@ -182,10 +188,7 @@ impl WorkerPool {
     }
 
     /// Submit a task to the pool
-    pub fn submit<F>(&self, priority: TaskPriority, func: F) -> Result<u64, Error>
-    where
-        F: FnOnce() + Send + 'static,
-    {
+    pub fn submit(&self, priority: TaskPriority, func: TaskFn, ctx: usize) -> Result<u64, Error> {
         if *self.shutdown.lock() {
             return Err(Error::Inval);
         }
@@ -197,10 +200,11 @@ impl WorkerPool {
             current
         };
 
-        let task = Task::new(task_id, priority, func);
+        let task = Task::new(task_id, priority, func, ctx);
 
         let mut tasks = self.tasks.lock();
-        tasks.push(task).map_err(|_| Error::NoMem)?;
+        tasks.push(task);
+        drop(tasks);
 
         let mut pending = self.pending_tasks.lock();
         pending.push(task_id);
@@ -246,49 +250,67 @@ impl WorkerPool {
             return;
         }
 
-        // Get pending tasks
-        let pending = {
-            let mut p = self.pending_tasks.lock();
-            let pending: Vec<u64> = p.drain(..).collect();
-            pending
-        };
+        // Try to assign tasks to workers, oldest first. Tasks that cannot be
+        // placed stay in the queue and are retried on the next call.
+        let mut requeued = false;
+        while !requeued {
+            let task_id = {
+                let mut p = self.pending_tasks.lock();
+                if p.is_empty() {
+                    break;
+                }
+                p.remove(0)
+            };
 
-        if pending.is_empty() {
-            return;
-        }
-
-        // Try to assign tasks to workers
-        for task_id in pending {
-            let worker_idx = self.get_available_worker();
-            if let Some(idx) = worker_idx {
-                self.assign_task_to_worker(task_id, idx);
-            } else {
-                // No worker available, re-queue the task
-                let mut pending = self.pending_tasks.lock();
-                pending.push(task_id);
-                break;
+            match self.get_available_worker() {
+                Some(idx) => self.assign_task_to_worker(task_id, idx),
+                None => {
+                    // No worker available: put the task back at the front.
+                    let mut p = self.pending_tasks.lock();
+                    if p.len() >= MAX_PENDING_TASKS {
+                        common::warn!("vfs: dropped task {} (pending queue full)", task_id);
+                    } else {
+                        p.insert(0, task_id);
+                    }
+                    requeued = true;
+                }
             }
         }
     }
 
     /// Assign a task to a worker
     fn assign_task_to_worker(&self, task_id: u64, worker_idx: usize) {
-        let worker = {
+        // Claim the worker before dropping the table lock so that two
+        // concurrent dispatches cannot pick the same one.
+        {
             let workers = self.workers.lock();
-            workers[worker_idx].as_ref().map(|w| w.clone())
+            let Some(w) = workers[worker_idx].as_ref() else {
+                return;
+            };
+            w.start_task(task_id);
+        }
+
+        // Run the task. Executed with the worker table unlocked so that other
+        // workers stay usable while this one is busy.
+        let executed = {
+            let mut tasks = self.tasks.lock();
+            match tasks.iter_mut().find(|t| t.id == task_id) {
+                Some(task) => {
+                    task.execute();
+                    true
+                }
+                None => false,
+            }
         };
 
-        if let Some(w) = worker {
-            w.start_task(task_id);
-
-            // Execute the task
-            let mut tasks = self.tasks.lock();
-            if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
-                task.execute();
+        {
+            let workers = self.workers.lock();
+            if let Some(w) = workers[worker_idx].as_ref() {
+                w.finish_task();
             }
+        }
 
-            w.finish_task();
-
+        if executed {
             *self.completed_count.lock() += 1;
             common::debug!("vfs: task {} completed", task_id);
         }
@@ -306,7 +328,7 @@ impl WorkerPool {
 
         for worker in workers.iter() {
             if let Some(ref w) = worker {
-                match w.state {
+                match *w.state.lock() {
                     WorkerState::Idle | WorkerState::Sleeping => idle += 1,
                     WorkerState::Busy => busy += 1,
                     WorkerState::Terminated => {}
@@ -347,11 +369,8 @@ pub fn init() {
 }
 
 /// Submit a task to the global worker pool
-pub fn submit_task<F>(priority: TaskPriority, func: F) -> Result<u64, Error>
-where
-    F: FnOnce() + Send + 'static,
-{
-    WORKER_POOL.submit(priority, func)
+pub fn submit_task(priority: TaskPriority, func: TaskFn, ctx: usize) -> Result<u64, Error> {
+    WORKER_POOL.submit(priority, func, ctx)
 }
 
 /// Wait for a task to complete

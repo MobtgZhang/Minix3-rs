@@ -8,7 +8,22 @@
 //! - `m_type`       = call number (VM_*)
 //! - m_type offsets are used for call-specific arguments (see handlers below)
 
+#![no_std]
 #![no_main]
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+    }
+}
 
 use bitflags::bitflags;
 use common::error::Error;
@@ -137,6 +152,9 @@ pub struct Region {
     pub offset: u64,
     /// Vnode index (0 for anonymous mappings).
     pub vnode_idx: u32,
+    /// Reference count: fork increments, free/exit decrements, the region is
+    /// released (unmapped) when it reaches zero.
+    pub ref_count: u32,
 }
 
 impl Default for Region {
@@ -154,6 +172,7 @@ impl Region {
             flags: RegionFlags::empty(),
             offset: 0,
             vnode_idx: 0,
+            ref_count: 0,
         }
     }
 
@@ -338,18 +357,16 @@ fn find_free_addr(hint: usize, size: usize) -> Option<usize> {
 
     // Scan through all regions looking for a gap
     let regions = unsafe { &mut REGIONS[..] };
-    let mut sorted = unsafe {
-        let mut tmp: [Option<usize>; MAX_REGIONS] = [None; MAX_REGIONS];
-        let mut count = 0;
-        for r in regions.iter() {
-            if r.is_active() {
-                tmp[count] = Some(r.start);
-                count += 1;
-            }
+    let mut starts: [usize; MAX_REGIONS] = [0; MAX_REGIONS];
+    let mut count = 0;
+    for r in regions.iter() {
+        if r.is_active() {
+            starts[count] = r.start;
+            count += 1;
         }
-        tmp[..count].sort();
-        core::slice::from_raw_parts_mut(tmp.as_ptr() as *mut usize, count)
-    };
+    }
+    starts[..count].sort_unstable();
+    let sorted = &mut starts[..count];
 
     // Check gap before first region
     if cursor < sorted.first().copied().unwrap_or(USER_TOP) {
@@ -389,13 +406,29 @@ fn free_region(r: &mut Region) {
     *r = Region::empty();
 }
 
-/// Clear all regions (used on exec and exit).
+/// Drop one reference to a region. When the count reaches zero the region
+/// is unmapped and its slot released; callers still holding a reference
+/// (e.g. a forked child) keep the mapping alive.
+fn drop_region(r: &mut Region) {
+    if r.ref_count == 0 {
+        *r = Region::empty();
+        return;
+    }
+    r.ref_count -= 1;
+    if r.ref_count == 0 {
+        let _ = vmctl_call(/* VMCTL_UNMAP = */ 2, r.start, r.len());
+        *r = Region::empty();
+    }
+}
+
+/// Clear all regions (used on exec and exit), dropping this process's
+/// reference on each. Regions shared with other processes (e.g. forked
+/// children) survive until their reference count reaches zero.
 fn clear_all_regions() {
     unsafe {
         for r in REGIONS.iter_mut() {
             if r.is_active() {
-                let _ = vmctl_call(2, r.start, r.len());
-                *r = Region::empty();
+                drop_region(r);
             }
         }
     }
@@ -406,7 +439,7 @@ fn clear_all_regions() {
 fn copy_regions_to_child() -> isize {
     let mut count = 0isize;
     unsafe {
-        for r in REGIONS.iter() {
+        for r in REGIONS.iter_mut() {
             if !r.is_active() {
                 continue;
             }
@@ -421,6 +454,9 @@ fn copy_regions_to_child() -> isize {
                 warn!("vm: fork copy region failed: {}", result);
                 return result as isize;
             }
+            // Fork shares the parent's regions with the child: one more
+            // reference per copied region.
+            r.ref_count = r.ref_count.saturating_add(1);
             count += 1;
         }
     }
@@ -759,7 +795,7 @@ fn handle_vm_unmap(msg: &RawMessage, reply: &mut RawMessage) {
     };
 
     let len = r.len();
-    free_region(r);
+    drop_region(r);
 
     info!("vm: VM_UNMAP addr={:#010x} len={:#x}", addr, len);
 
@@ -818,6 +854,7 @@ fn handle_vm_brk(msg: &RawMessage, reply: &mut RawMessage) {
                     flags: RegionFlags::HEAP | RegionFlags::READ | RegionFlags::WRITE,
                     offset: 0,
                     vnode_idx: 0,
+                    ref_count: 1,
                 };
                 let _ = kernel_map(current, new_brk - current, RegionFlags::READ | RegionFlags::WRITE);
             }
@@ -887,6 +924,7 @@ fn handle_vm_shm_allocate(msg: &RawMessage, reply: &mut RawMessage) {
         flags: RegionFlags::SHARED | RegionFlags::READ | RegionFlags::WRITE,
         offset: 0,
         vnode_idx: 0,
+        ref_count: 1,
     };
 
     let _ = kernel_map(addr, actual_len, r.flags);
@@ -914,9 +952,10 @@ fn handle_vm_shm_unmap(msg: &RawMessage, reply: &mut RawMessage) {
         }
     };
 
-    free_region(r);
+    let len = r.len();
+    drop_region(r);
 
-    info!("vm: VM_SHM_UNMAP addr={:#010x}", addr);
+    info!("vm: VM_SHM_UNMAP addr={:#010x} len={:#x}", addr, len);
 
     reply.set_m_type(VM_SHM_UNMAP);
     reply.set_u32(4, 0);
@@ -938,22 +977,56 @@ fn handle_vm_getphys(msg: &RawMessage, reply: &mut RawMessage) {
 }
 
 fn handle_vm_getref(msg: &RawMessage, reply: &mut RawMessage) {
-    let _addr = msg.get_u32(4) as usize;
+    let addr = msg.get_u32(4) as usize;
 
-    // Reference counting is not implemented in the scaffold.
-    // Return 1 (one reference, the caller's mapping).
+    // Get reference count on a mapped region.
+    let r = match find_region_at(addr) {
+        Some(r) => r,
+        None => {
+            reply.set_m_type(VM_GETREF);
+            reply.set_u32(4, Error::NoEnt.errno() as u32);
+            reply.set_u64(8, 0);
+            return;
+        }
+    };
+
     reply.set_m_type(VM_GETREF);
     reply.set_u32(4, 0);
-    reply.set_u64(8, 1);
+    reply.set_u64(8, r.ref_count as u64);
 }
 
 fn handle_vm_set_refcount(msg: &RawMessage, reply: &mut RawMessage) {
-    let _addr = msg.get_u32(4) as usize;
-    let _delta = msg.get_u32(8) as i32;
+    let addr = msg.get_u32(4) as usize;
+    let delta = msg.get_u32(8) as i32;
 
-    // Reference counting is not implemented in the scaffold.
+    // Set (adjust) reference count on a mapped region. A positive delta adds
+    // references (e.g. fork), a negative delta removes them (e.g. exit or
+    // unmap). When the count reaches zero the region is released.
+    let r = match find_region_at(addr) {
+        Some(r) => r,
+        None => {
+            reply.set_m_type(VM_SET_REFCOUNT);
+            reply.set_u32(4, Error::NoEnt.errno() as u32);
+            return;
+        }
+    };
+
+    let new_count = if delta >= 0 {
+        r.ref_count.saturating_add(delta as u32)
+    } else {
+        r.ref_count.saturating_sub((-delta) as u32)
+    };
+    r.ref_count = new_count;
+
+    if new_count == 0 {
+        let len = r.len();
+        let _ = vmctl_call(/* VMCTL_UNMAP = */ 2, r.start, len);
+        *r = Region::empty();
+    }
+
     reply.set_m_type(VM_SET_REFCOUNT);
     reply.set_u32(4, 0);
+    reply.set_u64(8, new_count as u64);
 }
 
 fn handle_vm_willexit(msg: &RawMessage, reply: &mut RawMessage) {
@@ -1027,6 +1100,7 @@ fn handle_vm_exec_newmem(msg: &RawMessage, reply: &mut RawMessage) {
                 flags: RegionFlags::TEXT | RegionFlags::READ | RegionFlags::EXEC,
                 offset: 0,
                 vnode_idx: 0,
+                ref_count: 1,
             };
             let _ = kernel_map(r.start, r.len(), r.flags);
         }
@@ -1041,6 +1115,7 @@ fn handle_vm_exec_newmem(msg: &RawMessage, reply: &mut RawMessage) {
                 flags: RegionFlags::DATA | RegionFlags::READ | RegionFlags::WRITE,
                 offset: 0,
                 vnode_idx: 0,
+                ref_count: 1,
             };
             let _ = kernel_map(r.start, r.len(), r.flags);
         }
@@ -1055,6 +1130,7 @@ fn handle_vm_exec_newmem(msg: &RawMessage, reply: &mut RawMessage) {
                 flags: RegionFlags::DATA | RegionFlags::READ | RegionFlags::WRITE | RegionFlags::ANONYMOUS,
                 offset: 0,
                 vnode_idx: 0,
+                ref_count: 1,
             };
             let _ = kernel_map(r.start, r.len(), r.flags);
         }

@@ -165,31 +165,32 @@ pub fn do_read(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
         actual_read = embedded_data_len.min(bytes_to_read);
         common::info!("vfs: do_read fd={} using embedded data len={}", fd, actual_read);
     } else {
-        // Request data from FS server via IPC
-        // In a full implementation, we would:
-        // 1. Look up the filesystem endpoint for this vnode
-        // 2. Send REQ_READ to the FS server
-        // 3. Wait for and process the reply
-        // For now, use skeleton mode with placeholder data
+        // Request data from the FS server via IPC (REQ_READ, reply payload
+        // embedded in the message).
 
         let fs_ep = vnode.fs_ep;
         if fs_ep != 0 {
-            // Try to read from FS server
+            // Read from the FS server (REQ_READ via IPC)
             match request::req_readwrite(fs_ep, vnode.inode, file_offset, &mut data_buf[..bytes_to_read], true) {
                 Ok(bytes_read) => {
                     actual_read = bytes_read;
                     common::info!("vfs: do_read fd={} FS read len={}", fd, actual_read);
                 }
-                Err(_) => {
-                    // Fall back to skeleton mode
-                    actual_read = generate_read_data(&mut data_buf, bytes_to_read, file_offset);
-                    common::info!("vfs: do_read fd={} skeleton mode len={}", fd, actual_read);
+                Err(e) => {
+                    // POSIX: propagate the filesystem error
+                    common::warn!("vfs: do_read fd={} FS error errno={}", fd, e);
+                    reply.set_u32(4, 0);
+                    reply.set_u32(8, (-e) as u32);
+                    return Err(Error::Io);
                 }
             }
         } else {
-            // Skeleton mode - generate placeholder data
-            actual_read = generate_read_data(&mut data_buf, bytes_to_read, file_offset);
-            common::info!("vfs: do_read fd={} skeleton mode len={}", fd, actual_read);
+            // No filesystem backend bound to this vnode: reading is an error
+            // (POSIX would report EIO or ENODEV; the vnode never had I/O).
+            common::warn!("vfs: do_read fd={} no FS endpoint bound", fd);
+            reply.set_u32(4, 0);
+            reply.set_u32(8, 5); // EIO
+            return Err(Error::Io);
         }
     }
 
@@ -212,19 +213,6 @@ pub fn do_read(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
     common::info!("vfs: do_read fd={} -> {} bytes (offset={})", fd, actual_read, new_offset);
 
     Ok(0)
-}
-
-/// Generate placeholder read data for skeleton mode
-fn generate_read_data(buf: &mut [u8], len: usize, offset: u64) -> usize {
-    let actual_len = len.min(buf.len());
-
-    // Generate deterministic but varying content based on offset
-    for (i, byte) in buf[..actual_len].iter_mut().enumerate() {
-        let val = ((offset as usize + i) % 26) as u8;
-        *byte = b'A' + val;
-    }
-
-    actual_len
 }
 
 /// Write to fd. msg[4]=fd, msg[8]=buf_ptr, msg[12]=count.
@@ -277,7 +265,7 @@ pub fn do_write(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
     // Get embedded data from IPC message (kernel proxy mode)
     let embedded_data_len = msg.get_u32(28) as usize;
     let mut data_buf = [0u8; MAX_EMBEDDED_DATA];
-    let bytes_to_write;
+    let mut bytes_to_write;
 
     if embedded_data_len > 0 && embedded_data_len <= MAX_EMBEDDED_DATA {
         // Extract embedded data from message
@@ -318,21 +306,25 @@ pub fn do_write(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
     let write_result;
 
     if fs_ep != 0 {
-        match request::req_readwrite(fs_ep, vnode.inode, file_offset, &data_buf[..bytes_to_write], false) {
+        match request::req_readwrite(fs_ep, vnode.inode, file_offset, &mut data_buf[..bytes_to_write], false) {
             Ok(bytes_written) => {
                 write_result = bytes_written;
                 common::info!("vfs: do_write fd={} FS write len={}", fd, bytes_written);
             }
             Err(e) => {
-                // Fall back to skeleton mode
-                write_result = bytes_to_write;
-                common::info!("vfs: do_write fd={} skeleton mode len={}", fd, write_result);
+                // POSIX: propagate the filesystem error
+                common::warn!("vfs: do_write fd={} FS error errno={}", fd, e);
+                reply.set_u32(4, 0);
+                reply.set_u32(8, (-e) as u32);
+                return Err(Error::Io);
             }
         }
     } else {
-        // Skeleton mode - simulate successful write
-        write_result = bytes_to_write;
-        common::info!("vfs: do_write fd={} skeleton mode len={}", fd, write_result);
+        // No filesystem backend bound to this vnode: writing is an error.
+        common::warn!("vfs: do_write fd={} no FS endpoint bound", fd);
+        reply.set_u32(4, 0);
+        reply.set_u32(8, 5); // EIO
+        return Err(Error::Io);
     }
 
     // Update offset
