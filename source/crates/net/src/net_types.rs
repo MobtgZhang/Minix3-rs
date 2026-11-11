@@ -23,6 +23,9 @@
 use core::fmt;
 use spin::Mutex;
 
+use common::info;
+use alloc::vec::Vec;
+
 // ─── Network Constants ───────────────────────────────────────────────────
 
 /// Ethernet frame types
@@ -305,7 +308,7 @@ impl IpHeader {
     }
 
     pub fn calc_checksum(&self) -> u16 {
-        let header = self as &[_; IP_HDR_SIZE] as *const [u8; IP_HDR_SIZE] as *const u8;
+        let header: *const u8 = self as *const IpHeader as *const u8;
         let len = self.header_len() as usize;
         let mut sum: u32 = 0;
         
@@ -639,7 +642,7 @@ pub struct ArpCache {
 impl ArpCache {
     pub fn new() -> Self {
         Self {
-            entries: [None; 64],
+            entries: [const { None }; 64],
             next_probe: 0,
         }
     }
@@ -728,7 +731,7 @@ pub struct PacketQueue {
 impl PacketQueue {
     pub fn new() -> Self {
         Self {
-            packets: [None; 256],
+            packets: [const { None }; 256],
             head: 0,
             tail: 0,
             count: 0,
@@ -900,7 +903,7 @@ pub struct SocketTable {
 impl SocketTable {
     pub fn new() -> Self {
         Self {
-            sockets: [None; 256],
+            sockets: [const { None }; 256],
         }
     }
 
@@ -1421,9 +1424,9 @@ pub struct DnsCache {
 }
 
 impl DnsCache {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            entries: [None; 64],
+            entries: [const { None }; 64],
         }
     }
 
@@ -1508,9 +1511,9 @@ pub struct PendingDnsQueryTable {
 }
 
 impl PendingDnsQueryTable {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            queries: [None; 16],
+            queries: [const { None }; 16],
         }
     }
 

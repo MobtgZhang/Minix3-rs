@@ -6,7 +6,9 @@
 #![allow(unused_variables)]
 
 use spin::Mutex;
-use core::time::Duration;
+
+use common::info;
+use alloc::vec::Vec;
 
 /// Maximum number of sockets in the socket set
 pub const MAX_SOCKET_SET_SIZE: usize = 32;
@@ -64,8 +66,21 @@ impl Default for NetInterface {
 }
 
 impl NetInterface {
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            is_up: false,
+            ip_addr: [192, 168, 1, 100],
+            gateway: [192, 168, 1, 1],
+            netmask: [255, 255, 255, 0],
+            mac_addr: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            mtu: ETHERNET_MTU as u16,
+            stats: InterfaceStats {
+                rx_packets: 0, tx_packets: 0,
+                rx_bytes: 0, tx_bytes: 0,
+                rx_errors: 0, tx_errors: 0,
+                rx_dropped: 0, tx_dropped: 0,
+            },
+        }
     }
 
     /// Set interface up
@@ -218,7 +233,7 @@ struct TcpConnectionTable {
 }
 
 impl TcpConnectionTable {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             connections: [const { None }; MAX_SOCKET_SET_SIZE],
             next_index: 0,
@@ -454,7 +469,8 @@ fn handle_icmp_echo_request(src_ip: [u8; 4], dst_ip: [u8; 4], data: &[u8]) {
     reply[3] = 0;
     reply[4] = data.get(0).copied().unwrap_or(0);  // Identifier
     reply[5] = data.get(1).copied().unwrap_or(0);  // Sequence
-    reply[6..].copy_from_slice(&data[..data.len().min(reply.len() - 6)]);
+    let copy_len = data.len().min(reply.len().saturating_sub(6));
+    reply[6..].copy_from_slice(&data[..copy_len]);
 
     // Calculate checksum
     let checksum = calculate_icmp_checksum(&reply);
@@ -549,7 +565,7 @@ fn handle_tcp_packet(src_ip: [u8; 4], dst_ip: [u8; 4], packet: &[u8]) {
         drop(connections);
         
         // Try to find listening socket and add pending connection
-        let pending_conn = crate::socket::PendingConnection::new(src_ip, src_port, seq_num + 1);
+        let pending_conn = crate::PendingConnection::new(src_ip, src_port, seq_num + 1);
         
         // Search for listening socket with matching port
         // For now, we need to handle this via the socket layer
@@ -608,7 +624,7 @@ fn handle_tcp_packet(src_ip: [u8; 4], dst_ip: [u8; 4], packet: &[u8]) {
 fn handle_incoming_connection(local_ip: [u8; 4], local_port: u16, 
                               remote_ip: [u8; 4], remote_port: u16, seq_num: u32) {
     // Create a pending connection entry
-    let pending = PendingConnection::new(remote_ip, remote_port, seq_num);
+    let pending = crate::PendingConnection::new(remote_ip, remote_port, seq_num);
     
     // Find listening socket and add pending connection
     // This would be handled via the socket layer in a full implementation

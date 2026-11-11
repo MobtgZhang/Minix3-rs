@@ -94,7 +94,7 @@ impl PendingConnection {
 }
 
 /// Ring buffer for socket data
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RingBuffer {
     pub data: [u8; SOCKET_RCVBUF_SIZE],
     pub head: usize,
@@ -409,18 +409,7 @@ fn accept_internal(fd: usize, non_blocking: bool) -> Result<usize, i32> {
     let pending = sock.pending_connections[idx].take().unwrap();
     sock.pending_count -= 1;
 
-    // Find free socket slot
-    let mut new_fd = None;
-    for (i, slot) in table.iter_mut().enumerate() {
-        if slot.is_none() {
-            new_fd = Some(i);
-            break;
-        }
-    }
-
-    let fd = new_fd.ok_or(EMFILE)?;
-
-    // Create new socket
+    // Create the new socket endpoint first (borrows `sock`, not `table`)
     let mut new_sock = SocketEndpoint::new_stream();
     new_sock.local_addr = sock.local_addr;
     new_sock.local_port = sock.local_port;
@@ -431,6 +420,16 @@ fn accept_internal(fd: usize, non_blocking: bool) -> Result<usize, i32> {
     new_sock.remote_seq = pending.seq_received;
     new_sock.non_blocking = non_blocking;
 
+    // Find a free socket slot now that the `sock` borrow has ended
+    let mut new_fd = None;
+    for (i, slot) in table.iter_mut().enumerate() {
+        if slot.is_none() {
+            new_fd = Some(i);
+            break;
+        }
+    }
+
+    let fd = new_fd.ok_or(EMFILE)?;
     table[fd] = Some(new_sock);
     Ok(fd)
 }

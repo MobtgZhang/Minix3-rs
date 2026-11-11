@@ -14,11 +14,14 @@
 #![no_std]
 #![feature(vecdeque_binary_search)]
 
+#[macro_use]
 extern crate alloc;
 
 pub mod net_types;
 pub mod protocol;
 pub mod socket;
+
+use common::info;
 
 pub use net_types::*;
 pub use protocol::*;
@@ -26,13 +29,12 @@ pub use socket::*;
 
 // Re-export smoltcp types for user convenience
 pub use smoltcp::phy;
-pub use smoltcp::socket;
 pub use smoltcp::wire;
 pub use smoltcp::time;
 
 // Common smoltcp imports
-use smoltcp::phy::{Device, Medium};
-use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr};
+use smoltcp::phy::Device;
+use smoltcp::wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address};
 
 /// Network interface configuration
 #[derive(Debug, Clone)]
@@ -40,9 +42,9 @@ pub struct InterfaceConfig {
     /// IP address with prefix
     pub ip_cidr: IpCidr,
     /// Gateway IP address
-    pub gateway: Option<IpAddress>,
+    pub gateway: Option<Ipv4Address>,
     /// DNS server IP address
-    pub dns: Option<IpAddress>,
+    pub dns: Option<Ipv4Address>,
     /// Hardware address (MAC)
     pub hw_addr: EthernetAddress,
 }
@@ -51,8 +53,8 @@ impl Default for InterfaceConfig {
     fn default() -> Self {
         Self {
             ip_cidr: IpCidr::new(IpAddress::v4(192, 168, 1, 100), 24),
-            gateway: Some(IpAddress::v4(192, 168, 1, 1)),
-            dns: Some(IpAddress::v4(8, 8, 8, 8)),
+            gateway: Some(Ipv4Address::new(192, 168, 1, 1)),
+            dns: Some(Ipv4Address::new(8, 8, 8, 8)),
             hw_addr: EthernetAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]),
         }
     }
@@ -63,19 +65,24 @@ pub fn init() {
     info!("net: smoltcp network stack initialized");
 }
 
-/// Create a new network interface with the given configuration
-pub fn create_interface<D: Device>(device: D, config: InterfaceConfig) -> smoltcp::iface::Interface<D> {
-    let iface = smoltcp::iface::Interface::new(device, &smoltcp::iface::Config {
-        hardware_address: config.hw_addr,
-        ip_addr: config.ip_cidr,
-        median: Medium::Ethernet,
+/// Create a new network interface with the given configuration.
+///
+/// smoltcp borrows the network device only transiently during construction
+/// (to read its capabilities); the caller retains ownership and passes the
+/// device to each subsequent `poll`/`transmit` call.
+pub fn create_interface<D: Device>(device: &mut D, config: InterfaceConfig) -> smoltcp::iface::Interface {
+    let smoltcp_cfg = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ethernet(config.hw_addr));
+    let mut iface = smoltcp::iface::Interface::new(smoltcp_cfg, device, smoltcp::time::Instant::ZERO);
+
+    // Configure the interface's own IPv4 address.
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(config.ip_cidr);
     });
-    
-    // Set gateway if provided
+
+    // Set a default route via the gateway, if provided.
     if let Some(gateway) = config.gateway {
-        // Note: Gateway configuration is handled differently in smoltcp
-        // Routes are set when creating sockets
+        let _ = iface.routes_mut().add_default_ipv4_route(gateway);
     }
-    
+
     iface
 }
