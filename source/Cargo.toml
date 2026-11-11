@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/arch",
+    "crates/fontlib",
     "crates/bootloader",
     "crates/kernel",
     "crates/ipc",
@@ -21,6 +22,9 @@ members = [
     "crates/servers/devman",
     "crates/servers/input",
     "crates/fs/ext2",
+    "crates/fs/fat32",
+    "crates/fs/ntfs",
+    "crates/fs/xfs",
     "crates/fs/isofs",
     "crates/fs/mfs",
     "crates/fs/pfs",
@@ -30,11 +34,24 @@ members = [
     "crates/drivers/tty",
     "crates/drivers/clock",
     "crates/drivers/net",
+    "crates/net",
     "crates/drivers/input",
     "crates/drivers/random",
     "crates/drivers/klog",
+    "crates/drivers/virtio_blk",
+    "crates/drivers/video",
+    "crates/drivers/usb_storage",
+    "crates/drivers/usb",
+    "crates/drivers/scsi",
+    "crates/drivers/mmc",
+    "crates/drivers/audio",
+    "crates/drivers/ahci",
     "crates/userspace/init",
     "crates/userspace/sh",
+    "crates/userspace/ulib",
+    "crates/userspace/uinit",
+    "crates/userspace/ush",
+    "crates/userspace/applets",
     "crates/userspace/coreutils",
     "crates/userspace/login",
     "crates/userspace/getty",
@@ -82,19 +99,18 @@ members = [
     "crates/userspace/lspciutil",
     "crates/userspace/manutil",
     "crates/userspace/miscutil",
+    "tools/isoimage",
+    "tools/build",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.81"
 license = "MIT"
-authors = ["Minix3-Rust Contributors"]
 
 [workspace.dependencies]
 # UEFI
 uefi = { version = "0.37", features = ["alloc"] }
-uefi-macros = "0.18"
 
 # Memory & paging
 page_table_multiarch = "0.6"
@@ -114,14 +130,11 @@ smoltcp = { version = "0.13", default-features = false, features = ["alloc", "me
 
 # Image building
 isobemak = "0.3"
-gpt = "3"
-fatfs = "0.4"
-
-# ELF parsing (used by bootloader)
-xmas-elf = "0.10"
+fatfs = "0.3"
 
 # Local
 arch = { path = "crates/arch" }
+fontlib = { path = "crates/fontlib" }
 ipc = { path = "crates/ipc" }
 common = { path = "crates/common" }
 libsys = { path = "crates/libsys" }
