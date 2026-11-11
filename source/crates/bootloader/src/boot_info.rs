@@ -56,12 +56,3 @@ fn to_entry(d: &uefi::boot::MemoryDescriptor) -> MemoryMapEntry {
         attribute,
     }
 }
-
-// Backwards-compatible trait.
-pub trait BootInfoExt {
-    fn fill_memory_map(&mut self, _any: &());
-}
-
-impl BootInfoExt for BootInfo {
-    fn fill_memory_map(&mut self, _any: &()) {}
-}
