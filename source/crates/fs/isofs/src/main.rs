@@ -20,10 +20,32 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
+extern crate alloc;
+
+// Rock Ridge parsing and Joliet name decoding need a small heap.
+use core::mem::MaybeUninit;
+use linked_list_allocator::LockedHeap;
+
+const HEAP_SIZE: usize = 256 * 1024;
+static mut HEAP_SPACE: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
+
+#[global_allocator]
+static ALLOC: LockedHeap = LockedHeap::empty();
+
+use alloc::string::String;
+use alloc::string::ToString;
+use alloc::vec::Vec;
 use common::error::Error;
 use common::{Endpoint, RawMessage};
 use common::info;
@@ -38,6 +60,24 @@ const CDROM: Endpoint = Endpoint::new(0x30);
 
 /// ATA driver request types
 const D_TRANSFER: u32 = 0x0003;
+
+/// Parse a D-character string field (fixed width, space padded) into a
+/// fixed-size array, truncating or zero-padding as needed.
+fn parse_dchars<const N: usize>(buf: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let n = buf.len().min(N);
+    out[..n].copy_from_slice(&buf[..n]);
+    out
+}
+
+/// ASCII lowercase into an owned String (no_std has no str::to_lowercase).
+fn ascii_lowercase(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        out.push(b.to_ascii_lowercase() as char);
+    }
+    out
+}
 const D_GEOMETRY: u32 = 0x0004;
 
 /// Read sectors from CD-ROM/ATA device (ISO uses 2048-byte sectors)
@@ -473,20 +513,20 @@ impl IsoFsState {
                 vd_id: *b"CD001",
                 vd_version: 1,
                 _reserved1: 0,
-                system_id: *b"MINIX3                             ",
-                volume_id: *b"MINIX3 CD                           ",
+                system_id: parse_dchars(b"MINIX3"),
+                volume_id: parse_dchars(b"MINIX3 CD"),
                 _reserved2: [0; 8],
-                volume_space_size_le: 0x00_00_00_80u32.to_le_bytes(),
-                volume_space_size_be: 0x80_00_00_00u32.to_be_bytes(),
+                volume_space_size_le: 0x0000000000000080u64.to_le_bytes(),
+                volume_space_size_be: 0x0000000000000080u64.to_be_bytes(),
                 _reserved3: [0; 32],
-                volume_set_size_le: 0x00_01u16.to_le_bytes(),
-                volume_set_size_be: 0x01_00u16.to_be_bytes(),
-                volume_seq_num_le: 0x00_01u16.to_le_bytes(),
-                volume_seq_num_be: 0x01_00u16.to_be_bytes(),
+                volume_set_size_le: 0x00000001u32.to_le_bytes(),
+                volume_set_size_be: 0x01000000u32.to_be_bytes(),
+                volume_seq_num_le: 0x00000001u32.to_le_bytes(),
+                volume_seq_num_be: 0x01000000u32.to_be_bytes(),
                 logical_block_size_le: 0x00_08_00_00u32.to_le_bytes(),
                 logical_block_size_be: 0x00_00_08_00u32.to_be_bytes(),
-                path_table_size_le: 0x00_00_00_10u32.to_le_bytes(),
-                path_table_size_be: 0x10_00_00_00u32.to_be_bytes(),
+                path_table_size_le: 0x0000000000000010u64.to_le_bytes(),
+                path_table_size_be: 0x0000000000000010u64.to_be_bytes(),
                 type_l_path_table: 20u32.to_le_bytes(),
                 opt_type_l_path_table: [0; 4],
                 type_m_path_table: [0; 4],
@@ -605,8 +645,8 @@ impl IsoFsState {
         record[3] = 0;
         record[4] = 0;
         record[5] = 0;
-        record[10] = 2048 / 256; // Data size high byte (2048 = 0x800)
-        record[11] = 2048 % 256; // Data size low byte
+        record[10] = (2048 / 256) as u8; // Data size high byte (2048 = 0x800)
+        record[11] = (2048 % 256) as u8; // Data size low byte
         record[12] = 0;
         record[13] = 0;
         record[16] = 0x02; // File flags (directory)
@@ -664,7 +704,7 @@ impl IsoFsState {
     }
 
     fn make_record(&self, inode: u32, name: &str, is_dir: bool, extent: u32, size: u32) -> DirectoryRecord {
-        let file_id = name.as_bytes().to_vec();
+        let file_id = Vec::from(name.as_bytes());
         let file_id_len = file_id.len().min(255) as u8;
         let mut record = DirectoryRecord {
             record_length: 33 + file_id_len, // 33 + name_len, aligned
@@ -701,14 +741,14 @@ impl IsoFsState {
         let records = self.read_directory(dir_extent, dir_size);
         
         // Normalize name for comparison
-        let name_lower = name.to_lowercase();
+        let name_lower = ascii_lowercase(name);
         
         for record in records {
             if record.is_hidden() {
                 continue;
             }
             
-            let record_name = record.file_id_str().to_lowercase();
+            let record_name = ascii_lowercase(record.file_id_str());
             if record_name == name_lower || record_name == name {
                 return Some(record);
             }
@@ -767,7 +807,7 @@ impl IsoFsState {
         // Strip Rock Ridge data from file_id
         if let Some(ref rr) = record.rock_ridge {
             if let Some(ref alt_name) = rr.alternate_name {
-                record.file_id = alt_name.as_bytes().to_vec();
+                record.file_id = Vec::from(alt_name.as_bytes());
                 record.file_id_length = alt_name.len() as u8;
             }
         }
@@ -879,7 +919,8 @@ impl IsoFsState {
     }
 }
 
-static STATE: spin::Mutex<IsoFsState> = spin::Mutex::new(IsoFsState::new());
+static STATE: spin::Lazy<spin::Mutex<IsoFsState>> =
+    spin::Lazy::new(|| spin::Mutex::new(IsoFsState::new()));
 
 // ─── Server Entry Point ────────────────────────────────────────────────────
 
@@ -1049,8 +1090,8 @@ fn handle_readsuper(msg: &RawMessage) -> RawMessage {
     let mut state = STATE.lock();
     if state.mounted {
         reply.set_u32(4, 0);
-        reply.set_u32(8, state.vd.volume_space_size() & 0xFFFFFFFF);
-        reply.set_u32(12, state.vd.volume_space_size() >> 32);
+        reply.set_u32(8, (state.vd.volume_space_size() & 0xFFFFFFFF) as u32);
+        reply.set_u32(12, (state.vd.volume_space_size() >> 32) as u32);
         reply.set_u32(16, state.block_size);
         reply.set_u32(20, 1); // ISO9660 version
         reply.set_u32(24, 1); // Root inode (extent 22)
@@ -1061,8 +1102,8 @@ fn handle_readsuper(msg: &RawMessage) -> RawMessage {
     match state.read_volume_descriptors(_device) {
         Ok(()) => {
             reply.set_u32(4, 0);
-            reply.set_u32(8, state.vd.volume_space_size() & 0xFFFFFFFF);
-            reply.set_u32(12, state.vd.volume_space_size() >> 32);
+            reply.set_u32(8, (state.vd.volume_space_size() & 0xFFFFFFFF) as u32);
+            reply.set_u32(12, (state.vd.volume_space_size() >> 32) as u32);
             reply.set_u32(16, state.block_size);
             reply.set_u32(20, 1);
             reply.set_u32(24, 1);
@@ -1117,17 +1158,17 @@ fn handle_bread(msg: &RawMessage) -> RawMessage {
     let req_num = msg.get_u32(8);
     
     // Read block from CD-ROM device
-    static mut READ_BUF: [u8; 2048] = [0u8; 2048];
-    
+    let mut read_buf = [0u8; 2048];
+
     // ISO uses 2048-byte sectors, so block number = LBA
     let result = unsafe {
-        cdrom_read_sectors(READ_BUF.as_ptr() as usize, block, 1)
+        cdrom_read_sectors(read_buf.as_mut_ptr() as usize, block, 1)
     };
-    
+
     if result == 0 {
         reply.set_u32(4, 0);
         reply.set_u32(8, req_num);
-        reply.write_bytes(12, &READ_BUF);
+        reply.write_bytes(12, &read_buf);
     } else {
         // Return zeros if read failed
         reply.set_u32(4, 0);
@@ -1326,15 +1367,15 @@ fn handle_read(msg: &RawMessage) -> RawMessage {
     let to_read = len.min(remaining as u32).min(4096) as usize;
     
     // Read from CD-ROM
-    static mut READ_BUF: [u8; 4096] = [0u8; 4096];
+    let mut read_buf = [0u8; 4096];
     
     // Each ISO sector is 2048 bytes
     let start_sector = extent + (off / 2048);
-    let end_sector = extent + ((off + to_read + 2047) / 2048);
+    let end_sector = extent + ((off + to_read as u32 + 2047) / 2048);
     let sectors_to_read = (end_sector - start_sector).max(1);
     
     let result = unsafe {
-        cdrom_read_sectors(READ_BUF.as_ptr() as usize, start_sector, sectors_to_read)
+        cdrom_read_sectors(read_buf.as_mut_ptr() as usize, start_sector, sectors_to_read)
     };
     
     if result == 0 {
@@ -1345,7 +1386,7 @@ fn handle_read(msg: &RawMessage) -> RawMessage {
         if buf_ptr != 0 {
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    READ_BUF.as_ptr().add(offset_in_sector),
+                    read_buf.as_ptr().add(offset_in_sector),
                     buf_ptr as *mut u8,
                     actual_len
                 );
@@ -1571,7 +1612,7 @@ fn inode_to_extent(inode: u32) -> (u32, u32) {
 fn generate_inode(inode_nr: u32) -> [u8; 128] {
     let is_dir = matches!(inode_nr, 1..=10);
     
-    let mode = if is_dir {
+    let mode: u16 = if is_dir {
         0o040755 // S_IFDIR | rwxr-xr-x
     } else {
         0o100644 // S_IFREG | rw-r--r--

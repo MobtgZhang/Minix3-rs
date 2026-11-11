@@ -12,7 +12,14 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -206,6 +213,15 @@ pub struct Inode {
 impl Inode {
     /// Parse an inode from a 64-byte slice.
     pub fn from_bytes(data: &[u8; 64]) -> Self {
+        // V3-only fields live beyond the 64-byte V2 inode; default them
+        // to zero instead of indexing out of bounds.
+        let rd32 = |off: usize| -> u32 {
+            if off + 4 <= data.len() {
+                u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+            } else {
+                0
+            }
+        };
         Self {
             mode: u16::from_le_bytes([data[0x00], data[0x01]]),
             uid: u16::from_le_bytes([data[0x02], data[0x03]]),
@@ -228,10 +244,10 @@ impl Inode {
             indirect: u32::from_le_bytes([data[0x34], data[0x35], data[0x36], data[0x37]]),
             double_indirect: u32::from_le_bytes([data[0x38], data[0x39], data[0x3A], data[0x3B]]),
             triple_indirect: u32::from_le_bytes([data[0x3C], data[0x3D], data[0x3E], data[0x3F]]),
-            gen: u32::from_le_bytes([data[0x40], data[0x41], data[0x42], data[0x43]]),
-            upper_size: u32::from_le_bytes([data[0x44], data[0x45], data[0x46], data[0x47]]),
-            start_block: u32::from_le_bytes([data[0x48], data[0x49], data[0x4A], data[0x4B]]),
-            total_zones: u32::from_le_bytes([data[0x4C], data[0x4D], data[0x4E], data[0x4F]]),
+            gen: rd32(0x40),
+            upper_size: rd32(0x44),
+            start_block: rd32(0x48),
+            total_zones: rd32(0x4C),
         }
     }
 
@@ -352,7 +368,7 @@ struct MfsState {
     /// Zone allocation bitmap.
     zone_bitmap: spin::Mutex<ZoneBitmap>,
     /// Inode cache for recently accessed inodes.
-    inode_cache: spin::Mutex<[(Option<InodeRef>; 64)>],
+    inode_cache: spin::Mutex<[Option<InodeRef>; 64]>,
     /// Next inode to search from (hint for allocation).
     next_inode: spin::Mutex<u32>,
     /// Next zone to search from (hint for allocation).
@@ -515,7 +531,7 @@ impl MfsState {
             open_inodes_len: spin::Mutex::new(0),
             inode_bitmap: spin::Mutex::new(InodeBitmap::new()),
             zone_bitmap: spin::Mutex::new(ZoneBitmap::new()),
-            inode_cache: spin::Mutex::new([(None); 64]),
+            inode_cache: spin::Mutex::new([const { None }; 64]),
             next_inode: spin::Mutex::new(1),
             next_zone: spin::Mutex::new(1),
             update_atime: spin::Mutex::new(false),
@@ -531,7 +547,7 @@ impl MfsState {
 
         let inode_nr = bitmap.alloc(*next, self.sb.num_inodes);
         if inode_nr == 0 {
-            return Err(Error::Nospc);
+            return Err(Error::NoSpc);
         }
 
         *next = inode_nr + 1;
@@ -549,13 +565,13 @@ impl MfsState {
     }
 
     /// Allocate a new zone (block).
-    fn alloc_zone(&self) -> Result<u32, Error> {
+    fn alloc_zone(&mut self) -> Result<u32, Error> {
         let mut bitmap = self.zone_bitmap.lock();
         let mut next = self.next_zone.lock();
 
         let zone_nr = bitmap.alloc(*next, self.sb.nzones);
         if zone_nr == 0 {
-            return Err(Error::Nospc);
+            return Err(Error::NoSpc);
         }
 
         *next = zone_nr + 1;
@@ -571,14 +587,14 @@ impl MfsState {
     }
 
     /// Free a zone (block).
-    fn free_zone(&self, zone_nr: u32) {
+    fn free_zone(&mut self, zone_nr: u32) {
         let mut bitmap = self.zone_bitmap.lock();
         bitmap.free(zone_nr);
         self.cache.invalidate(zone_nr);
     }
 
     /// Allocate a zone for an inode at the given position.
-    fn alloc_zone_for_inode(&self, inode: &mut Inode, pos: usize) -> Result<u32, Error> {
+    fn alloc_zone_for_inode(&mut self, inode: &mut Inode, pos: usize) -> Result<u32, Error> {
         if pos < MFS_NR_DZONES {
             // Direct zone.
             if inode.zone[pos] == 0 {
@@ -600,22 +616,25 @@ impl MfsState {
                 inode.indirect = zone;
                 inode.total_zones += 1;
             }
-            // Read indirect block and set entry.
-            if let Some(data) = self.cache.get(inode.indirect) {
-                let idx = pos - MFS_NR_DZONES;
-                let zone_bytes = &data[idx * 4..idx * 4 + 4];
-                let existing_zone = u32::from_le_bytes([zone_bytes[0], zone_bytes[1], zone_bytes[2], zone_bytes[3]]);
-                if existing_zone == 0 {
-                    let new_zone = self.alloc_zone()?;
-                    // Write back to indirect block.
-                    let mut new_data = *data;
-                    new_data[idx * 4..idx * 4 + 4].copy_from_slice(&new_zone.to_le_bytes());
-                    self.cache.put(inode.indirect, &new_data);
-                    inode.total_zones += 1;
-                    return Ok(new_zone);
-                }
-                return Ok(existing_zone);
+            // Read indirect block and set entry (copy out so the mutable
+            // cache calls below don't conflict).
+            let ind_block = match self.cache.get(inode.indirect) {
+                Some(d) => *d,
+                None => return Err(Error::Fault),
+            };
+            let idx = pos - MFS_NR_DZONES;
+            let zone_bytes = &ind_block[idx * 4..idx * 4 + 4];
+            let existing_zone = u32::from_le_bytes([zone_bytes[0], zone_bytes[1], zone_bytes[2], zone_bytes[3]]);
+            if existing_zone == 0 {
+                let new_zone = self.alloc_zone()?;
+                // Write back to indirect block.
+                let mut new_data = ind_block;
+                new_data[idx * 4..idx * 4 + 4].copy_from_slice(&new_zone.to_le_bytes());
+                self.cache.put(inode.indirect, &new_data);
+                inode.total_zones += 1;
+                return Ok(new_zone);
             }
+            return Ok(existing_zone);
         }
 
         Err(Error::Fault) // Beyond supported range
@@ -626,7 +645,7 @@ impl MfsState {
         // Check cache first.
         {
             let cache = self.inode_cache.lock();
-            for entry in &cache.entries {
+            for entry in cache.iter() {
                 if let Some(ref ir) = entry {
                     if ir.nr == inode_nr {
                         return Some(ir.inode);
@@ -669,7 +688,7 @@ impl MfsState {
     /// Put an inode back (release reference).
     fn put_inode(&self, inode_nr: u32) {
         let mut cache = self.inode_cache.lock();
-        for entry in &mut cache.entries {
+        for entry in cache.iter_mut() {
             if let Some(ref mut ir) = entry {
                 if ir.nr == inode_nr {
                     ir.ref_count -= 1;
@@ -689,7 +708,7 @@ impl MfsState {
     /// Mark inode as dirty.
     fn mark_inode_dirty(&self, inode_nr: u32) {
         let mut cache = self.inode_cache.lock();
-        for entry in &mut cache.entries {
+        for entry in cache.iter_mut() {
             if let Some(ref mut ir) = entry {
                 if ir.nr == inode_nr {
                     ir.dirty = true;
@@ -700,7 +719,7 @@ impl MfsState {
     }
 
     /// Write an inode to disk.
-    fn write_inode(&self, inode_nr: u32, inode: &Inode) {
+    fn write_inode(&mut self, inode_nr: u32, inode: &Inode) {
         let sb = &self.sb;
         let inode_block_offset = sb.first_data as u32 + sb.num_bmaps as u32 + sb.num_zmaps as u32;
         let block_idx = (inode_nr - 1) / 8;
@@ -760,7 +779,7 @@ impl MfsState {
 
             if let Some(block) = self.cache.get(zone) {
                 // Scan directory entries in this block.
-                let mut pos = block_offset;
+                let mut pos = block_offset as usize;
                 while pos < 512 {
                     if pos + 72 > 512 {
                         break;
@@ -768,7 +787,7 @@ impl MfsState {
 
                     let entry_ino = u32::from_le_bytes([block[pos], block[pos + 1], block[pos + 2], block[pos + 3]]);
                     if entry_ino != 0 {
-                        let name_len = block[pos + 60] as usize;
+                        let mut name_len = block[pos + 60] as usize;
                         if name_len > 60 {
                             name_len = 60;
                         }
@@ -791,7 +810,7 @@ impl MfsState {
     }
 
     /// Add a directory entry.
-    fn add_dir_entry(&self, dir_inode_nr: u32, name: &str, target_inode: u32) -> Result<(), Error> {
+    fn add_dir_entry(&mut self, dir_inode_nr: u32, name: &str, target_inode: u32) -> Result<(), Error> {
         let mut inode = match self.get_inode(dir_inode_nr) {
             Some(i) => i,
             None => return Err(Error::NoEnt),
@@ -818,7 +837,7 @@ impl MfsState {
 
             if zone != 0 {
                 if let Some(block) = self.cache.get(zone) {
-                    let mut pos = block_offset;
+                    let mut pos = block_offset as usize;
                     while pos < 512 {
                         if pos + 72 > 512 {
                             break;
@@ -846,7 +865,7 @@ impl MfsState {
         let block_pos = write_offset / 512;
         let zone_idx = block_pos as usize;
         if zone_idx >= MFS_NR_DZONES {
-            return Err(Error::Nospc);
+            return Err(Error::NoSpc);
         }
 
         if inode.zone[zone_idx] == 0 {
@@ -884,7 +903,7 @@ impl MfsState {
     }
 
     /// Remove a directory entry.
-    fn remove_dir_entry(&self, dir_inode_nr: u32, name: &str) -> Result<u32, Error> {
+    fn remove_dir_entry(&mut self, dir_inode_nr: u32, name: &str) -> Result<u32, Error> {
         let mut inode = match self.get_inode(dir_inode_nr) {
             Some(i) => i,
             None => return Err(Error::NoEnt),
@@ -1467,7 +1486,7 @@ fn handle_putnode(msg: &RawMessage) -> RawMessage {
     let inode_nr = msg.get_u32(4);
     let count = msg.get_u32(8);
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
     let guard = state.open_inodes.lock();
     let _ = (inode_nr, count);
     let _ = guard;
@@ -1503,7 +1522,7 @@ fn handle_lookup(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     // Handle "." and "..".
     if name == "." {
@@ -1592,7 +1611,7 @@ fn handle_creat(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     // Check if file already exists.
     if state.search_dir(dir_inode, name) != 0 {
@@ -1604,7 +1623,7 @@ fn handle_creat(msg: &RawMessage) -> RawMessage {
     let inode_nr = match state.alloc_inode(mode as u16) {
         Ok(nr) => nr,
         Err(_) => {
-            reply.set_u32(4, Error::Nospc as u32);
+            reply.set_u32(4, Error::NoSpc as u32);
             return reply;
         }
     };
@@ -1612,7 +1631,7 @@ fn handle_creat(msg: &RawMessage) -> RawMessage {
     // Create inode structure.
     let now = 0u32; // Would get actual time in real implementation.
     let mut inode = Inode {
-        mode: (mode & S_MODE) as u16 | S_IFREG,
+        mode: ((mode & (S_MODE as u32)) as u16) | S_IFREG,
         uid: 0,
         size: 0,
         atime: now,
@@ -1677,7 +1696,7 @@ fn handle_read(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     let inode = match state.get_inode(inode_nr) {
         Some(i) => i,
@@ -1689,7 +1708,7 @@ fn handle_read(msg: &RawMessage) -> RawMessage {
 
     // Check if it's a regular file.
     if !inode.is_reg() && !inode.is_dir() {
-        reply.set_u32(4, Error::Isdir as u32);
+        reply.set_u32(4, Error::IsDir as u32);
         return reply;
     }
 
@@ -1747,7 +1766,7 @@ fn handle_write(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     let mut inode = match state.get_inode(inode_nr) {
         Some(i) => i,
@@ -1759,7 +1778,7 @@ fn handle_write(msg: &RawMessage) -> RawMessage {
 
     // Check if it's a regular file.
     if !inode.is_reg() {
-        reply.set_u32(4, Error::Isdir as u32);
+        reply.set_u32(4, Error::IsDir as u32);
         return reply;
     }
 
@@ -1863,7 +1882,7 @@ fn handle_mknod(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     // Check if name already exists.
     if state.search_dir(dir_inode, name) != 0 {
@@ -1875,7 +1894,7 @@ fn handle_mknod(msg: &RawMessage) -> RawMessage {
     let inode_nr = match state.alloc_inode(mode as u16) {
         Ok(nr) => nr,
         Err(_) => {
-            reply.set_u32(4, Error::Nospc as u32);
+            reply.set_u32(4, Error::NoSpc as u32);
             return reply;
         }
     };
@@ -1944,7 +1963,7 @@ fn handle_mkdir(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     // Check if name already exists.
     if state.search_dir(dir_inode, name) != 0 {
@@ -1956,7 +1975,7 @@ fn handle_mkdir(msg: &RawMessage) -> RawMessage {
     let inode_nr = match state.alloc_inode(mode as u16) {
         Ok(nr) => nr,
         Err(_) => {
-            reply.set_u32(4, Error::Nospc as u32);
+            reply.set_u32(4, Error::NoSpc as u32);
             return reply;
         }
     };
@@ -1966,7 +1985,7 @@ fn handle_mkdir(msg: &RawMessage) -> RawMessage {
         Ok(z) => z,
         Err(_) => {
             state.free_inode(inode_nr);
-            reply.set_u32(4, Error::Nospc as u32);
+            reply.set_u32(4, Error::NoSpc as u32);
             return reply;
         }
     };
@@ -1990,7 +2009,7 @@ fn handle_mkdir(msg: &RawMessage) -> RawMessage {
     // Create directory inode.
     let now = 0u32;
     let mut inode = Inode {
-        mode: (mode & S_MODE) as u16 | S_IFDIR,
+        mode: ((mode & (S_MODE as u32)) as u16) | S_IFDIR,
         uid: 0,
         size: 128, // Two entries, 64 bytes each.
         atime: now,
@@ -2057,7 +2076,7 @@ fn handle_unlink(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     // Find the file.
     let inode_nr = state.search_dir(dir_inode, name);
@@ -2076,7 +2095,7 @@ fn handle_unlink(msg: &RawMessage) -> RawMessage {
     };
 
     if inode.is_dir() {
-        reply.set_u32(4, Error::Isdir as u32);
+        reply.set_u32(4, Error::IsDir as u32);
         return reply;
     }
 
@@ -2143,7 +2162,7 @@ fn handle_rmdir(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     // Find the directory.
     let inode_nr = state.search_dir(dir_inode, name);
@@ -2236,7 +2255,7 @@ fn handle_rename(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     // Find the source entry.
     let old_inode = state.search_dir(old_dir, old_name);
@@ -2329,7 +2348,7 @@ fn handle_link(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     // Verify target inode exists.
     let mut inode = match state.get_inode(target_inode) {
@@ -2342,7 +2361,7 @@ fn handle_link(msg: &RawMessage) -> RawMessage {
 
     // Can't link directories.
     if inode.is_dir() {
-        reply.set_u32(4, Error::Isdir as u32);
+        reply.set_u32(4, Error::IsDir as u32);
         return reply;
     }
 
@@ -2402,7 +2421,7 @@ fn handle_symlink(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     // Check if name already exists.
     if state.search_dir(dir_inode, name) != 0 {
@@ -2414,7 +2433,7 @@ fn handle_symlink(msg: &RawMessage) -> RawMessage {
     let inode_nr = match state.alloc_inode(S_IFLNK as u16) {
         Ok(nr) => nr,
         Err(_) => {
-            reply.set_u32(4, Error::Nospc as u32);
+            reply.set_u32(4, Error::NoSpc as u32);
             return reply;
         }
     };
@@ -2456,7 +2475,7 @@ fn handle_symlink(msg: &RawMessage) -> RawMessage {
             Ok(z) => z,
             Err(_) => {
                 state.free_inode(inode_nr);
-                reply.set_u32(4, Error::Nospc as u32);
+                reply.set_u32(4, Error::NoSpc as u32);
                 return reply;
             }
         };
@@ -2496,7 +2515,7 @@ fn handle_readlink(msg: &RawMessage) -> RawMessage {
 
     let inode_nr = msg.get_u32(4);
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     let inode = match state.get_inode(inode_nr) {
         Some(i) => i,
@@ -2557,7 +2576,7 @@ fn handle_chmod(msg: &RawMessage) -> RawMessage {
     let inode_nr = msg.get_u32(4);
     let mode = msg.get_u32(8);
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     let mut inode = match state.get_inode(inode_nr) {
         Some(i) => i,
@@ -2596,7 +2615,7 @@ fn handle_chown(msg: &RawMessage) -> RawMessage {
     let uid = msg.get_u32(8);
     let gid = msg.get_u32(12);
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     let mut inode = match state.get_inode(inode_nr) {
         Some(i) => i,
@@ -2638,7 +2657,7 @@ fn handle_utime(msg: &RawMessage) -> RawMessage {
     let actime = msg.get_u32(8);
     let modtime = msg.get_u32(12);
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     let mut inode = match state.get_inode(inode_nr) {
         Some(i) => i,
@@ -2673,7 +2692,7 @@ fn handle_truncate(msg: &RawMessage) -> RawMessage {
     let inode_nr = msg.get_u32(4);
     let new_size = msg.get_u64(8) as u32;
 
-    let state = STATE.lock();
+    let mut state = STATE.lock();
 
     let mut inode = match state.get_inode(inode_nr) {
         Some(i) => i,
@@ -2685,7 +2704,7 @@ fn handle_truncate(msg: &RawMessage) -> RawMessage {
 
     // Can't truncate directories.
     if inode.is_dir() {
-        reply.set_u32(4, Error::Isdir as u32);
+        reply.set_u32(4, Error::IsDir as u32);
         return reply;
     }
 
@@ -2766,7 +2785,7 @@ fn handle_fstat(_msg: &RawMessage) -> RawMessage {
 fn handle_statvfs(_msg: &RawMessage) -> RawMessage {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(REQ_STATVFS);
-    let state = STATE.lock();
+    let mut state = STATE.lock();
     // f_files = number of inodes, f_ffree = free inodes, f_favail = same
     reply.set_u32(4, 0);
     reply.set_u32(8, 1024u32);  // f_files

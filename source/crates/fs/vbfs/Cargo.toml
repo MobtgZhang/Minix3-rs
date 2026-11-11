@@ -8,6 +8,3 @@ common = { path = "../../common" }
 servers-common = { path = "../../servers/common" }
 libsys = { path = "../../libsys" }
 
-[profile.release]
-opt-level = "z"
-lto = true

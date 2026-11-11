@@ -1,0 +1,19 @@
+[package]
+name = "fat32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fat32"
+path = "src/main.rs"
+
+[dependencies]
+linked_list_allocator = { workspace = true }
+common = { workspace = true }
+libsys = { workspace = true }
+servers-common = { workspace = true }
+spin = { workspace = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

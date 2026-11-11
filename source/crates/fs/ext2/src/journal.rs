@@ -13,6 +13,7 @@
 
 #![no_std]
 
+use alloc::vec::Vec;
 use common::error::Error;
 
 // ─── Journal Constants ─────────────────────────────────────────────────────

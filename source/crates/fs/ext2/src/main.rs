@@ -27,13 +27,37 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
+extern crate alloc;
+
+// Group descriptors and the journal use `Vec`; long-lived server needs a
+// free-list heap.
+use core::mem::MaybeUninit;
+use linked_list_allocator::LockedHeap;
+
+const HEAP_SIZE: usize = 256 * 1024;
+static mut HEAP_SPACE: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
+
+#[global_allocator]
+static ALLOC: LockedHeap = LockedHeap::empty();
+
+mod journal;
+
+use alloc::vec::Vec;
 use common::error::Error;
 use common::{Endpoint, RawMessage};
 use common::info;
+use crate::journal::Journal;
 use servers_common::run_server;
 use common::message::callnr::*;
 use libsys::ipc as sysipc;
@@ -213,7 +237,7 @@ const EXT2_STATE_APPEND_ONLY: u32 = 0x20;
 
 /// ext2 Superblock (512 bytes on disk)
 #[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+#[repr(C)]
 pub struct Superblock {
     /// Total inode count
     pub s_inodes_count: u32,
@@ -356,7 +380,7 @@ impl Superblock {
 
 /// ext2 Group Descriptor (32 bytes on disk)
 #[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+#[repr(C)]
 pub struct GroupDesc {
     /// Block bitmap block
     pub bg_block_bitmap: u32,
@@ -525,9 +549,9 @@ impl Default for Inode {
     }
 }
 
-/// Directory entry (variable size)
-#[derive(Debug, Clone, Copy)]
-#[repr(C, packed)]
+/// Directory entry (variable size). Entries are parsed inline from block
+/// bytes; this type documents the on-disk layout (see `total_len`).
+#[repr(C)]
 pub struct DirEntry {
     /// Inode number
     pub inode: u32,
@@ -692,12 +716,12 @@ impl BufferCache {
         }
         // Read from ATA device
         let sector_num = block_num * 8; // block_size / 512 = 8 sectors per block
-        static mut READ_BUF: [u8; 4096] = [0u8; 4096];
+        let mut read_buf = [0u8; 4096];
         let result = unsafe {
-            ata_read_sectors(READ_BUF.as_ptr() as usize, sector_num, 8)
+            ata_read_sectors(read_buf.as_mut_ptr() as usize, sector_num, 8)
         };
         if result == 0 {
-            self.put(block_num, &READ_BUF, false);
+            self.put(block_num, &read_buf, false);
             self.get(block_num)
         } else {
             // Fallback to zeros on read error
@@ -713,12 +737,12 @@ impl BufferCache {
         }
         // Read from ATA device
         let sector_num = block_num * 8; // block_size / 512 = 8 sectors per block
-        static mut READ_BUF: [u8; 4096] = [0u8; 4096];
+        let mut read_buf = [0u8; 4096];
         let result = unsafe {
-            ata_read_sectors(READ_BUF.as_ptr() as usize, sector_num, 8)
+            ata_read_sectors(read_buf.as_mut_ptr() as usize, sector_num, 8)
         };
         if result == 0 {
-            self.put(block_num, &READ_BUF, false);
+            self.put(block_num, &read_buf, false);
             self.get_mut(block_num)
         } else {
             // Fallback to zeros on read error
@@ -749,7 +773,7 @@ struct InodeCache {
 impl InodeCache {
     const fn new() -> Self {
         Self {
-            entries: [None; INODE_CACHE_SIZE],
+            entries: [const { None }; INODE_CACHE_SIZE],
         }
     }
 
@@ -861,6 +885,8 @@ struct Ext2State {
     open_inodes_len: usize,
     /// Current time (simplified)
     current_time: u32,
+    /// Journal for ext3/ext4-style metadata journaling (None = disabled)
+    journal: Option<Journal>,
 }
 
 impl Ext2State {
@@ -877,6 +903,7 @@ impl Ext2State {
             open_inodes: [(0, 0); 256],
             open_inodes_len: 0,
             current_time: 0,
+            journal: None,
         }
     }
 
@@ -993,7 +1020,7 @@ impl Ext2State {
                     s_algo_bitmap: u32::from_le_bytes([sb[200], sb[201], sb[202], sb[203]]),
                     s_prealloc_blocks: sb[204],
                     s_prealloc_dir_blocks: sb[205],
-                    s_prealloc: sb[206],
+                    s_prealloc: u16::from_le_bytes([sb[206], sb[207]]),
                     s_journal_uuid: [sb[207], sb[208], sb[209], sb[210], sb[211], sb[212], sb[213], sb[214],
                                     sb[215], sb[216], sb[217], sb[218], sb[219], sb[220], sb[221], sb[222]],
                     s_journal_inum: u32::from_le_bytes([sb[223], sb[224], sb[225], sb[226]]),
@@ -1023,6 +1050,15 @@ impl Ext2State {
         self.block_size = self.block_size.max(1024).min(4096);
         self.mounted = true;
         self.device = device;
+
+        // Bring up the metadata journal when the filesystem carries one
+        // (ext3/ext4 style s_journal_inum != 0).
+        if self.sb.s_journal_inum != 0 && self.journal.is_none() {
+            let mut j = Journal::new(self.sb.s_blocks_count);
+            j.init();
+            self.journal = Some(j);
+            info!("ext2: journal initialized (inode {})", self.sb.s_journal_inum);
+        }
         
         // Read group descriptors from disk
         let num_groups = self.sb.num_groups() as usize;
@@ -1109,7 +1145,8 @@ impl Ext2State {
     }
 
     /// Get group descriptor for an inode
-    fn get_group_of_inode(&self, inode_nr: u32) -> Option<(usize, &GroupDesc)> {
+    /// Returns (group index, inode offset within the group).
+    fn get_group_of_inode(&self, inode_nr: u32) -> Option<(usize, u32)> {
         if inode_nr == 0 || inode_nr > self.sb.s_inodes_count {
             return None;
         }
@@ -1117,20 +1154,22 @@ impl Ext2State {
         if group_idx >= self.num_groups {
             return None;
         }
-        self.groups[group_idx].as_ref().map(|g| (group_idx, g))
+        let inode_offset = (inode_nr - 1) % self.sb.s_inodes_per_group;
+        Some((group_idx, inode_offset))
     }
 
     /// Get inode table block number for an inode
     fn get_inode_block(&self, inode_nr: u32) -> Option<u32> {
-        let (group_idx, group) = self.get_group_of_inode(inode_nr)?;
+        let (group_idx, _) = self.get_group_of_inode(inode_nr)?;
         let offset = (inode_nr - 1) % self.sb.s_inodes_per_group;
         let inode_size = if self.sb.s_rev_level >= EXT2_DYNAMIC_REV {
             self.sb.s_inode_size as u32
         } else {
             128
         };
+        let inode_table_block = self.groups.get(group_idx).and_then(|g| g.as_ref()).map(|g| g.bg_inode_table).unwrap_or(0);
         let block_offset = (offset * inode_size) / self.block_size as u32;
-        Some(group.bg_inode_table + block_offset)
+        Some(inode_table_block + block_offset)
     }
 
     /// Read an inode from disk
@@ -1144,7 +1183,7 @@ impl Ext2State {
             return Some(*inode);
         }
 
-        let (group_idx, group) = self.get_group_of_inode(inode_nr)?;
+        let (group_idx, _) = self.get_group_of_inode(inode_nr)?;
         let offset = (inode_nr - 1) % self.sb.s_inodes_per_group;
         let inode_size = if self.sb.s_rev_level >= EXT2_DYNAMIC_REV {
             self.sb.s_inode_size as usize
@@ -1152,9 +1191,10 @@ impl Ext2State {
             128
         };
 
+        let inode_table_block = self.groups.get(group_idx).and_then(|g| g.as_ref()).map(|g| g.bg_inode_table).unwrap_or(0);
         let block_offset = (offset as usize * inode_size) / self.block_size;
         let inode_offset = (offset as usize * inode_size) % self.block_size;
-        let block_num = group.bg_inode_table + block_offset as u32;
+        let block_num = inode_table_block + block_offset as u32;
 
         if let Some(block_data) = self.buf_cache.get_or_read(block_num, self.device) {
             let mut inode = Inode::new();
@@ -1204,7 +1244,7 @@ impl Ext2State {
             return Err(Error::Inval);
         }
 
-        let (group_idx, group) = match self.get_group_of_inode(inode_nr) {
+        let (group_idx, _) = match self.get_group_of_inode(inode_nr) {
             Some(g) => g,
             None => return Err(Error::Inval),
         };
@@ -1216,9 +1256,10 @@ impl Ext2State {
             128
         };
 
+        let inode_table_block = self.groups.get(group_idx).and_then(|g| g.as_ref()).map(|g| g.bg_inode_table).unwrap_or(0);
         let block_offset = (offset as usize * inode_size) / self.block_size;
         let inode_offset = (offset as usize * inode_size) % self.block_size;
-        let block_num = group.bg_inode_table + block_offset as u32;
+        let block_num = inode_table_block + block_offset as u32;
 
         if let Some(block_data) = self.buf_cache.get_or_read_mut(block_num, self.device) {
             let start = inode_offset;
@@ -1276,7 +1317,10 @@ impl Ext2State {
             return None;
         }
 
-        let group = &mut self.groups[group_idx];
+        let mut group = match self.groups[group_idx] {
+            Some(g) => g,
+            None => return None,
+        };
         if group.bg_free_inodes_count == 0 {
             return None;
         }
@@ -1294,7 +1338,7 @@ impl Ext2State {
         if bitmap_block != 0 {
             if let Some(mut bitmap) = self.buf_cache.get_or_read_mut(bitmap_block, self.device) {
                 // Start searching from hint (sequential allocation)
-                let hint_offset = self.sb.s_inodes_per_group - group.bg_free_inodes_count;
+                let hint_offset = self.sb.s_inodes_per_group - group.bg_free_inodes_count as u32;
                 for i in 0..self.sb.s_inodes_per_group {
                     let idx = (hint_offset + i) % self.sb.s_inodes_per_group;
                     let byte_idx = (idx / 8) as usize;
@@ -1321,7 +1365,7 @@ impl Ext2State {
 
         // Fallback: sequential allocation
         if !found {
-            inode_nr = base_inode + (self.sb.s_inodes_per_group - group.bg_free_inodes_count);
+            inode_nr = base_inode + (self.sb.s_inodes_per_group - group.bg_free_inodes_count as u32);
             if inode_nr >= end_inode || inode_nr > self.sb.s_inodes_count {
                 return None;
             }
@@ -1333,6 +1377,7 @@ impl Ext2State {
 
         group.bg_free_inodes_count -= 1;
         self.sb.s_free_inodes_count -= 1;
+        self.groups[group_idx] = Some(group);
 
         // Initialize inode
         let mut inode = Inode::new();
@@ -1362,11 +1407,11 @@ impl Ext2State {
         // First pass: try parent group and neighboring groups
         for offset in 0..self.groups.len() {
             let group_idx = (parent_block_group + offset) % self.groups.len();
-            let group = &self.groups[group_idx];
+            let group_free = self.groups[group_idx].map(|g| g.bg_free_inodes_count as u32).unwrap_or(0);
 
             // Prefer groups with more free inodes
-            if group.bg_free_inodes_count > best_free {
-                best_free = group.bg_free_inodes_count;
+            if group_free > best_free {
+                best_free = group_free;
                 best_group = group_idx;
             }
         }
@@ -1375,7 +1420,7 @@ impl Ext2State {
         if best_free < 32 {
             // Fall back to any group with free inodes
             for (i, group) in self.groups.iter().enumerate() {
-                if group.bg_free_inodes_count > 0 {
+                if group.as_ref().is_some_and(|g| g.bg_free_inodes_count > 0) {
                     best_group = i;
                     break;
                 }
@@ -1420,8 +1465,7 @@ impl Ext2State {
             return None;
         }
 
-        let group = &self.groups[group_idx];
-        let bitmap_block = group.bg_inode_bitmap;
+        let bitmap_block = self.groups[group_idx].map(|g| g.bg_inode_bitmap).unwrap_or(0);
 
         if bitmap_block == 0 {
             return None;
@@ -1438,8 +1482,7 @@ impl Ext2State {
             return false;
         }
 
-        let group = &mut self.groups[group_idx];
-        let bitmap_block = group.bg_inode_bitmap;
+        let bitmap_block = self.groups[group_idx].map(|g| g.bg_inode_bitmap).unwrap_or(0);
 
         if bitmap_block == 0 {
             return false;
@@ -1475,8 +1518,7 @@ impl Ext2State {
             return false;
         }
 
-        let group = &mut self.groups[group_idx];
-        let bitmap_block = group.bg_inode_bitmap;
+        let bitmap_block = self.groups[group_idx].map(|g| g.bg_inode_bitmap).unwrap_or(0);
 
         if bitmap_block == 0 {
             return false;
@@ -1512,12 +1554,12 @@ impl Ext2State {
             return None;
         }
 
-        let group = &self.groups[group_idx];
-        if group.bg_free_inodes_count == 0 {
+        let group_free = self.groups[group_idx].map(|g| g.bg_free_inodes_count).unwrap_or(0);
+        if group_free == 0 {
             return None;
         }
 
-        let bitmap_block = group.bg_inode_bitmap;
+        let bitmap_block = self.groups[group_idx].map(|g| g.bg_inode_bitmap).unwrap_or(0);
         let inodes_per_group = self.sb.s_inodes_per_group;
         let first_inode = 1 + (group_idx as u32 * inodes_per_group);
 
@@ -1555,12 +1597,16 @@ impl Ext2State {
             None => return Err(Error::Inval),
         };
 
-        let group = &mut self.groups[group_idx];
+        let mut group = match self.groups[group_idx] {
+            Some(g) => g,
+            None => return Err(Error::Inval),
+        };
 
         // Clear inode in bitmap
         if self.clear_inode_bit(group_idx, inode_offset) {
             group.bg_free_inodes_count += 1;
             self.sb.s_free_inodes_count += 1;
+            self.groups[group_idx] = Some(group);
             Ok(())
         } else {
             Err(Error::Io)
@@ -1573,8 +1619,7 @@ impl Ext2State {
             return None;
         }
 
-        let group = &self.groups[group_idx];
-        let bitmap_block = group.bg_block_bitmap;
+        let bitmap_block = self.groups[group_idx].map(|g| g.bg_block_bitmap).unwrap_or(0);
 
         if bitmap_block == 0 {
             return None;
@@ -1591,8 +1636,7 @@ impl Ext2State {
             return false;
         }
 
-        let group = &mut self.groups[group_idx];
-        let bitmap_block = group.bg_block_bitmap;
+        let bitmap_block = self.groups[group_idx].map(|g| g.bg_block_bitmap).unwrap_or(0);
 
         if bitmap_block == 0 {
             return false;
@@ -1628,8 +1672,7 @@ impl Ext2State {
             return false;
         }
 
-        let group = &mut self.groups[group_idx];
-        let bitmap_block = group.bg_block_bitmap;
+        let bitmap_block = self.groups[group_idx].map(|g| g.bg_block_bitmap).unwrap_or(0);
 
         if bitmap_block == 0 {
             return false;
@@ -1665,12 +1708,12 @@ impl Ext2State {
             return None;
         }
 
-        let group = &self.groups[group_idx];
-        if group.bg_free_blocks_count == 0 {
+        let group_free = self.groups[group_idx].map(|g| g.bg_free_blocks_count).unwrap_or(0);
+        if group_free == 0 {
             return None;
         }
 
-        let bitmap_block = group.bg_block_bitmap;
+        let bitmap_block = self.groups[group_idx].map(|g| g.bg_block_bitmap).unwrap_or(0);
         if bitmap_block == 0 {
             // Fall back to simple allocation
             let base_block = (group_idx as u32 * self.sb.s_blocks_per_group) + self.sb.s_first_data_block;
@@ -1709,7 +1752,10 @@ impl Ext2State {
             return None;
         }
 
-        let group = &mut self.groups[group_idx];
+        let mut group = match self.groups[group_idx] {
+            Some(g) => g,
+            None => return None,
+        };
         if group.bg_free_blocks_count == 0 {
             return None;
         }
@@ -1726,6 +1772,7 @@ impl Ext2State {
         if self.set_block_bit(group_idx, block_offset) {
             group.bg_free_blocks_count -= 1;
             self.sb.s_free_blocks_count -= 1;
+            self.groups[group_idx] = Some(group);
             return Some(block_num);
         }
 
@@ -1755,7 +1802,10 @@ impl Ext2State {
             return None;
         }
 
-        let group = &mut self.groups[group_idx];
+        let mut group = match self.groups[group_idx] {
+            Some(g) => g,
+            None => return None,
+        };
         if group.bg_free_blocks_count == 0 {
             return None;
         }
@@ -1783,6 +1833,7 @@ impl Ext2State {
                 if self.set_block_bit(group_idx, offset) {
                     group.bg_free_blocks_count -= 1;
                     self.sb.s_free_blocks_count -= 1;
+                    self.groups[group_idx] = Some(group);
                     return Some(block_num);
                 }
             }
@@ -1796,7 +1847,7 @@ impl Ext2State {
 
     /// Check if a block is allocated in a group.
     fn is_block_allocated(&mut self, group_idx: usize, block_offset: u32) -> bool {
-        let bitmap_block = self.groups[group_idx].bg_block_bitmap;
+        let bitmap_block = self.groups.get(group_idx).and_then(|g| g.as_ref()).map(|g| g.bg_block_bitmap).unwrap_or(0);
         if bitmap_block == 0 {
             return false;
         }
@@ -1822,7 +1873,10 @@ impl Ext2State {
             return Err(Error::Inval);
         }
 
-        let group = &mut self.groups[group_idx];
+        let mut group = match self.groups[group_idx] {
+            Some(g) => g,
+            None => return Err(Error::Inval),
+        };
         let group_start = self.sb.s_first_data_block + (group_idx as u32 * total_blocks);
         let block_offset = block_nr - group_start;
 
@@ -1830,6 +1884,7 @@ impl Ext2State {
         if self.clear_block_bit(group_idx, block_offset) {
             group.bg_free_blocks_count += 1;
             self.sb.s_free_blocks_count += 1;
+            self.groups[group_idx] = Some(group);
             Ok(())
         } else {
             Err(Error::Io)
@@ -1889,7 +1944,7 @@ impl Ext2State {
 
         // Start a journal transaction if journaling is enabled
         let has_journal = self.journal.is_some();
-        let tid = if has_journal {
+        let mut tid = if has_journal {
             self.journal.as_mut().and_then(|j| Some(j.start_transaction()))
         } else {
             None
@@ -1920,7 +1975,7 @@ impl Ext2State {
                         // Track modified block for journal
                         if let Some(ref mut t) = tid {
                             if let Some(ref mut journal) = self.journal {
-                                journal.add_modified_block(block_num);
+                                journal.modify_block(*t, block_num);
                             }
                         }
                         break;
@@ -1945,11 +2000,12 @@ impl Ext2State {
         inode.i_ctime = self.current_time;
 
         // Commit the journal transaction if we started one
+        // Calculate inode's block number for journal tracking (before the
+        // journal borrow, which conflicts with `self`).
+        let inode_table_block = self.get_inode_table_block(inode_nr);
         if let (Some(t), Some(ref mut journal)) = (tid, self.journal.as_mut()) {
             // Mark inode as modified for journal
-            // Calculate inode's block number for journal tracking
-            let inode_table_block = self.get_inode_table_block(inode_nr);
-            journal.add_modified_block(inode_table_block);
+            journal.modify_block(t, inode_table_block);
 
             // Commit transaction (async in real implementation)
             let _ = journal.commit(t);
@@ -1964,16 +2020,131 @@ impl Ext2State {
         let group_idx = ((inode_nr - 1) / self.sb.s_inodes_per_group) as usize;
 
         if group_idx < self.groups.len() {
-            let group = &self.groups[group_idx];
+            let group = self.groups[group_idx].as_ref();
             let inode_offset = (inode_nr - 1) % self.sb.s_inodes_per_group;
-            group.bg_inode_table + (inode_offset / inodes_per_block)
+            group.map(|g| g.bg_inode_table).unwrap_or(0) + (inode_offset / inodes_per_block)
         } else {
             0
         }
     }
-        }
 
-        bytes_written
+    /// Does the inode's data fork use an ext4 extent tree (magic 0xF3A0
+    /// stored little-endian as the first two bytes of i_block)?
+    fn is_extent_root(inode: &Inode) -> bool {
+        inode.i_block[0] & 0xFF == 0xA0 && (inode.i_block[0] >> 8) & 0xFF == 0xF3
+    }
+
+    /// Read a u8 from the 60-byte i_block array (LE byte order).
+    fn ibyte(i_block: &[u32; 15], n: usize) -> u8 {
+        ((i_block[n / 4] >> ((n % 4) * 8)) & 0xFF) as u8
+    }
+
+    /// Resolve a block index through an ext4 extent tree rooted in the
+    /// inode's i_block. Handles both leaf roots (depth 0) and index roots.
+    fn get_extent_block_root(&mut self, inode: &Inode, block_idx: u32) -> u32 {
+        let entries = u16::from_le_bytes([Self::ibyte(&inode.i_block, 2), Self::ibyte(&inode.i_block, 3)]) as usize;
+        let depth = u16::from_le_bytes([Self::ibyte(&inode.i_block, 6), Self::ibyte(&inode.i_block, 7)]) as u32;
+
+        for i in 0..entries {
+            let off = 12 + i * 12; // byte offset within the 60-byte fork
+            if off + 12 > 60 {
+                break;
+            }
+            let b = |n: usize| Self::ibyte(&inode.i_block, n);
+            if depth == 0 {
+                // Leaf entry: ee_block, ee_len, ee_start_hi, ee_start_lo.
+                let ee_block = u32::from_le_bytes([b(off), b(off + 1), b(off + 2), b(off + 3)]);
+                let ee_len = u16::from_le_bytes([b(off + 4), b(off + 5)]) as u32;
+                let hi = u16::from_le_bytes([b(off + 6), b(off + 7)]) as u32;
+                let lo = u32::from_le_bytes([b(off + 8), b(off + 9), b(off + 10), b(off + 11)]);
+                if block_idx >= ee_block && block_idx < ee_block.saturating_add(ee_len & 0x7FFF) {
+                    let start = ((hi as u64) << 32) | lo as u64;
+                    return (start + (block_idx - ee_block) as u64) as u32;
+                }
+            } else {
+                // Index entry: ee_block, ei_leaf_lo, ei_leaf_hi, unused.
+                let ee_block = u32::from_le_bytes([b(off), b(off + 1), b(off + 2), b(off + 3)]);
+                if ee_block <= block_idx {
+                    let leaf_lo = u32::from_le_bytes([b(off + 4), b(off + 5), b(off + 6), b(off + 7)]);
+                    let leaf_hi = u16::from_le_bytes([b(off + 8), b(off + 9)]) as u32;
+                    // Pick the LAST index covering block_idx.
+                    if i + 1 >= entries
+                        || u32::from_le_bytes([
+                            Self::ibyte(&inode.i_block, 12 + (i + 1) * 12),
+                            Self::ibyte(&inode.i_block, 13 + (i + 1) * 12),
+                            Self::ibyte(&inode.i_block, 14 + (i + 1) * 12),
+                            Self::ibyte(&inode.i_block, 15 + (i + 1) * 12),
+                        ]) > block_idx
+                    {
+                        let leaf = (((leaf_hi as u64) << 32) | leaf_lo as u64) as u32;
+                        return self.walk_extent_block(leaf, depth - 1, block_idx);
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    /// Walk an on-disk extent tree block (blocksize-sized; the header is at
+    /// offset 0 and entries follow; CRC tails are ignored).
+    fn walk_extent_block(&mut self, block_num: u32, depth: u32, block_idx: u32) -> u32 {
+        if block_num == 0 {
+            return 0;
+        }
+        let data = match self.buf_cache.get_or_read(block_num, self.device) {
+            Some(d) => d,
+            None => return 0,
+        };
+        if data.len() < 12 {
+            return 0;
+        }
+        let magic = u16::from_le_bytes([data[0], data[1]]);
+        if magic != 0xF3A0 {
+            return 0;
+        }
+        let entries = u16::from_le_bytes([data[2], data[3]]) as usize;
+        let depth2 = u16::from_le_bytes([data[6], data[7]]) as u32;
+
+        if depth2 == 0 {
+            for i in 0..entries {
+                let off = 12 + i * 12;
+                if off + 12 > data.len() {
+                    break;
+                }
+                let ee_block = u32::from_le_bytes([
+                    data[off], data[off + 1], data[off + 2], data[off + 3],
+                ]);
+                let ee_len = u16::from_le_bytes([data[off + 4], data[off + 5]]) as u32;
+                let hi = u16::from_le_bytes([data[off + 6], data[off + 7]]) as u32;
+                let lo = u32::from_le_bytes([
+                    data[off + 8], data[off + 9], data[off + 10], data[off + 11],
+                ]);
+                if block_idx >= ee_block && block_idx < ee_block.saturating_add(ee_len & 0x7FFF) {
+                    let start = ((hi as u64) << 32) | lo as u64;
+                    return (start + (block_idx - ee_block) as u64) as u32;
+                }
+            }
+            0
+        } else {
+            for i in (0..entries).rev() {
+                let off = 12 + i * 12;
+                if off + 12 > data.len() {
+                    break;
+                }
+                let ee_block = u32::from_le_bytes([
+                    data[off], data[off + 1], data[off + 2], data[off + 3],
+                ]);
+                if ee_block <= block_idx {
+                    let leaf_lo = u32::from_le_bytes([
+                        data[off + 4], data[off + 5], data[off + 6], data[off + 7],
+                    ]);
+                    let leaf_hi = u16::from_le_bytes([data[off + 8], data[off + 9]]) as u32;
+                    let leaf = (((leaf_hi as u64) << 32) | leaf_lo as u64) as u32;
+                    return self.walk_extent_block(leaf, depth2.min(depth) - 1, block_idx);
+                }
+            }
+            0
+        }
     }
 
     /// Get block number for a given block index in an inode
@@ -1982,7 +2153,12 @@ impl Ext2State {
     /// - 1 singly-indirect block (i_block[12])
     /// - 1 doubly-indirect block (i_block[13])
     /// - 1 trebly-indirect block (i_block[14])
-    fn get_inode_block_number(&self, inode: &Inode, block_idx: u32) -> u32 {
+    /// For ext4 filesystems the fork may instead hold an extent tree
+    /// (magic 0xF3A0), which is resolved by the extent walker.
+    fn get_inode_block_number(&mut self, inode: &Inode, block_idx: u32) -> u32 {
+        if Self::is_extent_root(inode) {
+            return self.get_extent_block_root(inode, block_idx);
+        }
         const DIRECT_BLOCKS: u32 = 12;
         const POINTERS_PER_BLOCK: u32 = 1024; // block_size / 4 bytes per pointer
 
@@ -2047,7 +2223,7 @@ impl Ext2State {
     }
 
     /// Read a pointer from an indirect block
-    fn get_indirect_block_pointer(&self, block_num: u32, index: u32) -> u32 {
+    fn get_indirect_block_pointer(&mut self, block_num: u32, index: u32) -> u32 {
         if block_num == 0 || index >= 1024 {
             return 0;
         }
@@ -2147,6 +2323,14 @@ impl Ext2State {
     fn get_or_alloc_inode_block(&mut self, inode: &mut Inode, inode_nr: u32, block_idx: u32) -> u32 {
         const DIRECT_BLOCKS: u32 = 12;
         const POINTERS_PER_BLOCK: u32 = 1024;
+
+        // Extent-format files (ext4) resolve through the extent tree:
+        // overwriting existing blocks works, but growing the tree would
+        // require the ext4 block allocator, so out-of-range writes fail
+        // (returning 0) rather than corrupting the fork.
+        if Self::is_extent_root(inode) {
+            return self.get_extent_block_root(inode, block_idx);
+        }
 
         // Direct block
         if block_idx < DIRECT_BLOCKS {
@@ -2411,9 +2595,9 @@ impl Ext2State {
                         }
                         
                         return Ok(());
-                    } else if entry_rec_len >= rec_len + 8 + entry_name_len as usize {
+                    } else if entry_rec_len as usize >= rec_len as usize + 8 + entry_name_len as usize {
                         // Can split this entry
-                        let new_rec_len = entry_rec_len - rec_len - 8 - (entry_name_len as usize);
+                        let new_rec_len = (entry_rec_len as usize - rec_len as usize - 8 - entry_name_len as usize) as u16;
                         if new_rec_len >= 8 {
                             // Update current entry length
                             block_data[block_offset + 4..block_offset + 6]
@@ -2439,7 +2623,16 @@ impl Ext2State {
                         }
                     }
                 }
-                offset += entry_rec_len as usize;
+                // Entry not reusable or not splittable: skip past it.
+                if block_offset + 8 <= self.block_size {
+                    let rec = u16::from_le_bytes([
+                        block_data[block_offset + 4],
+                        block_data[block_offset + 5],
+                    ]);
+                    offset += (rec as usize).max(8); // rec_len 0 means corruption
+                } else {
+                    break; // truncated tail entry
+                }
             } else {
                 break;
             }
@@ -2540,7 +2733,16 @@ impl Ext2State {
                         return Ok(());
                     }
                 }
-                offset += entry_rec_len as usize;
+                // Entry not reusable or not splittable: skip past it.
+                if block_offset + 8 <= self.block_size {
+                    let rec = u16::from_le_bytes([
+                        block_data[block_offset + 4],
+                        block_data[block_offset + 5],
+                    ]);
+                    offset += (rec as usize).max(8); // rec_len 0 means corruption
+                } else {
+                    break; // truncated tail entry
+                }
             } else {
                 break;
             }
@@ -2691,7 +2893,7 @@ impl Ext2State {
     }
 }
 
-static STATE: spin::Mutex<Ext2State> = spin::Mutex::new(Ext2State::new());
+static STATE: spin::Lazy<spin::Mutex<Ext2State>> = spin::Lazy::new(|| spin::Mutex::new(Ext2State::new()));
 
 // ─── Server Entry Point ────────────────────────────────────────────────────
 
@@ -2948,8 +3150,9 @@ fn handle_bread(msg: &RawMessage) -> RawMessage {
     let req_num = msg.get_u32(8);
     
     let mut state = STATE.lock();
-    
-    if let Some(data) = state.buf_cache.get_or_read(block, state.device) {
+    let device = state.device;
+
+    if let Some(data) = state.buf_cache.get_or_read(block, device) {
         reply.set_u32(4, 0);
         reply.set_u32(8, req_num);
         reply.write_bytes(12, data);
@@ -3005,8 +3208,9 @@ fn handle_getnode(msg: &RawMessage) -> RawMessage {
     let raw = inode_to_bytes(&inode);
     
     // Track open inode
-    if state.open_inodes_len < 256 {
-        state.open_inodes[state.open_inodes_len] = (inode_nr, 1);
+    let open_len = state.open_inodes_len;
+    if open_len < 256 {
+        state.open_inodes[open_len] = (inode_nr, 1);
         state.open_inodes_len += 1;
     }
     
@@ -3228,7 +3432,7 @@ fn handle_read(msg: &RawMessage) -> RawMessage {
     };
     
     let mut buf = [0u8; 4096];
-    let bytes_read = state.read_inode_data(&inode_data, off, &mut buf);
+    let mut bytes_read = state.read_inode_data(&inode_data, off, &mut buf);
     bytes_read = bytes_read.min(len as usize);
     
     reply.set_u32(4, bytes_read as u32);
@@ -3454,7 +3658,7 @@ fn handle_mkdir(msg: &RawMessage) -> RawMessage {
     };
     
     // Allocate inode for new directory
-    let inode_nr = match state.alloc_inode(group_idx, (mode | EXT2_S_IFDIR) as u16) {
+    let inode_nr = match state.alloc_inode(group_idx, (mode as u16) | EXT2_S_IFDIR) {
         Some(n) => n,
         None => {
             reply.set_u32(4, Error::NoSpc.errno() as u32);
@@ -3462,55 +3666,61 @@ fn handle_mkdir(msg: &RawMessage) -> RawMessage {
         }
     };
     
-    // Initialize directory inode
-    if let Some(mut inode) = state.inode_cache.get_mut(inode_nr) {
-        inode.i_links_count = 2; // . and ..
-        inode.i_size = state.block_size as u32;
-        inode.i_blocks = (state.block_size / 512) as u32;
-        
-        // Allocate first data block
-        if let Some(block_num) = state.alloc_block(group_idx) {
-            inode.i_block[0] = block_num;
+    // Initialize directory inode (copy out of the cache so the state can be
+    // used freely below; write back at the end).
+    let block_size = state.block_size;
+    let device = state.device;
+    let mut inode = match state.inode_cache.get(inode_nr) {
+        Some(i) => *i,
+        None => return reply,
+    };
+    inode.i_links_count = 2; // . and ..
+    inode.i_size = block_size as u32;
+    inode.i_blocks = (block_size / 512) as u32;
+
+    // Allocate first data block
+    if let Some(block_num) = state.alloc_block(group_idx) {
+        inode.i_block[0] = block_num;
+
+        // Write . and .. entries
+        if let Some(block_data) = state.buf_cache.get_or_read_mut(block_num, device) {
+            let dot_rec_len = 12u16;
+            let dotdot_rec_len = (block_size - 12) as u16;
             
-            // Write . and .. entries
-            if let Some(block_data) = state.buf_cache.get_or_read_mut(block_num, state.device) {
-                let dot_rec_len = 12u16;
-                let dotdot_rec_len = (state.block_size - 12) as u16;
-                
-                // . entry
-                block_data[0..4].copy_from_slice(&inode_nr.to_le_bytes());
-                block_data[4..6].copy_from_slice(&dot_rec_len.to_le_bytes());
-                block_data[6..8].copy_from_slice(&1u16.to_le_bytes()); // name_len
-                block_data[8] = EXT2_FT_DIR;
-                block_data[9] = b'.';
-                block_data[10] = 0;
-                
-                // .. entry
-                block_data[12..16].copy_from_slice(&dir_inode.to_le_bytes());
-                block_data[16..18].copy_from_slice(&dotdot_rec_len.to_le_bytes());
-                block_data[18..20].copy_from_slice(&2u16.to_le_bytes()); // name_len
-                block_data[20] = EXT2_FT_DIR;
-                block_data[21] = b'.';
-                block_data[22] = b'.';
-                
-                // Mark dirty
-                for entry in &mut state.buf_cache.entries {
-                    if entry.valid && entry.block_num == block_num {
-                        entry.dirty = true;
-                        break;
-                    }
+            // . entry
+            block_data[0..4].copy_from_slice(&inode_nr.to_le_bytes());
+            block_data[4..6].copy_from_slice(&dot_rec_len.to_le_bytes());
+            block_data[6..8].copy_from_slice(&1u16.to_le_bytes()); // name_len
+            block_data[8] = EXT2_FT_DIR;
+            block_data[9] = b'.';
+            block_data[10] = 0;
+            
+            // .. entry
+            block_data[12..16].copy_from_slice(&dir_inode.to_le_bytes());
+            block_data[16..18].copy_from_slice(&dotdot_rec_len.to_le_bytes());
+            block_data[18..20].copy_from_slice(&2u16.to_le_bytes()); // name_len
+            block_data[20] = EXT2_FT_DIR;
+            block_data[21] = b'.';
+            block_data[22] = b'.';
+            
+            // Mark dirty
+            for entry in &mut state.buf_cache.entries {
+                if entry.valid && entry.block_num == block_num {
+                    entry.dirty = true;
+                    break;
                 }
             }
-            
-            let _ = state.write_inode(inode_nr, &inode);
         }
+        
+        let _ = state.write_inode(inode_nr, &inode);
     }
     
     // Add directory entry in parent
     match state.add_dir_entry(dir_inode, name, inode_nr, EXT2_FT_DIR) {
         Ok(()) => {
             // Update parent link count
-            if let Some(mut parent_inode) = state.inode_cache.get_mut(dir_inode) {
+            if let Some(p) = state.inode_cache.get(dir_inode) {
+                let mut parent_inode = *p;
                 parent_inode.i_links_count += 1;
                 let _ = state.write_inode(dir_inode, &parent_inode);
             }
@@ -3629,7 +3839,8 @@ fn handle_rmdir(msg: &RawMessage) -> RawMessage {
     match state.remove_dir_entry(dir_inode, name) {
         Ok(()) => {
             // Update parent link count
-            if let Some(mut parent_inode) = state.inode_cache.get_mut(dir_inode) {
+            if let Some(p) = state.inode_cache.get(dir_inode) {
+                let mut parent_inode = *p;
                 parent_inode.i_links_count -= 1;
                 let _ = state.write_inode(dir_inode, &parent_inode);
             }
@@ -3651,14 +3862,15 @@ fn handle_rename(msg: &RawMessage) -> RawMessage {
     let new_dir = msg.get_u32(12);
     let new_name_len = msg.get_u32(16).min(255) as usize;
     
-    let mut name_buf = [0u8; 512];
-    msg.read_bytes(20, &mut name_buf[..old_name_len]);
-    let old_name = core::str::from_utf8(&name_buf[..old_name_len])
+    let mut old_buf = [0u8; 255];
+    msg.read_bytes(20, &mut old_buf[..old_name_len]);
+    let old_name = core::str::from_utf8(&old_buf[..old_name_len])
         .unwrap_or("")
         .trim_end_matches('\0');
-    
-    msg.read_bytes(20 + old_name_len, &mut name_buf[..new_name_len]);
-    let new_name = core::str::from_utf8(&name_buf[..new_name_len])
+
+    let mut new_buf = [0u8; 255];
+    msg.read_bytes(20 + old_name_len, &mut new_buf[..new_name_len]);
+    let new_name = core::str::from_utf8(&new_buf[..new_name_len])
         .unwrap_or("")
         .trim_end_matches('\0');
     
@@ -3763,9 +3975,9 @@ fn handle_link(msg: &RawMessage) -> RawMessage {
     match state.add_dir_entry(dir_inode, name, inode, file_type) {
         Ok(()) => {
             // Increment link count
-            let mut inode = source_inode;
-            inode.i_links_count += 1;
-            let _ = state.write_inode(inode, &inode);
+            let mut updated = source_inode;
+            updated.i_links_count += 1;
+            let _ = state.write_inode(inode, &updated);
             
             reply.set_u32(4, 0);
         }
@@ -3821,8 +4033,13 @@ fn handle_symlink(msg: &RawMessage) -> RawMessage {
         }
     };
     
-    // Initialize symlink inode
-    if let Some(mut inode) = state.inode_cache.get_mut(inode_nr) {
+    // Initialize symlink inode (copy out of the cache so the state can be
+    // used freely below; write back at the end).
+    let mut inode = match state.inode_cache.get(inode_nr) {
+        Some(i) => *i,
+        None => return reply,
+    };
+    {
         inode.i_size = target.len() as u32;
         
         // If target fits in inode block array, store inline
@@ -3835,21 +4052,23 @@ fn handle_symlink(msg: &RawMessage) -> RawMessage {
             }
         } else {
             // Write to data blocks
+            let block_size = state.block_size;
+            let device = state.device;
             let mut offset = 0u64;
             let bytes = target.as_bytes();
             while offset < bytes.len() as u64 {
-                let block_idx = offset / state.block_size as u64;
+                let block_idx = offset / block_size as u64;
                 let block_num = state.get_or_alloc_inode_block(&mut inode, inode_nr, block_idx as u32);
                 if block_num == 0 {
                     break;
                 }
-                
-                if let Some(block_data) = state.buf_cache.get_or_read_mut(block_num, state.device) {
-                    let start = (offset % state.block_size as u64) as usize;
+
+                if let Some(block_data) = state.buf_cache.get_or_read_mut(block_num, device) {
+                    let start = (offset % block_size as u64) as usize;
                     let remaining = bytes.len() - offset as usize;
-                    let to_copy = (state.block_size - start).min(remaining);
+                    let to_copy = (block_size - start).min(remaining);
                     block_data[start..start + to_copy].copy_from_slice(&bytes[offset as usize..offset as usize + to_copy]);
-                    
+
                     for entry in &mut state.buf_cache.entries {
                         if entry.valid && entry.block_num == block_num {
                             entry.dirty = true;
@@ -3857,7 +4076,7 @@ fn handle_symlink(msg: &RawMessage) -> RawMessage {
                         }
                     }
                 }
-                offset += state.block_size as u64 - start as u64;
+                offset += block_size as u64 - (offset % block_size as u64);
             }
         }
         
@@ -3920,7 +4139,8 @@ fn handle_readlink(msg: &RawMessage) -> RawMessage {
             }
             
             let block_size = state.block_size;
-            if let Some(block_data) = state.buf_cache.get_or_read(block_num, state.device) {
+            let device = state.device;
+            if let Some(block_data) = state.buf_cache.get_or_read(block_num, device) {
                 let start = (offset % block_size as u64) as usize;
                 let remaining = actual_len - buf_pos;
                 let in_block = (block_size - start).min(remaining);

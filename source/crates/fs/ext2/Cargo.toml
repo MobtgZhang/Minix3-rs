@@ -9,6 +9,7 @@ name = "ext2"
 path = "src/main.rs"
 
 [dependencies]
+linked_list_allocator = { workspace = true }
 common = { workspace = true }
 libsys = { workspace = true }
 servers-common = { workspace = true }
