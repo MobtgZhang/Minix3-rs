@@ -10,11 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 isobemak = { workspace = true }
-gpt = { workspace = true }
 fatfs = { workspace = true }
-common = { workspace = true }
-ipc = { workspace = true }
-log = "0.4"
 
 [lints.rust]
 unused_variables = "allow"

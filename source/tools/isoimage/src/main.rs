@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 
 use isobemak::{build_iso, BootInfo, IsoImage, IsoImageFile, UefiBootInfo};
 
-mod esp;
 mod gpt_disk;
 
 fn main() {
@@ -72,16 +71,28 @@ fn build_iso_image(arch: &str, system: &Path, out: &Path) {
         _ => "BOOTX64.EFI",
     };
 
+    let boot_src = system.join("EFI/BOOT").join(efi_name);
+    let kernel_src = system.join("EFI/MINIX/kernel.elf");
+    let uefi = if boot_src.exists() {
+        Some(UefiBootInfo {
+            boot_image: boot_src,
+            kernel_image: kernel_src,
+            destination_in_iso: format!("EFI/BOOT/{}", efi_name),
+            additional_efi_boot_files: vec![],
+            grub_cfg_content: None,
+        })
+    } else {
+        None
+    };
+
     let image = IsoImage {
+        volume_id: Some("MINIX3RUST".to_string()),
         files,
         boot_info: BootInfo {
             bios_boot: None,
-            uefi_boot: Some(UefiBootInfo {
-                efi_image_path: format!("/EFI/BOOT/{}", efi_name),
-                additional_efi_files: vec![],
-            }),
+            uefi_boot: uefi,
         },
-        ..Default::default()
+        layout_profile: Default::default(),
     };
 
     let iso_path = out.join("image.iso");
@@ -103,7 +114,7 @@ fn collect_files(base: &Path, prefix: &str, out: &mut Vec<IsoImageFile>) {
             collect_files(&p, &rel, out);
         } else {
             out.push(IsoImageFile {
-                source: p.to_string_lossy().to_string(),
+                source: p,
                 destination: rel,
             });
         }
