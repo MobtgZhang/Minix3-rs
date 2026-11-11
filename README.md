@@ -4,6 +4,13 @@ A complete Rust reimplementation of the [Minix 3][minix3] microkernel
 operating system, targeting five architectures (i386, x86_64, aarch64,
 riscv64, loongarch64) and booting exclusively through UEFI.
 
+<table>
+  <tr>
+    <td><img src="assets/image1.png" alt="Image 1" width="100%"></td>
+    <td><img src="assets/image2.png" alt="Image 2" width="100%"></td>
+  </tr>
+</table>
+
 [minix3]: https://www.minix3.org/
 
 ## Quick start
