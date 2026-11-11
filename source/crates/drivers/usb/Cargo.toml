@@ -12,6 +12,8 @@ path = "src/main.rs"
 common = { workspace = true }
 libsys = { workspace = true }
 servers-common = { workspace = true }
+spin = { workspace = true }
+linked_list_allocator = { workspace = true }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

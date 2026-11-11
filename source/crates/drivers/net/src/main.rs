@@ -14,7 +14,14 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -293,6 +300,30 @@ unsafe fn outl(port: u16, value: u32) {
     );
 }
 
+/// Read a 16-bit value from an I/O port.
+#[inline(always)]
+unsafe fn inw(port: u16) -> u16 {
+    let value: u16;
+    core::arch::asm!(
+        "inw %dx, %ax",
+        out("ax") value,
+        in("dx") port,
+        options(att_syntax, nomem, nostack, preserves_flags)
+    );
+    value
+}
+
+/// Write a 16-bit value to an I/O port.
+#[inline(always)]
+unsafe fn outw(port: u16, value: u16) {
+    core::arch::asm!(
+        "outw %ax, %dx",
+        in("dx") port,
+        in("ax") value,
+        options(att_syntax, nomem, nostack, preserves_flags)
+    );
+}
+
 /// Read a 32-bit value from PCI config space.
 fn pci_read_config(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
     let addr = (bus as u32) << 16
@@ -367,7 +398,8 @@ fn e1000_eeprom_read_io(io_base: u16, offset: u8) -> Option<u16> {
     }
     
     // Write address to EEPROM
-    let addr = (offset << 2) | 0x01; // READ opcode (0x01) + address
+    // Register values are u32; extend the u8 offset instead of truncating.
+    let addr: u32 = (offset as u32) << 2 | 0x01; // READ opcode (0x01) + address
     e1000_write_io(io_base, E1000_EECD, addr | 0x20); // Assert CS and SK
     
     // Clock out the address (6 bits = 3 clock cycles)
@@ -419,7 +451,7 @@ fn e1000_eeprom_read_simple(io_base: u16, offset: u8) -> Option<u16> {
     let cmd = 0x03;
     
     // Shift out 6 address bits
-    let mut value = ((cmd as u16) << (8 + 6)) | ((offset as u16) << 8);
+    let value = ((cmd as u16) << (8 + 6)) | ((offset as u16) << 8);
     
     // Write the command and address
     e1000_write_io(io_base, E1000_EECD, 0x25); // CS=1, SK=0, DI=1
@@ -722,7 +754,7 @@ fn rtl8139_init(io_base: u16) -> Option<[u8; 6]> {
           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     
     // Configure RX buffer
-    let rx_buf_addr = RTL_RX_BUFFER.as_ptr() as u32;
+    let rx_buf_addr = unsafe { RTL_RX_BUFFER.as_ptr() as u32 };
     unsafe {
         // Write RX buffer address
         outb(io_base + RTL8139_COMMAND, RTL8139_CMD_RX_RESET);
@@ -752,8 +784,8 @@ fn rtl8139_init(io_base: u16) -> Option<[u8; 6]> {
     
     // Enable interrupts
     unsafe {
-        outw(io_base + RTL8139_INTERRUPT_MASK, 
-              RTL8139_INT_TX_OK | RTL8139_INT_RX_OK | RTL8139_INT_TX_ERROR | RTL8139_INT_RX_ERROR);
+        outw(io_base + RTL8139_INTERRUPT_MASK,
+              (RTL8139_INT_TX_OK | RTL8139_INT_RX_OK | RTL8139_INT_TX_ERROR | RTL8139_INT_RX_ERROR) as u16);
     }
     
     info!("net: RTL8139 initialized successfully");
@@ -785,7 +817,7 @@ fn rtl8139_receive(buf: &mut [u8], io_base: u16) -> Option<usize> {
             return None;
         }
         
-        if len > buf.len() || len > 1500 {
+        if usize::from(len) > buf.len() || len > 1500 {
             RTL_RX_HEAD = (RTL_RX_HEAD + 4 + 1) % RTL8139_RX_BUF_SIZE;
             return None;
         }
@@ -866,8 +898,9 @@ const RTL8139_ISR: u16 = 0x3E;
 /// Parse RTL8139 interrupt status
 fn rtl8139_handle_interrupt(io_base: u16) {
     unsafe {
-        // Read interrupt status
-        let status = inb(io_base + RTL8139_INTERRUPT_STATUS);
+        // Read interrupt status as u16 so all 16-bit ISR bits (e.g. PCS_LINK)
+        // can be tested directly against the u16 mask constants.
+        let status = inw(io_base + RTL8139_INTERRUPT_STATUS);
         
         if status == 0 {
             return;
@@ -914,17 +947,17 @@ fn rtl8139_handle_interrupt(io_base: u16) {
             info!("net: RTL8139 link change: {}", if link_ok { "up" } else { "down" });
         }
         
-        // Clear interrupts by writing to status register
-        outb(io_base + RTL8139_INTERRUPT_STATUS, status);
+        // Clear interrupts by writing to status register (writing set bits clears them)
+        outw(io_base + RTL8139_INTERRUPT_STATUS, status);
     }
 }
 
 /// Enable RTL8139 interrupts
 fn rtl8139_enable_interrupts(io_base: u16) {
     unsafe {
-        let mask = RTL8139_INT_TX_OK | RTL8139_INT_RX_OK 
+        let mask: u16 = (RTL8139_INT_TX_OK | RTL8139_INT_RX_OK
                  | RTL8139_INT_TX_ERROR | RTL8139_INT_RX_ERROR
-                 | RTL8139_INT_OVERFLOW | RTL8139_INT_PCS_LINK;
+                 | RTL8139_INT_OVERFLOW | RTL8139_INT_PCS_LINK) as u16;
         outw(io_base + RTL8139_INTERRUPT_MASK, mask);
     }
 }
@@ -1378,7 +1411,7 @@ fn virtio_net_receive(buf: &mut [u8]) -> Option<usize> {
                     // Notify device
                     virtqueue_notify(base, VIRTIO_NET_Q_RX);
                     
-                    unsafe { VIRTIO_NET_RX_VQ = Some(rx_vq); }
+                    VIRTIO_NET_RX_VQ = Some(rx_vq);
                     return Some(len as usize);
                 }
             }
@@ -1447,7 +1480,7 @@ fn virtio_net_handle_interrupt() {
         // RX available buffers were used
         let mut packet_buf = [0u8; 2048];
         while let Some(len) = virtio_net_receive(&mut packet_buf) {
-            RX_BYTES += len as u64;
+            unsafe { RX_BYTES += len as u64; }
             info!("net: virtio-net RX {} bytes", len);
         }
     }

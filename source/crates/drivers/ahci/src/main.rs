@@ -22,7 +22,26 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) }
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
     }
 }
 
@@ -75,6 +94,22 @@ struct DeviceInfo {
     revision: [u8; 8],
 }
 
+impl DeviceInfo {
+    /// Constant constructor used for the static device array.
+    const fn new() -> Self {
+        Self {
+            port_type: 0,
+            signature: 0,
+            present: false,
+            lba_sectors: 0,
+            sector_size: 512,
+            model: [0; 40],
+            serial: [0; 20],
+            revision: [0; 8],
+        }
+    }
+}
+
 impl Default for DeviceInfo {
     fn default() -> Self {
         Self {
@@ -91,7 +126,7 @@ impl Default for DeviceInfo {
 }
 
 /// Global device info array
-static mut DEVICES: [DeviceInfo; MAX_PORTS] = [DeviceInfo::default(); MAX_PORTS];
+static mut DEVICES: [DeviceInfo; MAX_PORTS] = [const { DeviceInfo::new() }; MAX_PORTS];
 
 /// Initialize AHCI controller
 fn ahci_init() {
@@ -99,7 +134,7 @@ fn ahci_init() {
     
     unsafe {
         // Try to detect AHCI controller
-        if let Some(ref mut controller) = AHCI_CONTROLLER.lock() {
+        if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
             if controller.init() {
                 info!("ahci: controller initialized successfully");
                 
@@ -194,7 +229,7 @@ fn parse_identity(port_idx: usize, identity: &[u16; 256]) {
 /// Read sectors from device
 fn ahci_read(port_idx: usize, lba: u64, count: u32, buffer: usize) -> Result<u32, Error> {
     if port_idx >= MAX_PORTS {
-        return Err(Error::BadAddr);
+        return Err(Error::Inval);
     }
     
     if !unsafe { DEVICES[port_idx].present } {
@@ -212,13 +247,13 @@ fn ahci_read(port_idx: usize, lba: u64, count: u32, buffer: usize) -> Result<u32
         let sectors_to_read = ((remaining / sector_size) as u32).min(128); // Max 128 sectors per command
         
         unsafe {
-            if let Some(ref mut controller) = AHCI_CONTROLLER.lock() {
+            if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
                 if let Some(port) = controller.port(port_idx) {
                     let result = port.read_sectors(current_lba, sectors_to_read, buf_ptr);
                     if result < 0 {
                         return Err(Error::Io);
                     }
-                    remaining -= result;
+                    remaining -= result as usize;
                     current_lba += sectors_to_read as u64;
                 } else {
                     return Err(Error::NoEnt);
@@ -235,7 +270,7 @@ fn ahci_read(port_idx: usize, lba: u64, count: u32, buffer: usize) -> Result<u32
 /// Write sectors to device
 fn ahci_write(port_idx: usize, lba: u64, count: u32, buffer: usize) -> Result<u32, Error> {
     if port_idx >= MAX_PORTS {
-        return Err(Error::BadAddr);
+        return Err(Error::Inval);
     }
     
     if !unsafe { DEVICES[port_idx].present } {
@@ -253,13 +288,13 @@ fn ahci_write(port_idx: usize, lba: u64, count: u32, buffer: usize) -> Result<u3
         let sectors_to_write = ((remaining / sector_size) as u32).min(128);
         
         unsafe {
-            if let Some(ref mut controller) = AHCI_CONTROLLER.lock() {
+            if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
                 if let Some(port) = controller.port(port_idx) {
                     let result = port.write_sectors(current_lba, sectors_to_write, buf_ptr);
                     if result < 0 {
                         return Err(Error::Io);
                     }
-                    remaining -= result;
+                    remaining -= result as usize;
                     current_lba += sectors_to_write as u64;
                 } else {
                     return Err(Error::NoEnt);
@@ -338,7 +373,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             }
             
             unsafe {
-                if let Some(ref mut controller) = AHCI_CONTROLLER.lock() {
+                if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
                     if let Some(port) = controller.port(port_idx) {
                         let identity_buf = buffer as *mut u16;
                         let identity = core::slice::from_raw_parts_mut(identity_buf, 256);
@@ -370,7 +405,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             }
             
             unsafe {
-                if let Some(ref mut controller) = AHCI_CONTROLLER.lock() {
+                if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
                     if let Some(port) = controller.port(port_idx) {
                         if port.flush_cache() {
                             reply.set_m_type(AHCI_FLUSH);
@@ -412,7 +447,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         
         AHCI_RESET => {
             unsafe {
-                if let Some(ref mut controller) = AHCI_CONTROLLER.lock() {
+                if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
                     if controller.reset() {
                         reply.set_m_type(AHCI_RESET);
                         reply.set_u32(4, 0);
@@ -437,7 +472,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             }
             
             unsafe {
-                if let Some(ref mut controller) = AHCI_CONTROLLER.lock() {
+                if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
                     if let Some(port) = controller.port(port_idx) {
                         if port.configure() {
                             reply.set_m_type(AHCI_PORT_INIT);

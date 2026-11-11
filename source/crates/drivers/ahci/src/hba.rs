@@ -4,6 +4,8 @@
 //! according to the AHCI 1.0 specification.
 
 use spin::Mutex;
+use common::info;
+
 use crate::port::{AhciPort, PortType};
 
 /// AHCI register offsets
@@ -131,7 +133,7 @@ impl HbaCmdHeader {
 
 /// Physical Region Descriptor (PRD)
 #[repr(C)]
-struct HbaPrd {
+pub struct HbaPrd {
     /// Base address
     dba: u64,
     /// Reserved
@@ -177,7 +179,7 @@ impl AhciController {
             base_address,
             regs: unsafe { &*(base_address as *const HbaRegs) },
             num_ports: 0,
-            ports: [None; 32],
+            ports: [const { None }; 32],
             initialized: false,
             supports_64bit: false,
         })
@@ -325,7 +327,7 @@ const PCI_CONFIG_REVISION: u8 = 0x08;
 const PCI_CONFIG_BAR5: u8 = 0x24;
 
 /// Find and initialize AHCI controller via PCI
-pub fn find_and_init_ahci() -> Option<&'static mut AhciController> {
+pub fn find_and_init_ahci() {
     let mut controller = None;
     
     // PCI I/O ports
@@ -375,10 +377,11 @@ pub fn find_and_init_ahci() -> Option<&'static mut AhciController> {
         }
     }
     
-    controller.map(|c| {
+    // Store the controller in the global slot; callers retrieve it from
+    // AHCI_CONTROLLER (a reference into the guard cannot escape).
+    if let Some(c) = controller {
         AHCI_CONTROLLER.lock().replace(c);
-        AHCI_CONTROLLER.lock().as_mut().unwrap()
-    })
+    }
 }
 
 /// Read PCI configuration space

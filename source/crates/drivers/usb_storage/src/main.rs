@@ -17,7 +17,14 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -57,9 +64,9 @@ struct UsbStorState {
 }
 
 impl UsbStorState {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            devices: [None; MAX_USB_STOR_DEVICES],
+            devices: [const { None }; MAX_USB_STOR_DEVICES],
             device_count: 0,
             initialized: false,
         }
@@ -182,7 +189,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                 } else {
                     reply.set_m_type(USB_STOR_OP_READ);
                     reply.set_u32(4, 0xFFFFFFFF);
-                    reply.set_u32(8, Error::NoEnt.errno());
+                    reply.set_u32(8, Error::NoEnt.errno() as u32);
                 }
             }
         }
@@ -216,7 +223,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                 } else {
                     reply.set_m_type(USB_STOR_OP_WRITE);
                     reply.set_u32(4, 0xFFFFFFFF);
-                    reply.set_u32(8, Error::NoEnt.errno());
+                    reply.set_u32(8, Error::NoEnt.errno() as u32);
                 }
             }
         }
@@ -244,7 +251,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                     }
                 } else {
                     reply.set_m_type(USB_STOR_OP_SYNC);
-                    reply.set_u32(4, Error::NoEnt.errno());
+                    reply.set_u32(4, Error::NoEnt.errno() as u32);
                 }
             }
         }
@@ -296,7 +303,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                     }
                 } else {
                     reply.set_m_type(USB_STOR_OP_EJECT);
-                    reply.set_u32(4, Error::NoEnt.errno());
+                    reply.set_u32(4, Error::NoEnt.errno() as u32);
                 }
             }
         }

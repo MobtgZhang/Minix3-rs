@@ -2,7 +2,7 @@
 //!
 //! This module implements the MMC/SD card abstraction.
 
-use crate::card::CardType;
+use crate::CardType;
 use crate::host::MmcHost;
 use crate::mmc_cmd::{Cid, Csd, Ocr, R1Status, SdCmd, MmcCmd};
 use common::error::Error;
@@ -103,7 +103,7 @@ impl MmcCard {
                         host.get_cid(&mut self.cid);
                         
                         // Get RCA
-                        host.send_command(SdCmd::SendRelAddr as u32, 0, 0).ok()?;
+                        host.send_command(MmcCmd::SetRelAddr as u32, 0, 0).ok()?;
                         self.rca = (host.get_response() >> 16) as u16;
                         
                         // Select card
@@ -220,7 +220,7 @@ impl MmcCard {
             lba * (self.block_size as u64)
         };
         
-        host.send_command(cmd, arg, 0)?;
+        host.send_command(cmd, arg as u32, 0)?;
         
         // In real implementation, would receive data via host
         let bytes_read = blocks as usize * self.block_size as usize;
@@ -246,7 +246,7 @@ impl MmcCard {
             lba * (self.block_size as u64)
         };
         
-        host.send_command(cmd, arg, 0)?;
+        host.send_command(cmd, arg as u32, 0)?;
         
         let bytes_written = blocks as usize * self.block_size as usize;
         Ok(bytes_written.min(buf.len()))
@@ -264,7 +264,7 @@ impl MmcCard {
             start * (self.block_size as u64)
         };
         
-        host.send_command(MmcCmd::EraseBlockStart as u32, arg, 0)?;
+        host.send_command(MmcCmd::EraseBlockStart as u32, arg as u32, 0)?;
         
         let arg = if self.card_type == CardType::Sdhc || self.card_type == CardType::Sdxc {
             end
@@ -272,7 +272,7 @@ impl MmcCard {
             end * (self.block_size as u64)
         };
         
-        host.send_command(MmcCmd::EraseBlockEnd as u32, arg, 0)?;
+        host.send_command(MmcCmd::EraseBlockEnd as u32, arg as u32, 0)?;
         
         host.send_command(MmcCmd::Erase as u32, 0, 0)?;
         

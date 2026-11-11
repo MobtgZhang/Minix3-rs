@@ -139,14 +139,17 @@ impl ScsiDevice {
         cmd[3] = 0; // EVPD = 0
         cmd[4] = buf.len() as u8;
         
-        // In real implementation, would send command to host adapter
-        // For now, just return the device info
-        let info = format!("{:.8} {:.16}", 
-            core::str::from_utf8(&self.vendor).unwrap_or("?"),
-            core::str::from_utf8(&self.product).unwrap_or("?"));
-        
-        let len = info.len().min(buf.len());
-        buf[..len].copy_from_slice(info.as_bytes());
+        // No allocator in drivers: copy vendor/product fields directly.
+        let mut len = 0usize;
+        for chunk in [&self.vendor, &[b' '][..], &self.product] {
+            let n = chunk.iter().position(|&b| b == 0).unwrap_or(chunk.len());
+            let n = n.min(buf.len().saturating_sub(len));
+            buf[len..len + n].copy_from_slice(&chunk[..n]);
+            len += n;
+            if len >= buf.len() {
+                break;
+            }
+        }
         
         Ok(len)
     }

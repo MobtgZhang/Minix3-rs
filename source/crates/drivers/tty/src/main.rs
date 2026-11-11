@@ -11,7 +11,14 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -27,6 +34,9 @@ const TTY_READ: u32 = 0x0003;
 const TTY_WRITE: u32 = 0x0004;
 const TTY_IOCTL: u32 = 0x0005;
 const TTY_SELECT: u32 = 0x0006;
+/// Keyboard byte delivery from the input driver (see input driver's
+/// `notify_tty`): u32(4) = byte count, data[8..] = raw bytes.
+const KBD_PUSH: u32 = 0x0008;
 
 // Line discipline flags (termios-like)
 const ICANON: u32 = 0x0001;  // Canonical input (line buffering)
@@ -201,6 +211,35 @@ fn send_signal(sig: u32) {
     let _ = libsys::ipc::send(common::Endpoint::new(common::consts::SYSTEM_ENDPOINT), &msg);
 }
 
+/// Video driver endpoint (GPU text console mirror).
+const VIDEO_ENDPOINT: Endpoint = Endpoint::new(0x38);
+/// VIDEO_CONSOLE_WRITE message type (see video driver).
+const VIDEO_CONSOLE_WRITE: u32 = 0x0007;
+
+/// Mirror console output bytes to the video driver's GPU text console.
+/// Best-effort: failures (video not up, no GPU) are silently ignored.
+fn mirror_console(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut m = RawMessage::zeroed();
+    m.set_m_type(VIDEO_CONSOLE_WRITE);
+    // Payload area: data[8..MSG_SIZE].
+    let n = bytes.len().min(common::consts::MSG_SIZE - 8);
+    m.set_u32(4, n as u32);
+    m.data[8..8 + n].copy_from_slice(&bytes[..n]);
+    let _ = libsys::ipc::sendrec(VIDEO_ENDPOINT, &mut m);
+}
+
+/// Write console bytes to serial + kernel console + video mirror.
+fn console_emit(bytes: &[u8]) {
+    for &b in bytes {
+        arch::console_putc(b);
+        unsafe { serial_putc(b); }
+    }
+    mirror_console(bytes);
+}
+
 /// Echo a character to the output.
 fn echo_char(ch: u8) {
     unsafe {
@@ -208,29 +247,17 @@ fn echo_char(ch: u8) {
             // Handle special characters
             if ch == 0x08 && (LINE.flags & ECHOE) != 0 {
                 // Backspace: echo BS, SPACE, BS
-                arch::console_putc(0x08);
-                arch::console_putc(b' ');
-                arch::console_putc(0x08);
-                serial_putc(0x08);
-                serial_putc(b' ');
-                serial_putc(0x08);
+                console_emit(&[0x08, b' ', 0x08]);
             } else if ch == 0x7F {
                 // DEL character - treat as backspace
                 if LINE.flags & ECHOE != 0 {
-                    arch::console_putc(0x08);
-                    arch::console_putc(b' ');
-                    arch::console_putc(0x08);
-                    serial_putc(0x08);
-                    serial_putc(b' ');
-                    serial_putc(0x08);
+                    console_emit(&[0x08, b' ', 0x08]);
                 }
             } else if ch == b'\n' && (LINE.flags & ECHONL) != 0 {
                 // Echo NL
-                arch::console_putc(ch);
-                serial_putc(ch);
+                console_emit(&[ch]);
             } else if ch >= 0x20 || ch == b'\t' || ch == b'\n' || ch == b'\r' {
-                arch::console_putc(ch);
-                serial_putc(ch);
+                console_emit(&[ch]);
             }
         }
     }
@@ -241,8 +268,7 @@ fn echo_kill() {
     unsafe {
         if LINE.flags & ECHOK != 0 {
             // Echo # and newline
-            arch::console_putc(b'#');
-            serial_putc(b'#');
+            console_emit(b"#");
         }
     }
 }
@@ -429,16 +455,24 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             reply.set_m_type(TTY_READ);
             reply.set_u32(4, bytes_read as u32);
         }
+        KBD_PUSH => {
+            // Bytes from the keyboard driver go straight into the raw
+            // input buffer; echo and line discipline run at read time
+            // (read_canonical/read_noncanonical call process_char).
+            let count = msg.get_u32(4) as usize;
+            let count = count.min(common::consts::MSG_SIZE - 8);
+            for &b in &msg.data[8..8 + count] {
+                push_byte(b);
+            }
+            reply.set_m_type(KBD_PUSH);
+            reply.set_u32(4, 0);
+        }
         TTY_WRITE => {
             let count = msg.get_u32(8) as usize;
-            let mut written = 0;
-            for i in 0..count {
-                let b = msg.data[12 + i];
-                // Write to both console and serial
-                arch::console_putc(b);
-                unsafe { serial_putc(b); }
-                written += 1;
-            }
+            let count = count.min(common::consts::MSG_SIZE - 12);
+            // Write to console, serial and the video GPU mirror.
+            console_emit(&msg.data[12..12 + count]);
+            let written = count;
             reply.set_m_type(TTY_WRITE);
             reply.set_u32(4, written as u32);
         }

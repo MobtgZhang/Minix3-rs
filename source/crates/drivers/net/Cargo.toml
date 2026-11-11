@@ -1,11 +1,11 @@
 [package]
-name = "net"
+name = "net_driver"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "net"
+name = "net_driver"
 path = "src/main.rs"
 
 [dependencies]
@@ -14,7 +14,6 @@ common = { workspace = true }
 ipc = { workspace = true }
 libsys = { workspace = true }
 servers-common = { workspace = true }
-smoltcp = { workspace = true }
 log = { workspace = true }
 bitflags = { workspace = true }
 cfg-if = { workspace = true }

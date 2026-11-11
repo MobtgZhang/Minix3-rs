@@ -8,7 +8,8 @@
 
 #![allow(dead_code)]
 
-use common::info;
+use alloc::vec;
+use alloc::vec::Vec;
 use crate::{
     VideoDevice, VideoMode, Color, Rect, Point, DirtyRect, VideoState, STATE,
     VbeControllerInfo, VbeModeInfo,
@@ -339,8 +340,11 @@ pub fn fb_copy_area(fb: &mut [u8], src_x: usize, src_y: usize,
         let dst_offset = dst_row * stride + dst_x * bytes_per_pixel;
         
         if dst_offset + copy_bytes <= fb.len() && src_offset + copy_bytes <= fb.len() {
-            fb[dst_offset..dst_offset + copy_bytes]
-                .copy_from_slice(&fb[src_offset..src_offset + copy_bytes]);
+            // copy_within handles overlapping regions correctly (memmove).
+            fb.copy_within(
+                src_offset..src_offset + copy_bytes,
+                dst_offset,
+            );
         }
     }
 }
@@ -494,15 +498,47 @@ pub enum RasterOp {
     Set,
 }
 
+/// f32 powf for no_std: exp2(y * log2(x)) via ln/exp series.
+fn powf_no_std(x: f32, y: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    // ln(x) via atanh series: ln(x) = 2*atanh((x-1)/(x+1))
+    let t = (x - 1.0) / (x + 1.0);
+    let t2 = t * t;
+    let mut sum = 0.0f32;
+    let mut term = t;
+    let mut n = 1;
+    while n < 30 {
+        sum += term / (2 * n - 1) as f32;
+        term *= t2;
+        n += 1;
+    }
+    let ln_x = 2.0 * sum;
+    // exp(y*ln_x) via series on exp
+    let z = y * ln_x;
+    let mut sum_e = 1.0f32;
+    let mut term_e = 1.0f32;
+    let mut k = 1;
+    while k < 20 {
+        term_e *= z / k as f32;
+        sum_e += term_e;
+        k += 1;
+    }
+    sum_e
+}
+
 /// Color space conversion
 pub mod colorspace {
+    use super::powf_no_std;
+
     /// sRGB to linear RGB conversion
     pub fn srgb_to_linear(c: u8) -> f32 {
         let c = c as f32 / 255.0;
         if c <= 0.04045 {
             c / 12.92
         } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+            powf_no_std((c + 0.055) / 1.055, 2.4)
         }
     }
 
@@ -511,7 +547,7 @@ pub mod colorspace {
         let c = if c <= 0.0031308 {
             c * 12.92
         } else {
-            1.055 * c.powf(1.0/2.4) - 0.055
+            1.055 * powf_no_std(c, 1.0 / 2.4) - 0.055
         };
         (c.clamp(0.0, 1.0) * 255.0) as u8
     }

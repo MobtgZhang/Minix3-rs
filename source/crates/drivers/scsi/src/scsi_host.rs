@@ -4,6 +4,7 @@
 
 use crate::ScsiTargetId;
 use common::error::Error;
+use common::info;
 
 /// SCSI host adapter
 #[derive(Debug)]

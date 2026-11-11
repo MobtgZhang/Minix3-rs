@@ -4,6 +4,9 @@
 //! This module implements port initialization, device detection,
 //! and read/write operations with full DMA support.
 
+use core::cell::Cell;
+
+use common::info;
 use crate::fis::{FisRegH2D, FisType};
 
 /// Port registers offsets
@@ -111,7 +114,7 @@ pub struct CommandHeader {
 
 impl CommandHeader {
     /// Create a new command header
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             flags: 0,
             prdtl: 0,
@@ -152,7 +155,7 @@ pub struct PrdEntry {
 
 impl PrdEntry {
     /// Create a new PRD entry
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             dba: 0,
             reserved: 0,
@@ -215,12 +218,12 @@ pub struct CommandTable {
 
 impl CommandTable {
     /// Create a new command table
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             cfis: [0; 64],
             acmd: [0; 32],
             reserved: [0; 32],
-            prdt: [PrdEntry::new(); 32],
+            prdt: [const { PrdEntry::new() }; 32],
         }
     }
 
@@ -369,7 +372,7 @@ pub struct AhciPort {
     /// Currently allocated command slot
     current_slot: Option<usize>,
     /// Interrupt pending
-    irq_pending: bool,
+    irq_pending: Cell<bool>,
 }
 
 impl AhciPort {
@@ -384,7 +387,7 @@ impl AhciPort {
             cmd_list_phys: 0,
             fis_rx_phys: 0,
             current_slot: None,
-            irq_pending: false,
+            irq_pending: Cell::new(false),
         }
     }
 
@@ -588,7 +591,7 @@ impl AhciPort {
     }
 
     /// Build a register FIS for read DMA
-    fn build_read_fis(&self, cmd_table: &mut CommandTable, lba: u64, count: u32) {
+    fn build_read_fis(cmd_table: &mut CommandTable, lba: u64, count: u32) {
         let fis = &mut cmd_table.cfis;
 
         // FIS Type = Register FIS - Host to Device (0x27)
@@ -629,7 +632,7 @@ impl AhciPort {
     }
 
     /// Build a register FIS for write DMA
-    fn build_write_fis(&self, cmd_table: &mut CommandTable, lba: u64, count: u32) {
+    fn build_write_fis(cmd_table: &mut CommandTable, lba: u64, count: u32) {
         let fis = &mut cmd_table.cfis;
 
         fis[0] = 0x27;
@@ -710,7 +713,7 @@ impl AhciPort {
         let cmd_table = self.dma.get_cmd_table(slot);
 
         // Build read FIS
-        self.build_read_fis(cmd_table, lba, count);
+        Self::build_read_fis(cmd_table, lba, count);
 
         // Setup PRD for the buffer
         let buffer_phys = virt_to_phys(buffer as usize) as u32;
@@ -771,7 +774,7 @@ impl AhciPort {
         let cmd_table = self.dma.get_cmd_table(slot);
 
         // Build write FIS
-        self.build_write_fis(cmd_table, lba, count);
+        Self::build_write_fis(cmd_table, lba, count);
 
         // Setup PRD for the buffer
         let buffer_phys = virt_to_phys(buffer as usize) as u32;
@@ -816,14 +819,14 @@ impl AhciPort {
     /// Clear interrupt
     pub fn clear_irq(&self) {
         self.write_reg(PORT_REG_IRQ_STAT, 0xFFFFFFFF);
-        self.irq_pending = false;
+        self.irq_pending.set(false);
     }
 
     /// Get and clear interrupt status
     pub fn get_irq_status(&self) -> u32 {
         let status = self.read_reg(PORT_REG_IRQ_STAT);
         if status != 0 {
-            self.irq_pending = true;
+            self.irq_pending.set(true);
         }
         status
     }
@@ -845,7 +848,7 @@ impl AhciPort {
 
     /// Check if interrupt is pending
     pub fn is_irq_pending(&self) -> bool {
-        self.irq_pending
+        self.irq_pending.get()
     }
 
     /// Handle interrupt
@@ -853,7 +856,7 @@ impl AhciPort {
         let status = self.get_irq_status();
 
         if status != 0 {
-            self.irq_pending = true;
+            self.irq_pending.set(true);
 
             // Log significant interrupts
             if status & PORT_IRQ_D2H_REG != 0 {

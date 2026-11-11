@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 use common::info;
+use alloc::vec::Vec;
 use crate::{AudioDeviceType, AudioCaps, AudioDevice, AudioBuffer, AudioState, STATE};
 
 /// AC97 mixer registers
@@ -177,8 +178,6 @@ mod hda_reg {
     pub const WAKEEN: u32 = 0x5C;        // Wake enable
     pub const STATESTS: u32 = 0x5E;       // State change status
     pub const GCTL: u32 = 0x08;           // Global control
-    pub const WAKEEN: u32 = 0x5C;
-    pub const STATESTS: u32 = 0x5E;
     
     // Stream registers (offset 0x80 + stream*0x20)
     pub const STREAM_BASE: u32 = 0x80;
@@ -689,23 +688,27 @@ impl IsaDma {
 #[inline(always)]
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
+    unsafe {
     core::arch::asm!(
         "inb %dx, %al",
         out("al") value,
         in("dx") port,
         options(att_syntax, nomem, nostack, preserves_flags)
     );
+    }
     value
 }
 
 #[inline(always)]
 unsafe fn outb(port: u16, value: u8) {
+    unsafe {
     core::arch::asm!(
         "outb %al, %dx",
         in("dx") port,
         in("al") value,
         options(att_syntax, nomem, nostack, preserves_flags)
     );
+    }
 }
 
 // ─── Audio Buffer Functions ───────────────────────────────────────────────

@@ -18,14 +18,42 @@
 #![no_main]
 #![allow(dead_code)]
 
+extern crate alloc;
+
+// HD-Audio node lists use `Vec`; long-lived server needs a free-list heap.
+use core::mem::MaybeUninit;
+use linked_list_allocator::LockedHeap;
+
+const HEAP_SIZE: usize = 256 * 1024;
+static mut HEAP_SPACE: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
+
+#[global_allocator]
+static ALLOC: LockedHeap = LockedHeap::empty();
+
+fn init_allocator() {
+    unsafe {
+        let base = core::ptr::addr_of_mut!(HEAP_SPACE) as *mut MaybeUninit<u8>;
+        ALLOC.lock().init(base.cast::<u8>(), HEAP_SIZE);
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
 mod ac97_hda;
+
+use alloc::vec::Vec;
 
 use common::error::Error;
 use common::{Endpoint, RawMessage};
@@ -35,18 +63,18 @@ use servers_common::run_server;
 const AUDIO_ENDPOINT: Endpoint = Endpoint::new(0x37);
 
 // Audio format constants
-const AUDIO_FMT_U8: u8 = 0;
-const AUDIO_FMT_S8: u8 = 1;
-const AUDIO_FMT_U16_LE: u8 = 2;
-const AUDIO_FMT_S16_LE: u8 = 3;
-const AUDIO_FMT_U16_BE: u8 = 4;
-const AUDIO_FMT_S16_BE: u8 = 5;
-const AUDIO_FMT_S32_LE: u8 = 6;
-const AUDIO_FMT_S32_BE: u8 = 7;
+const AUDIO_FMT_U8: u32 = 0;
+const AUDIO_FMT_S8: u32 = 1;
+const AUDIO_FMT_U16_LE: u32 = 2;
+const AUDIO_FMT_S16_LE: u32 = 3;
+const AUDIO_FMT_U16_BE: u32 = 4;
+const AUDIO_FMT_S16_BE: u32 = 5;
+const AUDIO_FMT_S32_LE: u32 = 6;
+const AUDIO_FMT_S32_BE: u32 = 7;
 
 // Audio channel constants
-const AUDIO_CH_MONO: u8 = 1;
-const AUDIO_CH_STEREO: u8 = 2;
+const AUDIO_CH_MONO: u32 = 1;
+const AUDIO_CH_STEREO: u32 = 2;
 
 // Audio mixer controls
 const MIXER_MASTER_VOLUME: u8 = 0;
@@ -57,16 +85,16 @@ const MIXER_CD_VOLUME: u8 = 4;
 const MIXER_PC_SPEAKER_VOLUME: u8 = 5;
 
 // Audio IOCTL requests
-const AUDIO_MIXER_READ: u8 = 0;
-const AUDIO_MIXER_WRITE: u8 = 1;
-const AUDIO_SET_FORMAT: u8 = 2;
-const AUDIO_SET_CHANNELS: u8 = 3;
-const AUDIO_SET_SAMPLE_RATE: u8 = 4;
-const AUDIO_GET_CAPABILITIES: u8 = 5;
-const AUDIO_START: u8 = 6;
-const AUDIO_STOP: u8 = 7;
-const AUDIO_PAUSE: u8 = 8;
-const AUDIO_RESUME: u8 = 9;
+const AUDIO_MIXER_READ: u32 = 0;
+const AUDIO_MIXER_WRITE: u32 = 1;
+const AUDIO_SET_FORMAT: u32 = 2;
+const AUDIO_SET_CHANNELS: u32 = 3;
+const AUDIO_SET_SAMPLE_RATE: u32 = 4;
+const AUDIO_GET_CAPABILITIES: u32 = 5;
+const AUDIO_START: u32 = 6;
+const AUDIO_STOP: u32 = 7;
+const AUDIO_PAUSE: u32 = 8;
+const AUDIO_RESUME: u32 = 9;
 
 // PCI IDs for audio controllers
 const PCI_CLASS_MULTIMEDIA: u8 = 0x04;
@@ -163,9 +191,9 @@ impl AudioDevice {
             base_io,
             irq: 0,
             sample_rate: 44100,
-            channels: AUDIO_CH_STEREO,
+            channels: AUDIO_CH_STEREO as u8,
             bits_per_sample: 16,
-            format: AUDIO_FMT_S16_LE,
+            format: AUDIO_FMT_S16_LE as u8,
             playing: false,
             paused: false,
             caps: AudioCaps::default(),
@@ -399,14 +427,14 @@ struct AudioState {
 static STATE: spin::Mutex<AudioState> = spin::Mutex::new(AudioState::new());
 
 impl AudioState {
-    fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             device_type: AudioDeviceType::None,
             base_io: 0,
             present: false,
             ac97: None,
             hda: None,
-            buffers: [None; 16],
+            buffers: [const { None }; 16],
         }
     }
 
@@ -421,7 +449,7 @@ impl AudioState {
             for dev in 0..31 {
                 for func in 0..7 {
                     // Read PCI device ID
-                    let id = pci_read_config(PCI_ADDR, PCI_DATA, bus, dev, func);
+                    let id = pci_read_config_default(PCI_ADDR, PCI_DATA, bus, dev, func);
                     let vendor = (id & 0xFFFF) as u16;
                     let device = ((id >> 16) & 0xFFFF) as u16;
 
@@ -507,6 +535,7 @@ impl AudioState {
                 
                 // Only use first codec
                 if self.hda.is_none() {
+                    let mut codec = HdaCodec::new(mem_base);
                     codec.codec_id = i as u8;
                     codec.vendor_id = vendor_id as u32;
                     codec.device_id = device_id as u32;
@@ -553,7 +582,7 @@ fn hda_read_codec(base: usize, codec: u8) -> u32 {
 
 // ─── PCI helper functions ─────────────────────────────────────────────────
 
-fn pci_read_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8) -> u32 {
+fn pci_read_config_default(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8) -> u32 {
     pci_read_config_reg(addr_port, data_port, bus, dev, func, 0)
 }
 
@@ -579,56 +608,78 @@ fn pci_read_config_reg(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u
 #[inline(always)]
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
+    unsafe {
     core::arch::asm!(
         "inb %dx, %al",
         out("al") value,
         in("dx") port,
         options(att_syntax, nomem, nostack, preserves_flags)
     );
+    }
     value
 }
 
 #[inline(always)]
 unsafe fn inw(port: u16) -> u16 {
     let value: u16;
+    unsafe {
     core::arch::asm!(
         "inw %dx, %ax",
         out("ax") value,
         in("dx") port,
         options(att_syntax, nomem, nostack, preserves_flags)
     );
+    }
     value
 }
 
 #[inline(always)]
 unsafe fn outb(port: u16, value: u8) {
+    unsafe {
     core::arch::asm!(
         "outb %al, %dx",
         in("dx") port,
         in("al") value,
         options(att_syntax, nomem, nostack, preserves_flags)
     );
+    }
+}
+
+#[inline(always)]
+unsafe fn outw(port: u16, value: u16) {
+    unsafe {
+    core::arch::asm!(
+        "outw %ax, %dx",
+        in("dx") port,
+        in("ax") value,
+        options(att_syntax, nomem, nostack, preserves_flags)
+    );
+    }
 }
 
 #[inline(always)]
 unsafe fn outl(port: u16, value: u32) {
+    unsafe {
     core::arch::asm!(
         "outl %eax, %dx",
         in("dx") port,
         in("eax") value,
         options(att_syntax, nomem, nostack, preserves_flags)
     );
+    }
 }
 
 #[inline(always)]
 unsafe fn inl(port: u16) -> u32 {
     let value: u32;
+    unsafe {
     core::arch::asm!(
         "inl %dx, %eax",
         out("eax") value,
         in("dx") port,
         options(att_syntax, nomem, nostack, preserves_flags)
     );
+    }
     value
 }
 

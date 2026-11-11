@@ -19,10 +19,49 @@
 #![no_main]
 #![allow(dead_code)]
 
+extern crate alloc;
+
+// Virtqueue descriptors live in `Box`es, so this driver needs a real
+// (free-list) allocator; it is a long-lived server.
+use core::mem::MaybeUninit;
+use linked_list_allocator::LockedHeap;
+
+const HEAP_SIZE: usize = 256 * 1024;
+static mut HEAP_SPACE: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
+
+#[global_allocator]
+static ALLOC: LockedHeap = LockedHeap::empty();
+
+fn init_allocator() {
+    unsafe {
+        let base = core::ptr::addr_of_mut!(HEAP_SPACE) as *mut MaybeUninit<u8>;
+        ALLOC.lock().init(base.cast::<u8>(), HEAP_SIZE);
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) }
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
     }
 }
 
@@ -202,8 +241,15 @@ struct BlkFeatures {
     blk_size: bool,
 }
 
+impl BlkFeatures {
+    /// Constant counterpart of `Default::default()` for use in const fns.
+    pub const fn const_default() -> Self {
+        Self { flush: false, discard: false, write_zeroes: false, blk_size: false }
+    }
+}
+
 impl BlkDevice {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             present: false,
             read_only: false,
@@ -218,7 +264,7 @@ impl BlkDevice {
             configured: false,
             msi_enabled: false,
             irq_pending: false,
-            features: BlkFeatures::default(),
+            features: BlkFeatures::const_default(),
         }
     }
 }
@@ -412,7 +458,7 @@ fn find_pci_capability(bus: u8, dev: u8, func: u8, cap_type: u8) -> Option<u8> {
     }
 
     // Read capability pointer (from 0x34 in PCI config)
-    let mut cap_ptr = pci_read_config(PCI_ADDR_PORT, PCI_DATA_PORT, bus, dev, func, 0x34) & 0xFF;
+    let mut cap_ptr = (pci_read_config(PCI_ADDR_PORT, PCI_DATA_PORT, bus, dev, func, 0x34) & 0xFF) as u8;
 
     while cap_ptr != 0 {
         let cap = pci_read_config(PCI_ADDR_PORT, PCI_DATA_PORT, bus, dev, func, cap_ptr);
@@ -615,14 +661,14 @@ fn read_device_config(device: &mut BlkDevice) {
     // Read configuration via device-specific registers
     // The configuration starts at offset 0 in the device-specific region
 
-    // Read capacity (64-bit value)
-    let capacity_low = read32(base, VIRTIO_PCI_CONFIG) as u64;
-    let capacity_high = read32(base, VIRTIO_PCI_CONFIG + 4) as u64;
+    // Read capacity (64-bit value). Device config registers are MMIO.
+    let capacity_low = unsafe { read32(base, VIRTIO_PCI_CONFIG) } as u64;
+    let capacity_high = unsafe { read32(base, VIRTIO_PCI_CONFIG + 4) } as u64;
     device.capacity = capacity_low | (capacity_high << 32);
 
     // Read block size
     let config_ptr = VIRTIO_PCI_CONFIG + 20; // After capacity (8 bytes) + size_max (4) + seg_max (4)
-    device.block_size = read32(base, config_ptr);
+    device.block_size = unsafe { read32(base, config_ptr) };
 
     if device.block_size == 0 {
         device.block_size = 512;
@@ -716,14 +762,14 @@ fn submit_request(device: &mut BlkDevice, request_type: u32, sector: u64,
     header[8..16].copy_from_slice(&sector.to_le_bytes());
 
     // Get DMA buffer for the request
-    let dma_buf = if !buffer.is_null() && count > 0 {
+    let dma_buf = if buffer != 0 && count > 0 {
         Some(buffer)
     } else {
         None
     };
 
     // Copy data to DMA buffer if writing
-    if is_write && !buffer.is_null() && count > 0 {
+    if is_write && buffer != 0 && count > 0 {
         unsafe {
             core::ptr::copy_nonoverlapping(buffer as *const u8, device.dma_buffer, count);
         }
@@ -799,7 +845,7 @@ fn submit_request(device: &mut BlkDevice, request_type: u32, sector: u64,
 
             if status == VIRTIO_BLK_S_OK {
                 // Copy data back if reading
-                if !is_write && !buffer.is_null() && count > 0 {
+                if !is_write && buffer != 0 && count > 0 {
                     unsafe {
                         core::ptr::copy_nonoverlapping(device.dma_buffer, buffer as *mut u8, count);
                     }

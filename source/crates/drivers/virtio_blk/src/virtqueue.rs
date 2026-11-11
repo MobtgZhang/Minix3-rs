@@ -9,6 +9,8 @@
 //! This implementation includes DMA memory management for proper
 //! physical address configuration.
 
+use alloc::boxed::Box;
+
 /// Virtqueue descriptor flags
 const VIRTQ_DESC_F_NEXT: u16 = 0x01;     // Chained with another descriptor
 const VIRTQ_DESC_F_WRITE: u16 = 0x02;    // Device writes to this buffer
@@ -55,6 +57,17 @@ impl VirtqDesc {
             flags: 0,
             next: 0,
         }
+    }
+
+    /// Chain this descriptor to `next` (sets VIRTQ_DESC_F_NEXT).
+    pub fn set_next(&mut self, next: u16) {
+        self.next = next;
+        self.flags |= VIRTQ_DESC_F_NEXT;
+    }
+
+    /// Set the buffer length.
+    pub fn set_len(&mut self, len: u32) {
+        self.len = len;
     }
 
     /// Reset the descriptor
@@ -138,7 +151,7 @@ pub struct VirtqDmaAllocator {
 
 impl VirtqDmaAllocator {
     /// Create a new DMA allocator
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             regions: [None, None, None, None],
             in_use: [false; 4],

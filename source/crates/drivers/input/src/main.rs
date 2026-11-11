@@ -11,7 +11,14 @@
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -440,24 +447,46 @@ fn pop() -> Option<u8> {
     }
 }
 
-/// Send a notification to the TTY driver.
+/// Send a byte to the TTY driver's keyboard-push interface.
+/// m_type 0x0008 = KBD_PUSH (see tty driver), payload data[8] = byte.
 fn notify_tty(byte: u8) {
     let mut m = RawMessage::zeroed();
-    m.set_m_type(0x0003); // TTY_READ delivery
+    m.set_m_type(0x0008); // KBD_PUSH delivery
     m.set_u32(0, common::Endpoint::new(0x32).0); // source
     m.set_u32(4, 1); // byte count
     m.data[8] = byte;
     let _ = libsys::ipc::send(common::Endpoint::new(0x32), &m);
 }
 
-/// Send a special key notification (for control characters).
-fn notify_special(scancode: u8) {
-    let mut m = RawMessage::zeroed();
-    m.set_m_type(0x0004); // Special key notification
-    m.set_u32(0, common::Endpoint::new(0x32).0); // source
-    m.set_u32(4, 1);
-    m.data[8] = scancode;
-    let _ = libsys::ipc::send(common::Endpoint::new(0x32), &m);
+/// Process one raw PS/2 scancode: buffer it, translate to ASCII and
+/// forward to the tty. Control-key state is updated by translation.
+fn handle_scancode(b: u8) {
+    push(b);
+    if let Some(ascii) = translate_scancode(b) {
+        let ch = if unsafe { CTRL } {
+            // Ctrl+A through Ctrl+Z = ASCII 1-26
+            if ascii >= b'a' && ascii <= b'z' {
+                ascii - b'a' + 1
+            } else if ascii >= b'A' && ascii <= b'Z' {
+                ascii - b'A' + 1
+            } else {
+                ascii
+            }
+        } else {
+            ascii
+        };
+        notify_tty(ch);
+    }
+    // Non-translated codes (break codes, shift markers) are buffered but
+    // not forwarded; shift/ctrl state was already updated above.
+}
+
+/// Drain all pending bytes from the PS/2 controller (called on IRQ
+/// notification from the kernel).
+fn poll_keyboard() {
+    while let Some(sc) = read_ps2_data() {
+        handle_scancode(sc);
+    }
 }
 
 fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
@@ -475,34 +504,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         IN_PUSH => {
             // Kernel IRQ handler forwards a byte here.
             let b = msg.data[4];
-            push(b);
-
-            // Translate scancode to ASCII
-            if let Some(ascii) = translate_scancode(b) {
-                // Handle Ctrl combinations
-                if unsafe { CTRL } {
-                    // Ctrl+A through Ctrl+Z = ASCII 1-26
-                    if ascii >= b'a' && ascii <= b'z' {
-                        let ctrl_char = ascii - b'a' + 1;
-                        notify_tty(ctrl_char);
-                    } else if ascii >= b'A' && ascii <= b'Z' {
-                        let ctrl_char = ascii - b'A' + 1;
-                        notify_tty(ctrl_char);
-                    } else {
-                        notify_tty(ascii);
-                    }
-                } else {
-                    notify_tty(ascii);
-                }
-            } else {
-                // Handle special keys that need notification
-                let code = b & 0x7F;
-                match code {
-                    0x1C => notify_special(0x0D), // Enter
-                    0x0E => notify_special(0x08), // Backspace
-                    _ => {}
-                }
-            }
+            handle_scancode(b);
 
             reply.set_m_type(IN_PUSH);
             reply.set_u32(4, 0);
@@ -542,6 +544,12 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             }
             reply.set_m_type(IN_SETLED);
             reply.set_u32(4, 0);
+        }
+        common::consts::NOTIFY_MESSAGE => {
+            // Kernel IRQ1 notification: drain every pending scancode
+            // from the PS/2 controller. No reply is generated.
+            poll_keyboard();
+            return None;
         }
         _ => {
             reply.set_m_type(Error::NoSys as u32);

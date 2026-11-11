@@ -19,10 +19,38 @@
 #![no_main]
 #![allow(dead_code)]
 
+extern crate alloc;
+
+// EHCI/HCI structures use `Vec` for transfer lists; long-lived server needs a
+// free-list heap.
+use alloc::vec::Vec;
+use core::mem::MaybeUninit;
+use linked_list_allocator::LockedHeap;
+
+const HEAP_SIZE: usize = 256 * 1024;
+static mut HEAP_SPACE: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
+
+#[global_allocator]
+static ALLOC: LockedHeap = LockedHeap::empty();
+
+fn init_allocator() {
+    unsafe {
+        let base = core::ptr::addr_of_mut!(HEAP_SPACE) as *mut MaybeUninit<u8>;
+        ALLOC.lock().init(base.cast::<u8>(), HEAP_SIZE);
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -34,40 +62,40 @@ use common::{Endpoint, RawMessage};
 use common::info;
 use servers_common::run_server;
 
-const USB_ENDPOINT: Endpoint = Endpoint::new(0x36);
+pub const USB_ENDPOINT: Endpoint = Endpoint::new(0x36);
 
 // USB constants
-const USB_REQUEST_TYPE_DIR_IN: u8 = 1 << 7;
-const USB_REQUEST_TYPE_DIR_OUT: u8 = 0;
-const USB_REQUEST_TYPE_TYPE_STANDARD: u8 = 0 << 5;
-const USB_REQUEST_TYPE_TYPE_CLASS: u8 = 1 << 5;
-const USB_REQUEST_TYPE_TYPE_VENDOR: u8 = 2 << 5;
-const USB_REQUEST_TYPE_TYPE_RESERVED: u8 = 3 << 5;
+pub const USB_REQUEST_TYPE_DIR_IN: u8 = 1 << 7;
+pub const USB_REQUEST_TYPE_DIR_OUT: u8 = 0;
+pub const USB_REQUEST_TYPE_TYPE_STANDARD: u8 = 0 << 5;
+pub const USB_REQUEST_TYPE_TYPE_CLASS: u8 = 1 << 5;
+pub const USB_REQUEST_TYPE_TYPE_VENDOR: u8 = 2 << 5;
+pub const USB_REQUEST_TYPE_TYPE_RESERVED: u8 = 3 << 5;
 
-const USB_REQUEST_TYPE_RECIP_DEVICE: u8 = 0;
-const USB_REQUEST_TYPE_RECIP_INTERFACE: u8 = 1;
-const USB_REQUEST_TYPE_RECIP_ENDPOINT: u8 = 2;
-const USB_REQUEST_TYPE_RECIP_OTHER: u8 = 3;
+pub const USB_REQUEST_TYPE_RECIP_DEVICE: u8 = 0;
+pub const USB_REQUEST_TYPE_RECIP_INTERFACE: u8 = 1;
+pub const USB_REQUEST_TYPE_RECIP_ENDPOINT: u8 = 2;
+pub const USB_REQUEST_TYPE_RECIP_OTHER: u8 = 3;
 
 // Standard USB requests
-const USB_REQ_GET_STATUS: u8 = 0;
-const USB_REQ_CLEAR_FEATURE: u8 = 1;
-const USB_REQ_SET_FEATURE: u8 = 3;
-const USB_REQ_SET_ADDRESS: u8 = 5;
-const USB_REQ_GET_DESCRIPTOR: u8 = 6;
-const USB_REQ_SET_DESCRIPTOR: u8 = 7;
-const USB_REQ_GET_CONFIGURATION: u8 = 8;
-const USB_REQ_SET_CONFIGURATION: u8 = 9;
+pub const USB_REQ_GET_STATUS: u8 = 0;
+pub const USB_REQ_CLEAR_FEATURE: u8 = 1;
+pub const USB_REQ_SET_FEATURE: u8 = 3;
+pub const USB_REQ_SET_ADDRESS: u8 = 5;
+pub const USB_REQ_GET_DESCRIPTOR: u8 = 6;
+pub const USB_REQ_SET_DESCRIPTOR: u8 = 7;
+pub const USB_REQ_GET_CONFIGURATION: u8 = 8;
+pub const USB_REQ_SET_CONFIGURATION: u8 = 9;
 const USB_REQ_GET_INTERFACE: u8 = 10;
 const USB_REQ_SET_INTERFACE: u8 = 11;
 const USB_REQ_SYNCH_FRAME: u8 = 12;
 
 // USB descriptors types
-const USB_DESC_TYPE_DEVICE: u8 = 1;
-const USB_DESC_TYPE_CONFIG: u8 = 2;
+pub const USB_DESC_TYPE_DEVICE: u8 = 1;
+pub const USB_DESC_TYPE_CONFIG: u8 = 2;
 const USB_DESC_TYPE_STRING: u8 = 3;
-const USB_DESC_TYPE_INTERFACE: u8 = 4;
-const USB_DESC_TYPE_ENDPOINT: u8 = 5;
+pub const USB_DESC_TYPE_INTERFACE: u8 = 4;
+pub const USB_DESC_TYPE_ENDPOINT: u8 = 5;
 const USB_DESC_TYPE_DEVICE_QUALIFIER: u8 = 6;
 const USB_DESC_TYPE_OTHER_SPEED_CONFIG: u8 = 7;
 const USB_DESC_TYPE_INTERFACE_POWER: u8 = 8;
@@ -76,16 +104,16 @@ const USB_DESC_TYPE_DEBUG: u8 = 10;
 const USB_DESC_TYPE_INTERFACE_ASSOC: u8 = 11;
 
 // USB transfer types
-const USB_XFER_CONTROL: u8 = 0;
-const USB_XFER_ISOCHRONOUS: u8 = 1;
-const USB_XFER_BULK: u8 = 2;
-const USB_XFER_INTERRUPT: u8 = 3;
+pub const USB_XFER_CONTROL: u8 = 0;
+pub const USB_XFER_ISOCHRONOUS: u8 = 1;
+pub const USB_XFER_BULK: u8 = 2;
+pub const USB_XFER_INTERRUPT: u8 = 3;
 
 // USB speeds
-const USB_SPEED_LOW: u8 = 0;
-const USB_SPEED_FULL: u8 = 1;
-const USB_SPEED_HIGH: u8 = 2;
-const USB_SPEED_SUPER: u8 = 3;
+pub const USB_SPEED_LOW: u8 = 0;
+pub const USB_SPEED_FULL: u8 = 1;
+pub const USB_SPEED_HIGH: u8 = 2;
+pub const USB_SPEED_SUPER: u8 = 3;
 
 // USB packet IDs
 const USB_PID_OUT: u8 = 0xE1;
@@ -454,11 +482,11 @@ struct UsbState {
 }
 
 impl UsbState {
-    fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             controller_type: ControllerType::None,
             base_io: 0,
-            devices: [None; 128],
+            devices: [const { None }; 128],
             next_address: 2,
             present: false,
         }
@@ -492,7 +520,7 @@ impl UsbState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum ControllerType {
+pub enum ControllerType {
     None,
     Uhci,
     Ohci,
@@ -506,45 +534,79 @@ enum ControllerType {
 #[inline(always)]
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
-    core::arch::asm!(
-        "inb %dx, %al",
-        out("al") value,
-        in("dx") port,
-        options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    unsafe {
+        core::arch::asm!(
+            "inb %dx, %al",
+            out("al") value,
+            in("dx") port,
+            options(att_syntax, nomem, nostack, preserves_flags)
+        );
+    }
     value
 }
 
 #[inline(always)]
 unsafe fn inw(port: u16) -> u16 {
     let value: u16;
-    core::arch::asm!(
-        "inw %dx, %ax",
-        out("ax") value,
-        in("dx") port,
-        options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    unsafe {
+        core::arch::asm!(
+            "inw %dx, %ax",
+            out("ax") value,
+            in("dx") port,
+            options(att_syntax, nomem, nostack, preserves_flags)
+        );
+    }
     value
 }
 
 #[inline(always)]
 unsafe fn outb(port: u16, value: u8) {
-    core::arch::asm!(
-        "outb %al, %dx",
-        in("dx") port,
-        in("al") value,
-        options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    unsafe {
+        core::arch::asm!(
+            "outb %al, %dx",
+            in("dx") port,
+            in("al") value,
+            options(att_syntax, nomem, nostack, preserves_flags)
+        );
+    }
 }
 
 #[inline(always)]
 unsafe fn outw(port: u16, value: u16) {
-    core::arch::asm!(
-        "outw %ax, %dx",
-        in("dx") port,
-        in("ax") value,
-        options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    unsafe {
+        core::arch::asm!(
+            "outw %ax, %dx",
+            in("dx") port,
+            in("ax") value,
+            options(att_syntax, nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn inl(port: u16) -> u32 {
+    unsafe {
+        let value: u32;
+        core::arch::asm!(
+            "inl %dx, %eax",
+            out("eax") value,
+            in("dx") port,
+            options(att_syntax, nomem, nostack, preserves_flags)
+        );
+        value
+    }
+}
+
+#[inline(always)]
+unsafe fn outl(port: u16, value: u32) {
+    unsafe {
+        core::arch::asm!(
+            "outl %eax, %dx",
+            in("dx") port,
+            in("eax") value,
+            options(att_syntax, nomem, nostack, preserves_flags)
+        );
+    }
 }
 
 // ─── UHCI Operations ─────────────────────────────────────────────────────
@@ -690,7 +752,7 @@ fn usb_init() {
         for dev in 0..31 {
             for func in 0..7 {
                 // Read PCI device ID
-                let id = pci_read_config(PCI_ADDR, PCI_DATA, bus, dev, func);
+                let id = pci_read_config_default(PCI_ADDR, PCI_DATA, bus, dev, func);
                 let vendor = (id & 0xFFFF) as u16;
                 let device = ((id >> 16) & 0xFFFF) as u16;
 
@@ -946,7 +1008,7 @@ fn uhci_init(io_base: u16) {
     // Wait for reset
     let mut timeout = 100;
     while timeout > 0 {
-        let sts = inw(io_base + UHCI_STS);
+        let sts = unsafe { inw(io_base + UHCI_STS) };
         if sts & 0x0400 == 0 { // HCHalted
             break;
         }
@@ -992,6 +1054,9 @@ fn uhci_init(io_base: u16) {
 /// Allocate frame list for UHCI (must be 4KB aligned)
 static FRAME_LIST: [u32; 1024] = [0; 1024];
 
+/// Global USB driver state shared by the message handler and controllers.
+pub static STATE: spin::Mutex<UsbState> = spin::Mutex::new(UsbState::new());
+
 fn allocate_frame_list() -> u32 {
     FRAME_LIST.as_ptr() as u32
 }
@@ -1021,7 +1086,7 @@ fn ehci_write_op(io_base: u16, offset: u32, value: u32) {
 
 // ─── PCI helper functions ─────────────────────────────────────────────────
 
-fn pci_read_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8) -> u32 {
+fn pci_read_config_default(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8) -> u32 {
     pci_read_config_extended(addr_port, data_port, bus, dev, func, 0)
 }
 

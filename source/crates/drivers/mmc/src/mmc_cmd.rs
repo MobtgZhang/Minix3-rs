@@ -28,10 +28,8 @@ pub enum MmcCmd {
     SendOpCond = 1,
     /// All send CID
     AllSendCid = 2,
-    /// Set relative address
+    /// Set/send relative address (CMD3)
     SetRelAddr = 3,
-    /// Send relative address
-    SendRelAddr = 3,
     /// Select card
     SelectCard = 7,
     /// Send CSD
@@ -130,16 +128,12 @@ pub enum SdCmd {
 pub enum SdAppCmd {
     /// Send operation condition
     SendOpCond = 41,
-    /// Set bus width
+    /// Set bus width (ACMD6)
     SetBusWidth = 6,
-    /// Send SD status
+    /// Send SD status (ACMD13)
     SendSDStatus = 13,
-    /// Set number of blocks
+    /// Set number of blocks (ACMD23)
     SetNumBlocks = 22,
-    /// Get PSD status
-    GetPsdStatus = 13,
-    /// Send wrapper command
-    Cmd6 = 6,
 }
 
 /// R1 response status bits
@@ -367,7 +361,7 @@ impl Cid {
             prv: 0,
             psn: 0,
             reserved: 0,
-            mdт: 0,
+            mdt: 0,
             crc: 0,
         }
     }

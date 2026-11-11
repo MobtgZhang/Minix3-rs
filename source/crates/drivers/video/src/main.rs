@@ -15,14 +15,43 @@
 #![no_main]
 #![allow(dead_code)]
 
+extern crate alloc;
+
+// DRM double buffering allocates framebuffers with `Vec`, so a real
+// free-list allocator is required (long-lived server).
+use core::mem::MaybeUninit;
+use linked_list_allocator::LockedHeap;
+
+const HEAP_SIZE: usize = 256 * 1024;
+static mut HEAP_SPACE: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
+
+#[global_allocator]
+static ALLOC: LockedHeap = LockedHeap::empty();
+
+fn init_allocator() {
+    unsafe {
+        let base = core::ptr::addr_of_mut!(HEAP_SPACE) as *mut MaybeUninit<u8>;
+        ALLOC.lock().init(base.cast::<u8>(), HEAP_SIZE);
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+    #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
 mod drm;
+mod virtgpu;
+mod virtqueue;
 
 use common::error::Error;
 use common::{Endpoint, RawMessage};
@@ -30,6 +59,14 @@ use common::info;
 use servers_common::run_server;
 
 const VIDEO_ENDPOINT: Endpoint = Endpoint::new(0x38);
+
+/// The active virtio-gpu device (None when no GPU is present).
+static VGPU: spin::Mutex<Option<virtgpu::VirtGpu>> = spin::Mutex::new(None);
+
+/// Console-write message (sent by the tty driver): every batch of
+/// TTY_WRITE output is mirrored to the GPU text console.
+/// Layout: u32(4) = byte count, data[8..] = text bytes.
+const VIDEO_CONSOLE_WRITE: u32 = 0x0007;
 
 // Video constants
 const VBE_MODE_PRESENT: u16 = 0x4F00;
@@ -74,16 +111,16 @@ const COLOR_FORMAT_RGB24: u8 = 0x12;
 const COLOR_FORMAT_RGB32: u8 = 0x13;
 
 // Video IOCTL requests
-const VIDEO_GET_INFO: u8 = 0x01;
-const VIDEO_SET_MODE: u8 = 0x02;
-const VIDEO_GET_MODE: u8 = 0x03;
-const VIDEO_SET_PALETTE: u8 = 0x04;
-const VIDEO_GET_PALETTE: u8 = 0x05;
-const VIDEO_FB_COPY: u8 = 0x06;
-const VIDEO_FB_FILL: u8 = 0x07;
-const VIDEO_FB_LINE: u8 = 0x08;
-const VIDEO_FB_RECT: u8 = 0x09;
-const VIDEO_FB_SYNC: u8 = 0x0A;
+const VIDEO_GET_INFO: u32 = 0x01;
+const VIDEO_SET_MODE: u32 = 0x02;
+const VIDEO_GET_MODE: u32 = 0x03;
+const VIDEO_SET_PALETTE: u32 = 0x04;
+const VIDEO_GET_PALETTE: u32 = 0x05;
+const VIDEO_FB_COPY: u32 = 0x06;
+const VIDEO_FB_FILL: u32 = 0x07;
+const VIDEO_FB_LINE: u32 = 0x08;
+const VIDEO_FB_RECT: u32 = 0x09;
+const VIDEO_FB_SYNC: u32 = 0x0A;
 
 // ─── VBE Structures ──────────────────────────────────────────────────────
 
@@ -160,7 +197,7 @@ pub struct VbeModeInfo {
     pub linear_direct_color_mode_info: u8,
     pub linear_base_address: u32,
     pub linear_bytes_per_scanline: u32,
-    pub number_of_image_pages: u8,
+    pub linear_number_of_image_pages: u8,
     pub linear_red_mask_size: u8,
     pub linear_red_field_position: u8,
     pub linear_green_mask_size: u8,
@@ -228,8 +265,13 @@ pub struct VideoDevice {
     pub dirty_count: usize,
 }
 
+impl DirtyRect {
+    /// Constant counterpart of `Default::default()` for use in const fns.
+    const EMPTY: Self = Self { x: 0, y: 0, width: 0, height: 0 };
+}
+
 impl VideoDevice {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             width: 800,
             height: 600,
@@ -239,7 +281,7 @@ impl VideoDevice {
             mode: 0,
             double_buffer: false,
             current_buffer: 0,
-            dirty_rects: [DirtyRect::default(); 64],
+            dirty_rects: [DirtyRect::EMPTY; 64],
             dirty_count: 0,
         }
     }
@@ -513,7 +555,7 @@ struct VideoState {
 }
 
 impl VideoState {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             device: VideoDevice::new(),
             initialized: false,
@@ -522,7 +564,7 @@ impl VideoState {
             vbe_version: (0, 0),
             lfb: 0,
             vbe_info: VbeControllerInfo {
-                vbe_signature: *b"VESA ",
+                vbe_signature: *b"VESA",
                 vbe_version: 0,
                 oem_string_ptr: 0,
                 capabilities: 0,
@@ -563,7 +605,7 @@ impl VideoState {
                 linear_direct_color_mode_info: 0,
                 linear_base_address: 0,
                 linear_bytes_per_scanline: 0,
-                number_of_image_pages: 0,
+                linear_number_of_image_pages: 0,
                 linear_red_mask_size: 0,
                 linear_red_field_position: 0,
                 linear_green_mask_size: 0,
@@ -632,7 +674,9 @@ impl VideoState {
             // Get mode info
             let info_result = vbe_call(VBE_MODE_INFO, mode, 0);
             if info_result == VBE_OK {
-                self.current_mode_info = self.vbe_info; // Temporary: we need separate mode info
+                // VBE mode info has the same layout prefix as controller info;
+                // copy the raw bytes instead of a struct assignment.
+                self.current_mode_info = unsafe { core::mem::transmute_copy(&self.vbe_info) };
                 self.lfb = self.current_mode_info.linear_base_address;
                 
                 // Update device info
@@ -719,12 +763,20 @@ fn video_ioctl(msg: &RawMessage) -> RawMessage {
     
     match request {
         VIDEO_GET_INFO => {
-            // Return video info
-            reply.set_u32(8, 800);   // width
-            reply.set_u32(12, 600);   // height
-            reply.set_u32(16, 32);   // bpp
-            reply.set_u32(20, 3200);  // pitch
-            reply.set_u32(24, 0);     // framebuffer
+            // Return real geometry when the virtio-gpu is present.
+            if let Some(dev) = VGPU.lock().as_ref() {
+                reply.set_u32(8, dev.width);   // width
+                reply.set_u32(12, dev.height); // height
+                reply.set_u32(16, 32);         // bpp (B8G8R8X8)
+                reply.set_u32(20, dev.width * 4); // pitch
+                reply.set_u32(24, 0);          // framebuffer (shadow-backed)
+            } else {
+                reply.set_u32(8, 800);   // width
+                reply.set_u32(12, 600);   // height
+                reply.set_u32(16, 32);   // bpp
+                reply.set_u32(20, 3200);  // pitch
+                reply.set_u32(24, 0);     // framebuffer
+            }
         }
         VIDEO_SET_MODE => {
             reply.set_u32(4, 0);
@@ -778,11 +830,34 @@ fn video_getstat() -> RawMessage {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     info!("video: video driver starting (endpoint {:?})", VIDEO_ENDPOINT);
-    
+
+    // Initialize the heap (used by DRM double buffering and the
+    // virtio-gpu shadow framebuffer).
+    init_allocator();
+
+    // Probe the virtio-gpu (virtual GPU under QEMU). When present it
+    // provides the real display; the kernel's fbcon early console output
+    // continues here through the tty mirror.
+    match virtgpu::init() {
+        Some(dev) => {
+            info!(
+                "video: virtio-gpu display {}x{}, text console {}x{} chars",
+                dev.width,
+                dev.height,
+                dev.cols,
+                dev.rows
+            );
+            *VGPU.lock() = Some(dev);
+        }
+        None => {
+            info!("video: no virtio-gpu present");
+        }
+    }
+
     // Initialize video subsystem
     let mut state = STATE.lock();
     state.init();
-    
+
     if state.vbe_present {
         info!("video: VBE initialized ({}x{}x{})", 
               state.device.width, state.device.height, state.device.bpp);
@@ -817,10 +892,38 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         0x0006 => {
             reply = video_getstat();
         }
+        VIDEO_CONSOLE_WRITE => {
+            reply = video_console_write(msg);
+        }
         _ => {
             reply.set_u32(4, Error::NoSys.errno() as u32);
         }
     }
     
     Some(reply)
+}
+
+/// Console bytes written through the tty mirror.
+///
+/// Message layout: u32(4) = byte count, data[8..] = text bytes.
+fn video_console_write(msg: &RawMessage) -> RawMessage {
+    let count = msg.get_u32(4) as usize;
+    // Payload area: data[8..MSG_SIZE].
+    let count = count.min(common::consts::MSG_SIZE - 8);
+    let bytes: &[u8] = if count > 0 {
+        &msg.data[8..8 + count]
+    } else {
+        &[]
+    };
+
+    if let Some(dev) = VGPU.lock().as_mut() {
+        dev.console_write(bytes);
+    } else {
+        // No GPU: keep the serial console as the only output.
+    }
+
+    let mut reply = RawMessage::zeroed();
+    reply.set_m_type(VIDEO_CONSOLE_WRITE);
+    reply.set_u32(4, 0);
+    reply
 }

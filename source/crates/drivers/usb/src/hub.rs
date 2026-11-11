@@ -8,6 +8,9 @@
 
 #![allow(dead_code)]
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use common::info;
 
 /// Hub status and change bits
@@ -385,7 +388,7 @@ impl MsdDevice {
 
     /// Perform SCSI read capacity
     pub fn read_capacity(&mut self) -> Result<(u32, u32), i32> {
-        let cdb = [0u8; 10];
+        let mut cdb = [0u8; 10];
         cdb[0] = 0x25; // READ CAPACITY (10)
         // In real implementation, would send CBW + ReadCapacity + CSW
         Ok((0, 512)) // Last block = 0, block size = 512

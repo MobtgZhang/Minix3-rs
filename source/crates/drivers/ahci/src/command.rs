@@ -48,7 +48,7 @@ pub struct CmdHeader {
 
 impl CmdHeader {
     /// Create a new command header
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             flags: 0,
             prdtl: 0,
@@ -235,7 +235,7 @@ impl CommandList {
     /// Create a new command list
     pub fn new() -> Self {
         Self {
-            headers: [CmdHeader::new(); MAX_CMD_SLOTS],
+            headers: [const { CmdHeader::new() }; MAX_CMD_SLOTS],
         }
     }
     

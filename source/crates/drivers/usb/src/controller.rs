@@ -13,6 +13,9 @@
 
 #![allow(dead_code)]
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use common::error::Error;
 use common::info;
 
@@ -21,6 +24,7 @@ pub use crate::{
     USB_ENDPOINT, USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH, USB_SPEED_SUPER,
     USB_XFER_CONTROL, USB_XFER_BULK, USB_XFER_INTERRUPT, USB_XFER_ISOCHRONOUS,
     USB_REQUEST_TYPE_DIR_IN, USB_REQUEST_TYPE_DIR_OUT,
+    USB_REQUEST_TYPE_TYPE_STANDARD, USB_REQUEST_TYPE_RECIP_DEVICE,
     USB_REQ_GET_DESCRIPTOR, USB_REQ_SET_ADDRESS, USB_REQ_SET_CONFIGURATION,
     USB_DESC_TYPE_DEVICE, USB_DESC_TYPE_CONFIG, USB_DESC_TYPE_INTERFACE, USB_DESC_TYPE_ENDPOINT,
     ControllerType, UsbDevice, UsbDeviceAddr, UsbSetup, UsbDeviceDesc, UsbConfigDesc,
@@ -517,7 +521,7 @@ impl EhciTransferEngine {
             td.next_qtd = 0x00000001; // Terminate
             td.alt_next_qtd = 0x00000001;
 
-            qh.next_qtd = self.phys_addr(td as usize);
+            qh.next_qtd = self.phys_addr(td as *mut EhciTd as usize);
             qh.alt_next_qtd = 0x00000001;
         }
 
@@ -618,7 +622,7 @@ impl EhciTransferEngine {
 
             remaining -= 1000;
             if remaining == 0 {
-                return Err(Error::Timex.errno() as i32);
+                return Err(Error::TimedOut.errno() as i32);
             }
         }
     }
@@ -855,7 +859,7 @@ impl UsbDevice {
         setup = UsbSetup::new(
             USB_REQUEST_TYPE_TYPE_STANDARD | USB_REQUEST_TYPE_RECIP_DEVICE,
             USB_REQ_SET_ADDRESS,
-            self.address,
+            self.address as u16,
             0,
             0,
         );
@@ -923,7 +927,7 @@ impl UsbDevice {
         setup = UsbSetup::new(
             USB_REQUEST_TYPE_TYPE_STANDARD | USB_REQUEST_TYPE_RECIP_DEVICE,
             USB_REQ_SET_CONFIGURATION,
-            config_desc.configuration_value(),
+            config_desc.configuration_value() as u16,
             0,
             0,
         );
@@ -1102,10 +1106,13 @@ impl EhciAsyncScheduler {
     /// Build a control transfer QH chain
     pub fn build_control_chain(&mut self, device: u8, endpoint: u8, max_packet: u16,
                                setup: &[u8; 8], data: Option<&[u8]>, direction_in: bool) -> u32 {
-        // Allocate QH
+        // Allocate QH (the mutable borrow is released before TD allocation,
+        // which needs `&mut self` again).
         let qh_ptr = self.alloc_qh();
-        let qh = self.qh_pool.last_mut().unwrap();
-        qh.set_device(device, endpoint, max_packet, 15);
+        {
+            let qh = self.qh_pool.last_mut().unwrap();
+            qh.set_device(device, endpoint, max_packet, 15);
+        }
 
         // Allocate TDs
         // Setup TD
@@ -1152,7 +1159,7 @@ impl EhciAsyncScheduler {
         }
 
         // Link QH to first TD
-        qh.next_qtd = setup_td_ptr;
+        self.qh_pool.last_mut().unwrap().next_qtd = setup_td_ptr;
 
         qh_ptr
     }
@@ -1161,17 +1168,21 @@ impl EhciAsyncScheduler {
     pub fn build_bulk_chain(&mut self, device: u8, endpoint: u8, max_packet: u16,
                             data: &[u8], direction_in: bool) -> u32 {
         let qh_ptr = self.alloc_qh();
-        let qh = self.qh_pool.last_mut().unwrap();
-        qh.set_device(device, endpoint, max_packet, 15);
+        {
+            let qh = self.qh_pool.last_mut().unwrap();
+            qh.set_device(device, endpoint, max_packet, 15);
+        }
 
         let td_ptr = self.alloc_td();
-        let td = self.td_pool.last_mut().unwrap();
-        let pid = if direction_in { 0x69 } else { 0xE1 };
-        td.set_token(pid, device, endpoint, data.len() as u16, false, true);
-        td.set_buffer_ptr(data.as_ptr() as u32);
-        td.next_qtd = 0x00000001; // Terminate
+        {
+            let td = self.td_pool.last_mut().unwrap();
+            let pid = if direction_in { 0x69 } else { 0xE1 };
+            td.set_token(pid, device, endpoint, data.len() as u16, false, true);
+            td.set_buffer_ptr(data.as_ptr() as u32);
+            td.next_qtd = 0x00000001; // Terminate
+        }
 
-        qh.next_qtd = td_ptr;
+        self.qh_pool.last_mut().unwrap().next_qtd = td_ptr;
 
         qh_ptr
     }

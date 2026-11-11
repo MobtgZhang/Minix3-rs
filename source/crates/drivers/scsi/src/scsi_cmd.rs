@@ -73,9 +73,8 @@ pub enum ScsiOpCode {
     Write12 = 0xAA,
     /// Verify (12)
     Verify12 = 0xAF,
-    /// Read Capacity (16)
-    ReadCapacity16 = 0x9E,
-    /// Service Action In (16)
+    /// Service Action In (16) — READ CAPACITY(16) is service action 0x10
+    /// issued through this opcode (SCSI SBC-3).
     ServiceActionIn16 = 0x9E,
 }
 

@@ -7,7 +7,5 @@ edition = "2021"
 common = { path = "../../common" }
 servers-common = { path = "../../servers/common" }
 libsys = { path = "../../libsys" }
+linked_list_allocator = { workspace = true }
 
-[profile.release]
-opt-level = "z"
-lto = true
