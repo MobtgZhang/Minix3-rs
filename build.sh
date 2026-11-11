@@ -24,10 +24,17 @@ uefi_target() {
     case "$1" in
         x86_64)      echo "x86_64-unknown-uefi" ;;
         aarch64)     echo "aarch64-unknown-uefi" ;;
-        i386)        echo "i686-unknown-uefi" ;;
         riscv64)     echo "riscv64gc-unknown-none-elf" ;;
         loongarch64) echo "loongarch64-unknown-none" ;;
-        *) echo "unsupported arch: $1" >&2; return 1 ;;
+        *) echo "unsupported arch for UEFI bootloader: $1" >&2; return 1 ;;
+    esac
+}
+
+# Whether the arch supports a UEFI bootloader build.
+has_uefi_bootloader() {
+    case "$1" in
+        x86_64|aarch64) return 0 ;;
+        *) return 1 ;;
     esac
 }
 
@@ -35,7 +42,6 @@ kernel_target() {
     case "$1" in
         x86_64)      echo "x86_64-unknown-none" ;;
         aarch64)     echo "aarch64-unknown-none" ;;
-        i386)        echo "i686-unknown-none" ;;
         riscv64)     echo "riscv64gc-unknown-none-elf" ;;
         loongarch64) echo "loongarch64-unknown-none" ;;
         *) echo "unsupported arch: $1" >&2; return 1 ;;
@@ -46,7 +52,6 @@ efi_name() {
     case "$1" in
         x86_64)      echo "BOOTX64.EFI" ;;
         aarch64)     echo "BOOTAA64.EFI" ;;
-        i386)        echo "BOOTIA32.EFI" ;;
         riscv64)     echo "BOOTRISCV64.EFI" ;;
         loongarch64) echo "BOOTLOONGARCH64.EFI" ;;
         *) echo "unsupported arch: $1" >&2; return 1 ;;
@@ -62,13 +67,13 @@ assemble_initramfs() {
     echo ">>> building initramfs from $system_root"
 
     if command -v find >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1; then
-        # Try with --null for systems that support it (GNU find -print0 + cpio --null)
-        if find "$system_root" -print0 2>/dev/null | cpio --null -ov --format=newc > "$out_cpio" 2>/dev/null; then
+        # Relative paths (find inside the system root) — the kernel's cpio
+        # parser expects paths like "sbin/uinit", not the staging prefix.
+        if (cd "$system_root" && find . -print0 2>/dev/null | cpio --null -ov --format=newc > "$out_cpio" 2>/dev/null); then
             echo "    initramfs: cpio (newc) created"
             return 0
         fi
-        # Fallback without --null
-        if find "$system_root" -print | cpio -ov --format=newc > "$out_cpio" 2>/dev/null; then
+        if (cd "$system_root" && find . -print | cpio -ov --format=newc > "$out_cpio" 2>/dev/null); then
             echo "    initramfs: cpio (newc) created (no --null)"
             return 0
         fi
@@ -100,6 +105,7 @@ echo "Mounting filesystems..."
 
 # Start essential services
 echo "Starting services..."
+/bin/logd &
 /bin/getty 9600 tty0 &
 /bin/getty 9600 tty1 &
 /bin/getty 9600 tty2 &
@@ -125,12 +131,17 @@ stage_binaries() {
     local target_dir="$SRC/target/$(kernel_target "$arch")/release"
 
     local bins=(
-        ds rs pm sched vfs mib vm
+        ds rs pm sched vfs mib vm init
         mfs pfs procfs
-        pci ata tty clock net input random logd
-        init
-        ush uinit ugetty ulogin
-        ls cat ps mkdir mount kill
+        ext2 fat32 ntfs xfs isofs
+        pci ata tty clock net_driver input random logd video
+        ugetty ulogin
+        su passwd useradd userdel usermod groupadd chown whoami id
+        # ring-3 applets (ulib syscall based)
+        ls cat cp mv chmod touch stat ln mkdir rmdir rm kill head tail wc echo pwd
+        ps uname uptime sleep
+        # ring-3 userspace (overwrites any legacy leftovers)
+        uinit ush
     )
 
     local placed=0
@@ -174,29 +185,57 @@ build_arch() {
 
     cd "$SRC"
 
-    # 1. Build the kernel for this arch.
-    cargo build --release -p kernel --target "$kernel_target_str" \
+    # 1. Build the kernel for this arch. SMP support is compiled in; a
+    #    single-CPU machine still boots normally (AP bring-up is a no-op).
+    cargo build --release -p kernel --features smp --target "$kernel_target_str" \
         2>&1 | tee "$LOG_DIR/${arch}-kernel.log"
 
-    # 2. Build the UEFI bootloader.
-    cargo build --release -p bootloader --target "$uefi_target_str" \
-        2>&1 | tee "$LOG_DIR/${arch}-bootloader.log"
+    # 2. Build the UEFI bootloader (x86_64/aarch64 only; RISC-V/LoongArch
+    #    need a nightly toolchain with UEFI targets that aren't yet available).
+    if has_uefi_bootloader "$arch"; then
+        cargo build --release -p bootloader --target "$uefi_target_str" \
+            2>&1 | tee "$LOG_DIR/${arch}-bootloader.log"
+    else
+        echo "    (skipping UEFI bootloader for $arch — target not available)"
+    fi
 
     # 3. Build all user-mode servers, file systems, drivers, and tools.
     local bins=(
         ds rs pm sched vfs mib vm init
         mfs pfs procfs
-        pci ata tty clock net input random logd
-        ush uinit ugetty ulogin ls cat ps mkdir mount kill
+        ext2 fat32 ntfs xfs isofs
+        pci ata tty clock net_driver input random logd video
+        ugetty ulogin
+        su passwd useradd userdel usermod groupadd chown whoami id
+        # ring-3 applets (ulib syscall based)
+        ls cat cp mv chmod touch stat ln mkdir rmdir rm kill head tail wc echo pwd
+        ps uname uptime sleep
+        # ring-3 userspace (overwrites any legacy leftovers)
+        uinit ush
     )
+    # Select the per-architecture user linker script. x86_64 uses
+    # user.ld (0x800_0000_0000); other ISAs get their own linker scripts.
+    local user_ld="$SRC/crates/userspace/user.ld"
+    case "$arch" in
+        aarch64)  user_ld="$SRC/crates/userspace/user-aarch64.ld" ;;
+        riscv64)  user_ld="$SRC/crates/userspace/user-riscv64.ld" ;;
+        loongarch64) user_ld="$SRC/crates/userspace/user-loongarch64.ld" ;;
+    esac
+
     for b in "${bins[@]}"; do
-        if cargo build --release --bin "$b" --target "$kernel_target_str" \
+        if RUSTFLAGS="-C link-arg=-T$user_ld -C link-arg=-no-pie" cargo build --release --bin "$b" --target "$kernel_target_str" \
             2>>"$LOG_DIR/${arch}-bins.log" >/dev/null; then
             :
         else
             echo "warn: failed to build bin $b for $arch" >&2
         fi
     done
+
+    # 3b. Build the ring-3 userspace: ulib + uinit + ush + busybox-style
+    #     applets (int-0x80 ABI, linked via the per-arch user linker script).
+    RUSTFLAGS="-C link-arg=-T$user_ld -C link-arg=-no-pie" cargo build --release -p ruinit -p rush -p rapplets \
+        --target "$kernel_target_str" \
+        2>&1 | tee "$LOG_DIR/${arch}-userspace.log"
 
     # 4. Stage binaries into the system tree.
     stage_binaries "$arch" "$out"
@@ -217,8 +256,12 @@ build_arch() {
     # 7. Create default /etc/rc.
     create_rc_script "$out/system/etc"
 
-    # 8. Build initramfs cpio archive.
+    # 8. Build initramfs cpio archive. It must live on the ESP under
+    #    EFI/MINIX: the bootloader loads it from there before ExitBootServices.
+    #    Build outside the system tree (find would include the archive).
     assemble_initramfs "$out/system" "$out/initramfs.cpio" || true
+    mkdir -p "$out/system/EFI/MINIX"
+    cp "$out/initramfs.cpio" "$out/system/EFI/MINIX/initramfs.cpio"
 
     # 9. boot.cfg.
     cat > "$out/system/EFI/MINIX/boot.cfg" <<EOF
@@ -244,7 +287,7 @@ if [[ $# -lt 1 ]]; then
     echo "  clean                       remove build/ and logs/"
     echo "  all                         build every supported architecture"
     echo "  <arch>                      build a single architecture"
-    echo "                              (one of: x86_64, aarch64, i386, riscv64, loongarch64)"
+    echo "                              (one of: x86_64, aarch64, riscv64, loongarch64)"
     echo "  check <arch>                run cargo check on the workspace for <arch>"
     echo "  iso <arch>                  build only the ISO/IMG for <arch> (assumes ELF exists)"
     echo ""
@@ -264,7 +307,7 @@ case "$cmd" in
         echo "cleaned $BUILD and $LOG_DIR"
         ;;
     all)
-        for a in x86_64 aarch64 i386 riscv64 loongarch64; do
+        for a in x86_64 aarch64 riscv64 loongarch64; do
             build_arch "$a" || echo "build of $a failed"
         done
         ;;
@@ -277,7 +320,7 @@ case "$cmd" in
     iso)
         arch="${1:-x86_64}"
         out="$BUILD/$arch"
-        cargo run --release -p isoimage -- "$arch" "$out/system" "$out" \
+        ( cd "$SRC" && cargo run --release -p isoimage -- "$arch" "$out/system" "$out" ) \
             2>&1 | tee "$LOG_DIR/${arch}-iso.log"
         ;;
     *)
