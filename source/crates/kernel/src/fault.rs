@@ -143,6 +143,10 @@ fn kill_current(slot: usize) -> ! {
 #[no_mangle]
 pub extern "C" fn timer_irq_hook(_frame: *const u64, cs: u64) -> u64 {
     let _n = KTICKS.fetch_add(1, Ordering::Relaxed);
+    // COM1 input shares the keyboard queue. Polling here wakes a blocked
+    // reader even while only the idle task runs; UART IRQ4 is not installed.
+    #[cfg(target_arch = "x86_64")]
+    usys::poll_serial_input();
     // Preempt user code (RPL3) always; in kernel mode (RPL0) also when a
     // console waiter is pending, so keypresses wake a blocked shell even
     // when only the idle task is runnable.
