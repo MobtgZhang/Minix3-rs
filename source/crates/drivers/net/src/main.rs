@@ -254,6 +254,7 @@ static mut TX_TAIL: u16 = 0;
 
 /// Read a byte from an I/O port.
 #[inline(always)]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
     core::arch::asm!(
@@ -267,6 +268,7 @@ unsafe fn inb(port: u16) -> u8 {
 
 /// Write a byte to an I/O port.
 #[inline(always)]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn outb(port: u16, value: u8) {
     core::arch::asm!(
         "outb %al, %dx",
@@ -278,6 +280,7 @@ unsafe fn outb(port: u16, value: u8) {
 
 /// Read a 32-bit value from an I/O port.
 #[inline(always)]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn inl(port: u16) -> u32 {
     let value: u32;
     core::arch::asm!(
@@ -291,6 +294,7 @@ unsafe fn inl(port: u16) -> u32 {
 
 /// Write a 32-bit value to an I/O port.
 #[inline(always)]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn outl(port: u16, value: u32) {
     core::arch::asm!(
         "outl %eax, %dx",
@@ -302,6 +306,7 @@ unsafe fn outl(port: u16, value: u32) {
 
 /// Read a 16-bit value from an I/O port.
 #[inline(always)]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn inw(port: u16) -> u16 {
     let value: u16;
     core::arch::asm!(
@@ -315,6 +320,7 @@ unsafe fn inw(port: u16) -> u16 {
 
 /// Write a 16-bit value to an I/O port.
 #[inline(always)]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn outw(port: u16, value: u16) {
     core::arch::asm!(
         "outw %ax, %dx",
@@ -323,6 +329,27 @@ unsafe fn outw(port: u16, value: u16) {
         options(att_syntax, nomem, nostack, preserves_flags)
     );
 }
+
+// Non-x86 builds have no port I/O. Reads behave like an absent device
+// (all-ones, the same convention the PCI driver uses), writes are dropped.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn inb(_port: u16) -> u8 { 0xFF }
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn outb(_port: u16, _value: u8) {}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn inl(_port: u16) -> u32 { 0xFFFF_FFFF }
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn outl(_port: u16, _value: u32) {}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn inw(_port: u16) -> u16 { 0xFFFF }
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn outw(_port: u16, _value: u16) {}
 
 /// Read a 32-bit value from PCI config space.
 fn pci_read_config(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {

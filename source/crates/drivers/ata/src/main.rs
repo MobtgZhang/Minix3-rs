@@ -73,6 +73,7 @@ const DISK_SIZE: usize = 256 * 1024 * 1024;
 static mut DISK_BUFFER: [u8; DISK_SIZE] = [0u8; DISK_SIZE];
 
 /// Read a byte from an I/O port.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
@@ -86,6 +87,7 @@ unsafe fn inb(port: u16) -> u8 {
 }
 
 /// Write a byte to an I/O port.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn outb(port: u16, value: u8) {
     core::arch::asm!(
@@ -97,6 +99,7 @@ unsafe fn outb(port: u16, value: u8) {
 }
 
 /// Read a 16-bit word from an I/O port.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn inw(port: u16) -> u16 {
     let value: u16;
@@ -110,6 +113,7 @@ unsafe fn inw(port: u16) -> u16 {
 }
 
 /// Write a 16-bit word to an I/O port.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn outw(port: u16, value: u16) {
     core::arch::asm!(
@@ -119,6 +123,21 @@ unsafe fn outw(port: u16, value: u16) {
         options(att_syntax, nomem, nostack, preserves_flags)
     );
 }
+
+// Non-x86 builds have no port I/O. Reads behave like an absent device
+// (all-ones), writes are dropped: no ATA disk is reported.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn inb(_port: u16) -> u8 { 0xFF }
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn outb(_port: u16, _value: u8) {}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn inw(_port: u16) -> u16 { 0xFFFF }
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+#[inline(always)]
+unsafe fn outw(_port: u16, _value: u16) {}
 
 /// Poll the status register until BSY is cleared and DRQ is set.
 /// Returns true if ready for data transfer, false on error.
@@ -133,7 +152,7 @@ unsafe fn poll_status(timeout: u32) -> bool {
         if count > timeout {
             return false;
         }
-        core::arch::asm!("nop", options(nomem, nostack, preserves_flags));
+        core::hint::spin_loop();
     }
 }
 
@@ -149,7 +168,7 @@ unsafe fn wait_not_busy(timeout: u32) -> bool {
         if count > timeout {
             return false;
         }
-        core::arch::asm!("nop", options(nomem, nostack, preserves_flags));
+        core::hint::spin_loop();
     }
 }
 

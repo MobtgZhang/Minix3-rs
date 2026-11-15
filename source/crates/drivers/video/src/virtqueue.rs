@@ -460,7 +460,7 @@ impl Virtqueue {
             }
             // Yield to other processing
             unsafe {
-                core::arch::asm!("pause", options(nomem, nostack, preserves_flags));
+                core::hint::spin_loop();
             }
         }
         None

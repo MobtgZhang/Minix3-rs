@@ -63,6 +63,7 @@ static mut ESCAPE_RECEIVED: bool = false;
 
 /// Read a byte from an I/O port.
 #[inline(always)]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
     core::arch::asm!(
@@ -74,8 +75,16 @@ unsafe fn inb(port: u16) -> u8 {
     value
 }
 
+/// Non-x86 builds have no port I/O; reads behave like an absent device.
+#[inline(always)]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+unsafe fn inb(_port: u16) -> u8 {
+    0xFF
+}
+
 /// Write a byte to an I/O port.
 #[inline(always)]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn outb(port: u16, value: u8) {
     core::arch::asm!(
         "outb %al, %dx",
@@ -84,6 +93,11 @@ unsafe fn outb(port: u16, value: u8) {
         options(att_syntax, nomem, nostack, preserves_flags)
     );
 }
+
+/// Non-x86 builds have no port I/O; writes are dropped.
+#[inline(always)]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+unsafe fn outb(_port: u16, _value: u8) {}
 
 /// Scan code to ASCII translation table (Set 1).
 /// Maps make codes to ASCII characters. 0 means no translation.

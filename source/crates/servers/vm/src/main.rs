@@ -292,7 +292,7 @@ fn raw_syscall(nr: u32, args: &[u64; 6]) -> i32 {
             "syscall 0",
             nr = in(reg) nr as u64,
             a = in(reg) args.as_ptr() as u64,
-            lateout("a0") ret,
+            lateout("$a0") ret,
             options(nostack, preserves_flags)
         );
     }
