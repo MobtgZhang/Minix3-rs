@@ -97,8 +97,8 @@ pub unsafe fn context_switch(
     asm::switch_context(prev, next)
 }
 
-/// Kernel physical load address (defaults to 1 MiB, overridable).
-pub fn kernel_phys_base() -> usize { 0x100000 }
+/// Kernel physical load address (32 MiB, above firmware low memory).
+pub fn kernel_phys_base() -> usize { 0x02000000 }
 
 /// Allocate a physical page frame. The kernel owns the physical
 /// allocator; the architecture crate just forwards the call.

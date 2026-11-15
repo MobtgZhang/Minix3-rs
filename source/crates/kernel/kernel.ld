@@ -2,7 +2,7 @@
  *
  * The bootloader copies each PT_LOAD segment to its physical address
  * (`p_paddr`) and zero-fills the bss tail, so the image is linked at
- * 1 MiB — the value returned by `arch::x86_64::kernel_phys_base()`.
+ * 32 MiB on x86_64 — the value returned by `arch::x86_64::kernel_phys_base()`.
  * Addresses are physical/virtual identical (the kernel runs on the
  * UEFI identity map).
  *
@@ -15,7 +15,7 @@ ENTRY(_start)
 SECTIONS
 {
     /* KERNEL_PHYS_BASE is supplied by build.rs per target architecture:
-     * x86_64 0x00100000, aarch64 0x40000000, riscv64 0x80000000,
+     * x86_64 0x02000000, aarch64 0x40000000, riscv64 0x80000000,
      * loongarch64 0x00100000. */
     . = KERNEL_PHYS_BASE;
 

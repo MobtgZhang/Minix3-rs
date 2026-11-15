@@ -6,7 +6,7 @@
 //! native C calling convention, so the pointer arrives in `rdi` (x86),
 //! `x0` (AArch64), `a0` (RISC-V) or `$a0` (LoongArch).
 //!
-//! Linking: `kernel.ld` places the image at 1 MiB physical (see
+//! Linking: `kernel.ld` places the image at the per-architecture RAM base (see
 //! `arch::kernel_phys_base`). The kernel runs on the UEFI identity map
 //! captured in `BootInfo` until `arch::init()` installs its own MMU.
 //!

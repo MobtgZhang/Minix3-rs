@@ -9,7 +9,7 @@ use std::path::PathBuf;
 /// lie inside the firmware's usable RAM and match `arch::kernel_phys_base()`.
 fn kernel_phys_base(arch: &str) -> Option<u64> {
     match arch {
-        "x86_64" => Some(0x00100000),
+        "x86_64" => Some(0x02000000),
         "aarch64" => Some(0x40000000),
         "riscv64" => Some(0x80000000),
         "loongarch64" => Some(0x00100000),
