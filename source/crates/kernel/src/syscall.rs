@@ -443,8 +443,7 @@ fn sys_sendnb(args: &[u64]) -> SysResult {
     if ipc::try_deliver(dest, caller, &msg) {
         Ok(0)
     } else {
-        // Non-blocking send: drop and report success.
-        Ok(0)
+        Err(Error::Again)
     }
 }
 
@@ -458,11 +457,9 @@ fn sys_receive(args: &[u64]) -> SysResult {
     // This delivers any queued async messages to this receiver
     crate::kernel_missing::process_async_sends_for_receiver(caller);
 
-    if let Some((s, msg)) = ipc::drain(caller) {
+    if let Some((_s, msg)) = ipc::drain_from(caller, src) {
         write_msg(args, &msg)?;
-        if src.0 == common::consts::ANY_ENDPOINT || s == src {
-            return Ok(0);
-        }
+        return Ok(0);
     }
     Err(Error::Again)
 }
@@ -477,7 +474,7 @@ fn sys_sendrec(args: &[u64]) -> SysResult {
     if !ipc::try_deliver(dest, caller, &msg) {
         return Err(Error::Again);
     }
-    if let Some((_s, reply)) = ipc::drain(caller) {
+    if let Some((_s, reply)) = ipc::drain_reply(caller, dest) {
         write_msg(args, &reply)?;
         Ok(0)
     } else {
@@ -487,12 +484,13 @@ fn sys_sendrec(args: &[u64]) -> SysResult {
 
 fn sys_notify(args: &[u64]) -> SysResult {
     let dest = Endpoint::new(args[0] as u32);
-    let mut msg = RawMessage::zeroed();
-    msg.set_m_type(common::consts::NOTIFY_MESSAGE);
-    if ipc::try_deliver(dest, Endpoint::new(0), &msg) {
+    let caller = crate::proc::schedule::current()
+        .map(|p| p.endpoint)
+        .unwrap_or_else(|| Endpoint::new(common::consts::SYSTEM_ENDPOINT));
+    if ipc::notify_from(dest, caller) {
         Ok(0)
     } else {
-        Ok(0)
+        Err(Error::BadEndpoint)
     }
 }
 
