@@ -125,39 +125,25 @@ pub fn init(boot_info: &BootInfo, reserved_count: usize) {
     // the loaded kernel image, the bootloader scratch pool (kernel ELF +
     // initrd), the BootInfo page, and the graphical framebuffer.
     let fb_start = boot_info.fb.addr;
-    let fb_end = fb_start + boot_info.fb.height as u64 * boot_info.fb.pitch as u64;
+    let fb_end = fb_start.saturating_add(boot_info.fb.height as u64 * boot_info.fb.pitch as u64);
     let reserved: [(u64, u64); 5] = [
         (boot_info.kernel_load_start, boot_info.kernel_load_end),
         (boot_info.boot_pool_start, boot_info.boot_pool_end),
         (boot_info.bootinfo_start, boot_info.bootinfo_end),
-        (boot_info.initrd_addr, boot_info.initrd_addr + boot_info.initrd_size),
+        (boot_info.initrd_addr, boot_info.initrd_addr.saturating_add(boot_info.initrd_size)),
         (fb_start, fb_end),
     ];
 
     let is_reserved = |addr: u64| -> bool {
-        reserved.iter().any(|&(s, e)| s < e && addr >= s && addr < e)
+        reserved.iter().any(|&(s, e)| s < e && addr < e && s < addr + FRAME_SIZE as u64)
     };
 
-    for entry in &boot_info.memory_map[..boot_info.memory_map_len] {
-        let start = entry.phys_start;
-        let count = entry.page_count;
-        let bytes = count * (FRAME_SIZE as u64);
-        total_bytes += bytes;
-        if matches!(entry.mem_type, 1 | 2 | 7 | 9) {
-            let end = start + bytes;
-            // Never expose the low 1 MiB (firmware/legacy) to the allocator.
-            let s = start.max(1u64 << 20);
-            if s >= end {
-                continue;
-            }
-            let first = (s / (FRAME_SIZE as u64)) as usize;
-            let last = first + ((end - s) / (FRAME_SIZE as u64)) as usize;
-            for p in first..last {
-                let addr = (p as u64) * (FRAME_SIZE as u64);
-                if is_reserved(addr) {
-                    continue;
-                }
-                alloc.dealloc(p);
+    for entry in &boot_info.memory_map[..boot_info.memory_map_len.min(boot_info.memory_map.len())] {
+        total_bytes = total_bytes.saturating_add(entry.page_count.saturating_mul(FRAME_SIZE as u64));
+        for page in common::boot_info::allocatable_frames(entry, MAX_FRAMES) {
+            let addr = page as u64 * FRAME_SIZE as u64;
+            if !is_reserved(addr) && !alloc.test(page) {
+                alloc.dealloc(page);
                 usable_frames += 1;
                 usable_bytes += FRAME_SIZE as u64;
             }

@@ -5,8 +5,6 @@
 //! the need for the bootloader to depend on the kernel crate, and
 //! the kernel to depend on the bootloader.
 
-
-
 /// One entry from the UEFI memory map.
 #[derive(Copy, Clone, Debug)]
 #[repr(C)]
@@ -94,7 +92,13 @@ impl BootInfo {
                 mem_type: 0,
                 attribute: 0,
             }; 256],
-            fb: FramebufferInfo { addr: 0, width: 0, height: 0, pitch: 0, bpp: 0 },
+            fb: FramebufferInfo {
+                addr: 0,
+                width: 0,
+                height: 0,
+                pitch: 0,
+                bpp: 0,
+            },
             rsdp_addr: 0,
             cmdline_addr: 0,
             kernel_free_start: 0,
@@ -109,9 +113,9 @@ impl BootInfo {
     /// Total usable memory in bytes.
     pub fn total_memory(&self) -> u64 {
         let mut total = 0u64;
-        for entry in &self.memory_map[..self.memory_map_len] {
+        for entry in &self.memory_map[..self.memory_map_len.min(self.memory_map.len())] {
             if is_usable(entry.mem_type) {
-                total += entry.page_count * (PAGE_SIZE as u64);
+                total = total.saturating_add(entry.page_count.saturating_mul(PAGE_SIZE as u64));
             }
         }
         total
@@ -121,5 +125,28 @@ impl BootInfo {
 const PAGE_SIZE: usize = 4096;
 
 fn is_usable(mem_type: u32) -> bool {
-    matches!(mem_type, 1 | 2 | 7 | 9)
+    matches!(mem_type, 1 | 2 | 7)
+}
+
+/// Frame indices available after firmware handoff, clipped to allocator capacity.
+/// ACPI reclaim/NVS and runtime memory stay reserved until their owners release
+/// them. Only whole pages are returned, even for malformed unaligned entries.
+pub fn allocatable_frames(entry: &MemoryMapEntry, max_frames: usize) -> core::ops::Range<usize> {
+    const PAGE: u64 = PAGE_SIZE as u64;
+    if !is_usable(entry.mem_type) || entry.attribute & (1u64 << 63) != 0 {
+        return 0..0;
+    }
+    let Some(bytes) = entry.page_count.checked_mul(PAGE) else {
+        return 0..0;
+    };
+    let Some(end) = entry.phys_start.checked_add(bytes) else {
+        return 0..0;
+    };
+    let first = entry
+        .phys_start
+        .max(1 << 20)
+        .div_ceil(PAGE)
+        .min(max_frames as u64) as usize;
+    let last = (end / PAGE).min(max_frames as u64) as usize;
+    first..last.max(first)
 }
