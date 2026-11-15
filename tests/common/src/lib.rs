@@ -16,3 +16,4 @@ mod endpoint_tests;
 mod error_tests;
 mod message_tests;
 mod posix_tests;
+mod boot_info_tests;
