@@ -1,59 +1,56 @@
 #!/usr/bin/env bash
-# QEMU launch script for Minix3-Rust.
-
+# UEFI QEMU runner. TCG is the default so this also works without /dev/kvm.
 set -euo pipefail
-
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ARCH="${1:-x86_64}"
-BUILD_DIR="${2:-build/$ARCH}"
+BUILD_DIR="${2:-$ROOT/build/$ARCH}"
+MEDIA="${MEDIA:-disk}"
+SMP="${SMP:-1}"
+
+choose_firmware() {
+    if [[ -n "${FIRMWARE:-}" ]]; then
+        [[ -f "$FIRMWARE" ]] || { echo "Firmware not found: $FIRMWARE" >&2; exit 1; }
+        return
+    fi
+    local candidate
+    for candidate in "$@"; do
+        if [[ -f "$candidate" ]]; then FIRMWARE="$candidate"; return; fi
+    done
+    echo "UEFI firmware not found for $ARCH; set FIRMWARE=/absolute/path" >&2
+    exit 1
+}
 
 case "$ARCH" in
     x86_64)
-        OVMF="${OVMF:-/usr/share/ovmf/OVMF_CODE.fd}"
-        if [[ ! -f "$OVMF" ]]; then
-            OVMF="$(find /usr/share -name "OVMF_CODE.fd" 2>/dev/null | head -n1)"
-        fi
-        exec qemu-system-x86_64 \
-            -enable-kvm -machine q35,accel=kvm \
-            -cpu host -m 1024 -smp 2 \
-            -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
-            -drive format=raw,file="$BUILD_DIR/image.img",if=virtio \
-            -serial stdio -display none
+        choose_firmware "${OVMF:-/usr/share/qemu/OVMF.fd}" /usr/share/OVMF/OVMF_CODE.fd /usr/share/ovmf/OVMF_CODE.fd
+        emulator=qemu-system-x86_64
+        machine=(-machine "q35,accel=${ACCEL:-tcg}" -cpu "${CPU:-max}")
+        firmware=(-drive "if=pflash,format=raw,readonly=on,file=$FIRMWARE")
         ;;
     aarch64)
-        exec qemu-system-aarch64 \
-            -machine virt,gic-version=3,accel=tcg \
-            -cpu cortex-a72 -m 1024 -smp 4 \
-            -bios /usr/share/qemu-efi/QEMU_EFI.fd \
-            -drive format=raw,file="$BUILD_DIR/image.img",if=virtio \
-            -serial stdio -display none
+        choose_firmware /usr/share/AAVMF/AAVMF_CODE.no-secboot.fd /usr/share/AAVMF/AAVMF_CODE.fd /usr/share/qemu-efi/QEMU_EFI.fd
+        emulator=qemu-system-aarch64
+        machine=(-machine virt,gic-version=2,accel=tcg -cpu cortex-a72)
+        firmware=(-drive "if=pflash,format=raw,readonly=on,file=$FIRMWARE")
         ;;
     riscv64)
-        exec qemu-system-riscv64 \
-            -machine virt,accel=tcg \
-            -m 1024 -smp 4 \
-            -bios /usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd \
-            -drive format=raw,file="$BUILD_DIR/image.img",if=virtio \
-            -serial stdio -display none
-        ;;
-    i386)
-        OVMF32="${OVMF32:-/usr/share/ovmf/OVMF32_CODE.fd}"
-        exec qemu-system-i386 \
-            -machine q35,accel=tcg \
-            -m 512 -smp 1 \
-            -drive if=pflash,format=raw,readonly=on,file="$OVMF32" \
-            -drive format=raw,file="$BUILD_DIR/image.img",if=ide \
-            -serial stdio -display none
+        choose_firmware /usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd
+        emulator=qemu-system-riscv64
+        machine=(-machine virt,accel=tcg)
+        firmware=(-bios "$FIRMWARE")
         ;;
     loongarch64)
-        exec qemu-system-loongarch64 \
-            -machine virt,accel=tcg \
-            -m 1024 -smp 4 \
-            -bios /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd \
-            -drive format=raw,file="$BUILD_DIR/image.img",if=virtio \
-            -serial stdio -display none
+        choose_firmware /usr/share/qemu-efi-loongarch64/QEMU_EFI.fd
+        emulator=qemu-system-loongarch64
+        machine=(-machine virt,accel=tcg)
+        firmware=(-bios "$FIRMWARE")
         ;;
-    *)
-        echo "unsupported arch: $ARCH" >&2
-        exit 1
-        ;;
+    *) echo "unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
+case "$MEDIA" in
+    disk) medium=(-drive "format=raw,file=$BUILD_DIR/image.img,if=virtio,snapshot=on") ;;
+    iso) medium=(-cdrom "$BUILD_DIR/image.iso" -boot d) ;;
+    *) echo "MEDIA must be disk or iso" >&2; exit 1 ;;
+esac
+exec "$emulator" "${machine[@]}" -m "${MEMORY:-1024}" -smp "$SMP" \
+    "${firmware[@]}" "${medium[@]}" -net none -no-reboot -monitor none -serial stdio -display none
