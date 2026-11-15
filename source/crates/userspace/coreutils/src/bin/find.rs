@@ -428,7 +428,7 @@ fn parse_args(args: &[*const u8]) -> (Vec<Vec<u8>>, FindOptions) {
     
     let mut i = 0;
     while i < args.len() {
-        let arg = unsafe { CStr::from_ptr(args[i] as *const i8) };
+        let arg = unsafe { CStr::from_ptr(args[i] as *const core::ffi::c_char) };
         let arg_bytes = arg.to_bytes();
         
         if arg_bytes.is_empty() {
@@ -439,14 +439,14 @@ fn parse_args(args: &[*const u8]) -> (Vec<Vec<u8>>, FindOptions) {
         match arg_bytes {
             b"-name" => {
                 if i + 1 < args.len() {
-                    let next = unsafe { CStr::from_ptr(args[i + 1] as *const i8) };
+                    let next = unsafe { CStr::from_ptr(args[i + 1] as *const core::ffi::c_char) };
                     options.name = Some(next.to_bytes().to_vec());
                     i += 1;
                 }
             }
             b"-type" => {
                 if i + 1 < args.len() {
-                    let next = unsafe { CStr::from_ptr(args[i + 1] as *const i8) };
+                    let next = unsafe { CStr::from_ptr(args[i + 1] as *const core::ffi::c_char) };
                     let t = next.to_bytes();
                     if !t.is_empty() {
                         options.type_filter = Some(t[0] as char);
@@ -456,7 +456,7 @@ fn parse_args(args: &[*const u8]) -> (Vec<Vec<u8>>, FindOptions) {
             }
             b"-maxdepth" => {
                 if i + 1 < args.len() {
-                    let next = unsafe { CStr::from_ptr(args[i + 1] as *const i8) };
+                    let next = unsafe { CStr::from_ptr(args[i + 1] as *const core::ffi::c_char) };
                     if let Ok(s) = core::str::from_utf8(next.to_bytes()) {
                         if let Ok(n) = s.parse::<usize>() {
                             options.max_depth = n;
