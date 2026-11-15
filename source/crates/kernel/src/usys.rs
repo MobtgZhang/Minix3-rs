@@ -272,6 +272,22 @@ pub fn console_input(ch: u8) {
     let _ = KB_QUEUE.lock().push(ch);
     CONSOLE_PENDING.store(true, Ordering::Relaxed);
 }
+/// Poll COM1 from the timer without waiting on a queue held by interrupted code.
+#[cfg(target_arch = "x86_64")]
+pub fn poll_serial_input() {
+    if !console_user_mode() { return; }
+    let Some(mut queue) = KB_QUEUE.try_lock() else { return; };
+    for _ in 0..64 {
+        match arch::x86_64::serial::getc() {
+            Some(ch) => {
+                let _ = queue.push(if ch == b'\r' { b'\n' } else { ch });
+                CONSOLE_PENDING.store(true, Ordering::Relaxed);
+            }
+            None => break,
+        }
+    }
+}
+
 static CONSOLE_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -856,7 +872,12 @@ unsafe fn sys_read(slot: usize, fd: u64, buf: u64, len: u64) -> i64 {
             let mut n = 0usize;
             loop {
                 // Poll the queue; if empty, block and let the scheduler run.
-                if let Some(ch) = KB_QUEUE.lock().pop() {
+                // IRQ1 also writes this queue. Drop its guard before restoring
+                // interrupts so a keyboard interrupt cannot spin on our lock.
+                let was_enabled = arch::disable_irqs();
+                let next_char = KB_QUEUE.lock().pop();
+                arch::restore_irqs(was_enabled);
+                if let Some(ch) = next_char {
                     unsafe { core::ptr::write_volatile(out.add(n), ch) };
                     n += 1;
                     if n >= len as usize {
@@ -1203,6 +1224,13 @@ pub fn exec_image(slot: usize, path: &str, argv: &[Vec<u8>]) -> Result<(), i64> 
     };
     if let Err(e) = exec::validate_elf_header(&ehdr) {
         return Err(e.errno() as i64 * -1);
+    }
+
+    // Reject oversized argument stacks before allocating or replacing an address space.
+    let argument_bytes = argv.iter().try_fold(0usize, |size, arg| size.checked_add(arg.len())?.checked_add(1))
+        .ok_or(-7i64)?; // E2BIG
+    if argv.len() > exec::MAX_ARGS || argument_bytes > exec::MAX_ARG_ENV_SIZE {
+        return Err(-7);
     }
 
     // Fresh address space (kernel half + kernel identity entries copied).
