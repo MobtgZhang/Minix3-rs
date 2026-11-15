@@ -674,7 +674,7 @@ fn parse_args(args: &[*const u8]) -> (GzipOptions, Vec<Vec<u8>>) {
     
     let mut i = 0;
     while i < args.len() {
-        let arg = unsafe { CStr::from_ptr(args[i] as *const i8) };
+        let arg = unsafe { CStr::from_ptr(args[i] as *const core::ffi::c_char) };
         let arg_bytes = arg.to_bytes();
         
         if arg_bytes.is_empty() {
