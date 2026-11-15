@@ -1,0 +1,53 @@
+# Minix3-Rust bootloader — cross-architecture link configuration.
+#
+# x86_64 and aarch64 build against the upstream `*-unknown-uefi`
+# targets, where rust-lld emits a real PE32+ EFI application directly
+# and needs no configuration here.
+#
+# RISC-V64 and LoongArch64 have no upstream `*-unknown-uefi` Rust
+# target, so — following the approach used by the nt61-core project —
+# the bootloader is linked as a static ELF for the `*-unknown-none`
+# targets and converted to a PE32+ image afterwards by `tools/efiwrap`:
+#
+#   * `--entry=efi_main` anchors the entry symbol the `uefi` crate
+#     exports (`#[unsafe(export_name = "efi_main")]`). Without it
+#     rust-lld warns about a missing `_start` and garbage-collects the
+#     entire program.
+#   * `--emit-relocs` keeps the static relocation records of every
+#     absolute 64-bit word the linker resolved; `efiwrap` turns those
+#     (`R_RISCV_64` / `R_LARCH_64`) plus non-zero `.got` slots into a
+#     real PE `.reloc` section so EDK2's PE/COFF loader can relocate
+#     the image when it cannot be placed at its preferred base. This
+#     requires `-C strip=none` because `--strip-all` (cargo's release
+#     default) and `--emit-relocs` are mutually exclusive in lld.
+#   * `--image-base` chooses a preferred base that is valid RAM on the
+#     reference QEMU machine (see tools/qemu/run.sh):
+#       - riscv64 `virt`: RAM starts at 0x80000000; OpenSBI occupies
+#         the first 2 MiB, so 0x88010000 leaves a clean 64 KiB-aligned
+#         PE ImageBase of 0x88000000.
+#       - loongarch64 `virt`: low RAM starts at 0x0020000000, so
+#         0x20010000 yields a PE ImageBase of 0x20000000.
+#     The linker is told one page above the intended PE ImageBase
+#     because efiwrap reserves the first page for the PE headers.
+#     If the preferred base is unavailable, the `.reloc` section lets
+#     the firmware load the image anywhere.
+#
+# NOTE: Cargo only honours `.cargo/config.toml` from the current
+# directory and its ancestors, so `build.sh` runs the bootloader build
+# from this crate directory — not from the workspace root.
+
+[target.riscv64gc-unknown-none-elf]
+rustflags = [
+    "-C", "link-arg=--entry=efi_main",
+    "-C", "link-arg=--image-base=0x88010000",
+    "-C", "link-arg=--emit-relocs",
+    "-C", "strip=none",
+]
+
+[target.loongarch64-unknown-none]
+rustflags = [
+    "-C", "link-arg=--entry=efi_main",
+    "-C", "link-arg=--image-base=0x20010000",
+    "-C", "link-arg=--emit-relocs",
+    "-C", "strip=none",
+]

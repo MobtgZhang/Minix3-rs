@@ -1,0 +1,15 @@
+[package]
+name = "efiwrap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Host-side build tool: converts a statically linked riscv64 / loongarch64
+# bootloader ELF into a real PE32+ UEFI application. It is a plain host
+# binary and must never be compiled for a bare-metal target.
+[[bin]]
+name = "efiwrap"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"

@@ -165,6 +165,21 @@ fn efi_main() -> Status {
         pages,
     ) {
         uefi::println!("bootloader: cannot reserve kernel span: {:?}", error);
+        // Dump the firmware memory map to diagnose allocation failures
+        // (e.g. the kernel base colliding with a firmware reservation).
+        uefi::println!("bootloader: UEFI memory map:");
+        use uefi::mem::memory_map::MemoryMap;
+        if let Ok(map) = boot::memory_map(MemoryType::LOADER_DATA) {
+            for desc in map.entries() {
+                uefi::println!(
+                    "  type={:?} start={:#x} pages={} attr={:#x}",
+                    desc.ty,
+                    desc.phys_start,
+                    desc.page_count,
+                    desc.att.bits()
+                );
+            }
+        }
         return error.status();
     }
     // SAFETY: AllocatePages reserved the whole validated physical span;

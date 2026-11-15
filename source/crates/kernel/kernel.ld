@@ -15,7 +15,7 @@ ENTRY(_start)
 SECTIONS
 {
     /* KERNEL_PHYS_BASE is supplied by build.rs per target architecture:
-     * x86_64 0x02000000, aarch64 0x40000000, riscv64 0x80000000,
+     * x86_64 0x02000000, aarch64 0x40000000, riscv64 0x84000000,
      * loongarch64 0x00100000. */
     . = KERNEL_PHYS_BASE;
 

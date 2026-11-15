@@ -19,7 +19,16 @@ use core::ptr;
 use crate::interrupt::InterruptController;
 
 /// LS7A interrupt controller MMIO base (assumed).
+///
+/// QEMU's `loongarch` **virt** board does not implement an EXTIOI register
+/// block at this address — device interrupts there go through the CPU's
+/// built-in EI controller instead. Touching the address raises #ADE, so all
+/// EXTIOI access is gated behind [`EXTIOI_PRESENT`] (false until a board
+/// that actually exposes the block is supported).
 const LS7A_INT_BASE: *mut u32 = 0x1FE00100 as *mut u32;
+
+/// Whether the EXTIOI register block is actually present. QEMU virt: no.
+const EXTIOI_PRESENT: bool = false;
 
 /// Register offsets (32-bit stride).
 const REG_IRQ_ENABLE_SET: usize = 0x00;
@@ -43,6 +52,10 @@ pub struct Ls7a;
 
 impl InterruptController for Ls7a {
     fn init() {
+        if !EXTIOI_PRESENT {
+            common::info!("ls7a: EXTIOI register block absent on this board; skipping init");
+            return;
+        }
         unsafe {
             // Mask all IRQs first, then clear any stale pending state.
             irq_write(REG_IRQ_ENABLE_CLEAR, 0xFFFF_FFFF);
@@ -56,7 +69,7 @@ impl InterruptController for Ls7a {
     }
 
     fn enable(irq: u32) {
-        if irq >= 32 {
+        if irq >= 32 || !EXTIOI_PRESENT {
             return;
         }
         unsafe {
@@ -65,7 +78,7 @@ impl InterruptController for Ls7a {
     }
 
     fn disable(irq: u32) {
-        if irq >= 32 {
+        if irq >= 32 || !EXTIOI_PRESENT {
             return;
         }
         unsafe {
@@ -76,7 +89,7 @@ impl InterruptController for Ls7a {
     fn ack(irq: u32) {
         // On the LS7A the pending bit doubles as the interrupt acknowledgement:
         // writing the pending-clear register acknowledges the line.
-        if irq >= 32 {
+        if irq >= 32 || !EXTIOI_PRESENT {
             return;
         }
         unsafe {
@@ -90,6 +103,9 @@ impl InterruptController for Ls7a {
     }
 
     fn next_pending() -> Option<u32> {
+        if !EXTIOI_PRESENT {
+            return None;
+        }
         unsafe {
             let pending = irq_read(REG_IRQ_PENDING) & irq_read(REG_IRQ_ENABLE_SET);
             if pending != 0 {

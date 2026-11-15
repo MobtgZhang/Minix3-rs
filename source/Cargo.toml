@@ -101,6 +101,7 @@ members = [
     "crates/userspace/miscutil",
     "tools/isoimage",
     "tools/build",
+    "tools/efiwrap",
 ]
 
 [workspace.package]

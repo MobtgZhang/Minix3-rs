@@ -20,18 +20,36 @@ LOG_DIR="$ROOT/logs"
 mkdir -p "$LOG_DIR" "$BUILD"
 
 # Convert architecture to UEFI triple and image name.
+#
+# x86_64 and aarch64 build against the upstream `*-unknown-uefi`
+# targets (rust-lld emits a real PE32+ EFI application directly).
+# RISC-V64 and LoongArch64 have no upstream `*-unknown-uefi` Rust
+# target, so the bootloader is linked as a static ELF for the
+# `*-unknown-none` targets and converted to a PE32+ EFI application by
+# `tools/efiwrap` — the ELF→PE pipeline used by the nt61-core project.
 uefi_target() {
     case "$1" in
         x86_64)      echo "x86_64-unknown-uefi" ;;
         aarch64)     echo "aarch64-unknown-uefi" ;;
-        *) echo "no Rust UEFI target for $1; supply EFI_BOOTLOADER=/absolute/path/to/loader.efi" >&2; return 1 ;;
+        riscv64)     echo "riscv64gc-unknown-none-elf" ;;
+        loongarch64) echo "loongarch64-unknown-none" ;;
+        *) echo "unsupported arch: $1" >&2; return 1 ;;
     esac
 }
 
 # Whether the arch supports a UEFI bootloader build.
 has_uefi_bootloader() {
     case "$1" in
-        x86_64|aarch64) return 0 ;;
+        x86_64|aarch64|riscv64|loongarch64) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Whether the bootloader must be wrapped ELF -> PE32+ by tools/efiwrap
+# (upstream Rust has no `*-unknown-uefi` target for this architecture).
+needs_elf_to_pe() {
+    case "$1" in
+        riscv64|loongarch64) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -54,6 +72,52 @@ efi_name() {
         loongarch64) echo "BOOTLOONGARCH64.EFI" ;;
         *) echo "unsupported arch: $1" >&2; return 1 ;;
     esac
+}
+
+# ─── build_bootloader_efi ─────────────────────────────────────────────
+# Build the UEFI bootloader .efi for an architecture and echo its path.
+#   * x86_64/aarch64: `cargo build --target <arch>-unknown-uefi` emits
+#     a real PE32+ file directly.
+#   * riscv64/loongarch64: no upstream UEFI target — the bootloader
+#     crate links a static ELF (see crates/bootloader/.cargo/config.toml
+#     for the --entry/--image-base/--emit-relocs flags) and
+#     tools/efiwrap converts it into a PE32+ EFI application carrying a
+#     real .reloc section with DIR64 base relocations.
+# EFI_BOOTLOADER overrides the bundled build for any architecture.
+build_bootloader_efi() {
+    local arch="$1"
+    local uefi_target_str log
+    log="$LOG_DIR/${arch}-bootloader.log"
+
+    if [[ -n "${EFI_BOOTLOADER:-}" ]]; then
+        [[ -f "$EFI_BOOTLOADER" ]] || { echo "EFI_BOOTLOADER not found: $EFI_BOOTLOADER" >&2; return 1; }
+        echo "    using external UEFI bootloader: $EFI_BOOTLOADER"
+        echo "$EFI_BOOTLOADER"
+        return 0
+    fi
+
+    uefi_target_str="$(uefi_target "$arch")" || return 1
+    # Cargo only honours .cargo/config.toml from the crate directory
+    # (it holds the riscv64/loongarch64 linker configuration), so the
+    # bootloader build runs from there — not from the workspace root.
+    # All build output goes to the log so stdout only carries the
+    # resulting .efi path (the caller captures it).
+    echo "    building UEFI bootloader for $arch" >&2
+    ( cd "$SRC/crates/bootloader" &&
+      cargo build --release -p bootloader --target "$uefi_target_str" ) \
+        > "$log" 2>&1 || { cat "$log" >&2; return 1; }
+    local bin_dir="$SRC/target/$uefi_target_str/release"
+    if needs_elf_to_pe "$arch"; then
+        [[ -f "$bin_dir/bootloader" ]] || return 1
+        ( cd "$SRC" &&
+          cargo run --release --quiet -p efiwrap -- "$arch" \
+              "$bin_dir/bootloader" "$bin_dir/bootloader.efi" ) \
+            >> "$log" 2>&1 || { cat "$log" >&2; return 1; }
+    else
+        # The upstream *-unknown-uefi targets emit a real PE32+ .efi.
+        [[ -f "$bin_dir/bootloader.efi" ]] || return 1
+    fi
+    echo "$bin_dir/bootloader.efi"
 }
 
 # ─── assemble_initramfs ──────────────────────────────────────────────────
@@ -143,20 +207,12 @@ stage_binaries() {
 # ─── build_arch ───────────────────────────────────────────────────────────
 build_arch() (
     local arch="$1"
-    local uefi_target_str
     local kernel_target_str
-    uefi_target_str="external"
-    if has_uefi_bootloader "$arch"; then
-        uefi_target_str="$(uefi_target "$arch")"
-    elif [[ ! -f "${EFI_BOOTLOADER:-}" ]]; then
-        echo "No Rust UEFI target for $arch. Supply a compatible EFI_BOOTLOADER; refusing an unbootable image." >&2
-        return 1
-    fi
     kernel_target_str="$(kernel_target "$arch")"
     local efi
     efi="$(efi_name "$arch")"
 
-    echo ">>> building $arch (uefi=$uefi_target_str, kernel=$kernel_target_str)"
+    echo ">>> building $arch (kernel=$kernel_target_str)"
 
     local out="$BUILD/$arch"
     # Keep the last successful image if compilation or packaging fails.
@@ -181,14 +237,11 @@ build_arch() (
     cargo build --release -p kernel --features smp --target "$kernel_target_str" \
         2>&1 | tee "$LOG_DIR/${arch}-kernel.log"
 
-    # 2. Build the UEFI bootloader (x86_64/aarch64 only; RISC-V/LoongArch
-    #    need a nightly toolchain with UEFI targets that aren't yet available).
-    if has_uefi_bootloader "$arch"; then
-        cargo build --release -p bootloader --target "$uefi_target_str" \
-            2>&1 | tee "$LOG_DIR/${arch}-bootloader.log"
-    else
-        echo "    using external UEFI bootloader: $EFI_BOOTLOADER"
-    fi
+    # 2. Build the UEFI bootloader. All four architectures are covered:
+    #    x86_64/aarch64 via upstream UEFI targets, riscv64/loongarch64
+    #    via the ELF→PE32+ conversion in tools/efiwrap.
+    local efi_file
+    efi_file="$(build_bootloader_efi "$arch")" || return 1
 
     # 3. Build all user-mode servers, file systems, drivers, and tools.
     local bins=(
@@ -235,12 +288,8 @@ build_arch() (
         cp "$target_dir/kernel" "$out/system/EFI/MINIX/kernel.elf"
     fi
 
-    # 6. Copy the UEFI bootloader.
-    local efi_src="${EFI_BOOTLOADER:-}"
-    if has_uefi_bootloader "$arch"; then
-        efi_src="$SRC/target/$uefi_target_str/release/bootloader.efi"
-    fi
-    cp "$efi_src" "$out/system/EFI/BOOT/$efi"
+    # 6. Copy the UEFI bootloader built in step 2.
+    cp "$efi_file" "$out/system/EFI/BOOT/$efi"
 
     # 7. Create default /etc/rc.
     create_rc_script "$out/system/etc"
@@ -278,6 +327,8 @@ if [[ $# -lt 1 ]]; then
     echo "  <arch>                      build a single architecture"
     echo "                              (one of: x86_64, aarch64, riscv64, loongarch64)"
     echo "  check <arch>                run cargo check on the workspace for <arch>"
+    echo "  efi <arch>                  build only the UEFI bootloader .efi for <arch>"
+    echo "                              (into build/<arch>/efi/BOOT<ARCH>.EFI)"
     echo "  iso <arch>                  build only the ISO/IMG for <arch> (assumes ELF exists)"
     echo ""
     echo "Outputs:"
@@ -304,15 +355,24 @@ case "$cmd" in
         arch="${1:-x86_64}"
         kt="$(kernel_target "$arch")"
         cd "$SRC"
-        cargo check --workspace --exclude bootloader --exclude isoimage --exclude build --features kernel/smp --target "$kt" \
+        cargo check --workspace --exclude bootloader --exclude isoimage --exclude build --exclude efiwrap --features kernel/smp --target "$kt" \
             > "$LOG_DIR/${arch}-check.log" 2>&1
-        cargo check -p isoimage -p build >> "$LOG_DIR/${arch}-check.log" 2>&1
-        if has_uefi_bootloader "$arch"; then
-            cargo check -p bootloader --target "$(uefi_target "$arch")" >> "$LOG_DIR/${arch}-check.log" 2>&1
-        else
-            echo "Bare-metal check only: $arch has no bundled UEFI target."
-        fi
+        cargo check -p isoimage -p build -p efiwrap >> "$LOG_DIR/${arch}-check.log" 2>&1
+        # Every architecture has a bundled UEFI bootloader build now;
+        # riscv64/loongarch64 check against their *-unknown-none targets.
+        cargo check -p bootloader --target "$(uefi_target "$arch")" >> "$LOG_DIR/${arch}-check.log" 2>&1
         echo "check passed: $arch (see $LOG_DIR/${arch}-check.log)"
+        ;;
+    efi)
+        # Build only the UEFI bootloader .efi for one architecture.
+        arch="${1:?architecture required: x86_64|aarch64|riscv64|loongarch64}"
+        has_uefi_bootloader "$arch" || { echo "unsupported arch: $arch" >&2; exit 1; }
+        efi="$(efi_name "$arch")"
+        src="$(build_bootloader_efi "$arch")" || exit 1
+        dest="$BUILD/$arch/efi"
+        mkdir -p "$dest"
+        cp "$src" "$dest/$efi"
+        echo ">>> done: $dest/$efi"
         ;;
     iso)
         arch="${1:-x86_64}"

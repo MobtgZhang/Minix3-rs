@@ -58,7 +58,7 @@ pub unsafe fn context_switch(
     asm::switch_context(prev, next)
 }
 
-pub fn kernel_phys_base() -> usize { 0x80000000 }
+pub fn kernel_phys_base() -> usize { 0x84000000 }
 pub fn paging_alloc() -> Option<usize> { unsafe { crate::mm_phys_alloc() } }
 
 /// Switch the active address space. Sv48 `satp` stores the root physical
