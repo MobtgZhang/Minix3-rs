@@ -184,7 +184,7 @@ impl SerialWriter {
     #[inline]
     fn outb(&mut self, port: u16, value: u8) {
         unsafe {
-            core::arch::asm!("outb %al, %dx", in("al") value, in("dx") port);
+            core::arch::asm!("out dx, al", in("al") value, in("dx") port);
         }
     }
 
@@ -193,7 +193,7 @@ impl SerialWriter {
     fn inb(&mut self, port: u16) -> u8 {
         let value: u8;
         unsafe {
-            core::arch::asm!("inb %dx, %al", in("dx") port, out("al") value);
+            core::arch::asm!("in al, dx", in("dx") port, out("al") value);
         }
         value
     }
@@ -251,7 +251,7 @@ impl SerialReader {
     fn inb(&mut self, port: u16) -> u8 {
         let value: u8;
         unsafe {
-            core::arch::asm!("inb %dx, %al", in("dx") port, out("al") value);
+            core::arch::asm!("in al, dx", in("dx") port, out("al") value);
         }
         value
     }

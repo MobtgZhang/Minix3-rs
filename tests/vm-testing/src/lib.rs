@@ -17,8 +17,7 @@
 //! assert!(output.contains("OK"));
 //! ```
 
-#![cfg(test)]
-#![no_std]
+// These helpers run on the host and manage emulator processes.
 
 pub mod qemu;
 pub mod serial;

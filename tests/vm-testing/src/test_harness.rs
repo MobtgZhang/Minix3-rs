@@ -147,24 +147,24 @@ impl TestSuite {
         let mut serial = SerialWriter::new(0x3F8);
 
         // Print header
-        serial.write_str(b"\n====================\n");
-        serial.write_str(b"Test Suite: ");
-        serial.write_str(self.name.as_bytes());
-        serial.write_str(b"\n====================\n");
+        serial.write_str("\n====================\n");
+        serial.write_str("Test Suite: ");
+        serial.write_str(self.name);
+        serial.write_str("\n====================\n");
 
         // Print each test result
         for (i, test) in self.tests.iter().enumerate() {
             let result = self.results.get(i).copied().unwrap_or(TestResult::Skipped);
-            serial.write_str(result.description().as_bytes());
-            serial.write_str(b" ");
-            serial.write_str(test.name.as_bytes());
-            serial.write_str(b"\n");
+            serial.write_str(result.description());
+            serial.write_str(" ");
+            serial.write_str(test.name);
+            serial.write_str("\n");
         }
 
         // Print summary
-        serial.write_str(b"--------------------\n");
-        serial.write_str(format!("Results: {}/{} passed\n",
-            self.passed_count(), self.total_count()).as_bytes());
+        serial.write_str("--------------------\n");
+        serial.write_str(&format!("Results: {}/{} passed\n",
+            self.passed_count(), self.total_count()));
     }
 }
 
@@ -200,14 +200,14 @@ pub mod assertions {
     }
 
     /// Assert that two values are equal
-    pub fn assert_eq<T: PartialEq>(left: T, right: T, msg: &str) {
+    pub fn assert_eq<T: PartialEq + core::fmt::Debug>(left: T, right: T, msg: &str) {
         if left != right {
             panic!("Assertion failed: {} (left: {:?}, right: {:?})", msg, left, right);
         }
     }
 
     /// Assert that two values are not equal
-    pub fn assert_ne<T: PartialEq>(left: T, right: T, msg: &str) {
+    pub fn assert_ne<T: PartialEq + core::fmt::Debug>(left: T, right: T, msg: &str) {
         if left == right {
             panic!("Assertion failed: {} (both: {:?})", msg, left);
         }
@@ -221,7 +221,7 @@ pub mod assertions {
     }
 
     /// Assert that a value is within a range
-    pub fn assert_in_range<T: PartialOrd>(value: T, min: T, max: T, msg: &str) {
+    pub fn assert_in_range<T: PartialOrd + core::fmt::Display>(value: T, min: T, max: T, msg: &str) {
         if value < min || value > max {
             panic!("Assertion failed: {} ({} not in {}..{})", msg, value, min, max);
         }
