@@ -612,7 +612,7 @@ fn parse_args(args: &[*const u8]) -> (Vec<SedExpr>, Vec<Vec<u8>>, bool, bool) {
     
     let mut i = 0;
     while i < args.len() {
-        let arg = unsafe { CStr::from_ptr(args[i] as *const i8) };
+        let arg = unsafe { CStr::from_ptr(args[i] as *const core::ffi::c_char) };
         let arg_bytes = arg.to_bytes();
         
         if arg_bytes.is_empty() {
@@ -630,7 +630,7 @@ fn parse_args(args: &[*const u8]) -> (Vec<SedExpr>, Vec<Vec<u8>>, bool, bool) {
                         commands.extend(parse_script(script));
                     } else if i + 1 < args.len() {
                         i += 1;
-                        let next = unsafe { CStr::from_ptr(args[i] as *const i8) };
+                        let next = unsafe { CStr::from_ptr(args[i] as *const core::ffi::c_char) };
                         commands.extend(parse_script(next.to_bytes()));
                     }
                 }
