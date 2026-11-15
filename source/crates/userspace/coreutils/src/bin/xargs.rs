@@ -348,7 +348,7 @@ fn parse_args(args: &[*const u8]) -> (XargsOptions, Vec<Vec<u8>>) {
     let mut i = 0;
     
     while i < args.len() {
-        let arg = unsafe { CStr::from_ptr(args[i] as *const i8) };
+        let arg = unsafe { CStr::from_ptr(args[i] as *const core::ffi::c_char) };
         let arg_bytes = arg.to_bytes();
         
         if arg_bytes.is_empty() {
@@ -365,7 +365,7 @@ fn parse_args(args: &[*const u8]) -> (XargsOptions, Vec<Vec<u8>>) {
                             options.max_args = n;
                         }
                     } else if i + 1 < args.len() {
-                        let next = unsafe { CStr::from_ptr(args[i + 1] as *const i8) };
+                        let next = unsafe { CStr::from_ptr(args[i + 1] as *const core::ffi::c_char) };
                         if let Ok(n) = core::str::from_utf8(next.to_bytes()).unwrap().parse() {
                             options.max_args = n;
                         }
@@ -378,7 +378,7 @@ fn parse_args(args: &[*const u8]) -> (XargsOptions, Vec<Vec<u8>>) {
                             options.max_chars = n;
                         }
                     } else if i + 1 < args.len() {
-                        let next = unsafe { CStr::from_ptr(args[i + 1] as *const i8) };
+                        let next = unsafe { CStr::from_ptr(args[i + 1] as *const core::ffi::c_char) };
                         if let Ok(n) = core::str::from_utf8(next.to_bytes()).unwrap().parse() {
                             options.max_chars = n;
                         }
@@ -415,7 +415,7 @@ fn parse_args(args: &[*const u8]) -> (XargsOptions, Vec<Vec<u8>>) {
             // Collect remaining args as command args
             i += 1;
             while i < args.len() {
-                let next = unsafe { CStr::from_ptr(args[i] as *const i8) };
+                let next = unsafe { CStr::from_ptr(args[i] as *const core::ffi::c_char) };
                 initial_args.push(next.to_bytes().to_vec());
                 i += 1;
             }
