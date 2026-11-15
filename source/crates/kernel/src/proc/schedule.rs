@@ -84,10 +84,10 @@ fn seed_idle() {
 /// disable interrupts for the duration; `was_enabled` lives on this
 /// process's kernel stack and is restored when it comes back.
 pub fn schedule() {
+    let was_enabled = arch::disable_irqs();
     // Deliver any pending console wakeups before picking.
     crate::usys::wake_console_waiter();
 
-    let was_enabled = arch::disable_irqs();
     schedule_inner(false);
     arch::restore_irqs(was_enabled);
 }
