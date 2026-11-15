@@ -22,11 +22,9 @@ use core::mem::size_of;
 use core::slice;
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::data_types::PhysicalAddress;
-use uefi::mem::memory_map::MemoryMapOwned;
 use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, Mode, PixelFormat};
 use uefi::proto::media::file::{File as FileTrait, FileAttribute, FileMode};
-use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::CStr16;
 
 mod boot_info;
@@ -39,42 +37,12 @@ use common::boot_info::{BootInfo, FramebufferInfo};
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
     // Print the panic before spinning so failed boot stages are diagnosable.
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    unsafe { core::arch::asm!("cli", options(nostack, preserves_flags)) };
+    unsafe {
+        core::arch::asm!("cli", options(nostack, preserves_flags))
+    };
     uefi::println!("bootloader panic: {}", info);
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     loop {
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
-        #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
-        #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
-        #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
-        #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
-        #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
-        #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
-        #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
-        #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
-        #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
-    }
-    #[cfg(target_arch = "aarch64")]
-    loop {
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
-    }
-    #[cfg(target_arch = "riscv64")]
-    loop {
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
-    }
-    #[cfg(target_arch = "loongarch64")]
-    loop {
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
+        core::hint::spin_loop();
     }
 }
 
@@ -83,12 +51,12 @@ fn alloc_error(_layout: core::alloc::Layout) -> ! {
     loop {}
 }
 
-/// Scratch pool for the kernel + initrd (64 MiB: the kernel embeds the
+/// Scratch pool for the kernel + initrd (128 MiB: the kernel embeds the
 /// Sarasa vector terminal font and the initramfs carries all servers).
-const SCRATCH_PAGES: usize = 16384;
+const SCRATCH_PAGES: usize = 32768;
 
 /// Cap on any single file we read from the boot device.
-const FILE_CAP: usize = 24 * 1024 * 1024;
+const FILE_CAP: usize = 64 * 1024 * 1024;
 
 static mut POOL_BASE: *mut u8 = core::ptr::null_mut();
 static mut POOL_LEN: usize = 0;
@@ -145,22 +113,10 @@ fn efi_main() -> Status {
     }
 
     // ----- 2. Open the boot device's Simple File System.
-    let sfs_handles = match boot::find_handles::<SimpleFileSystem>() {
-        Ok(h) => h,
-        Err(e) => {
-            uefi::println!("bootloader: find_handles(SFS) failed: {:?}", e);
-            return e.status();
-        }
+    let mut sfs = match boot::get_image_file_system(boot::image_handle()) {
+        Ok(sfs) => sfs,
+        Err(error) => return error.status(),
     };
-    let sfs_handle = match sfs_handles.first() {
-        Some(&h) => h,
-        None => {
-            uefi::println!("bootloader: no SFS on this system");
-            return Status::NOT_FOUND;
-        }
-    };
-    let mut sfs = boot::open_protocol_exclusive::<SimpleFileSystem>(sfs_handle)
-        .expect("SFS protocol");
     let mut root = sfs.open_volume().expect("open_volume");
 
     // ----- 3. Read kernel.elf + initramfs.cpio.
@@ -182,45 +138,38 @@ fn efi_main() -> Status {
     };
     let _ = (initrd_size, initrd_phys);
 
-    // ----- 4. Parse the kernel ELF. Segments are copied after
-    //          ExitBootServices, so boot-services allocations can be reused.
-    let kernel_bytes =
-        unsafe { slice::from_raw_parts(kernel_phys as *const u8, kernel_size) };
-
-    // The kernel is linked at KERNEL_PHYS_BASE (0x40000000 on AArch64). UEFI
-    // firmware marks ordinary CONVENTIONAL RAM as non-executable, so reserve
-    // the exact kernel span as LOADER_CODE before copying the segments into it.
-    let (span_start, span_end) = match elf::image_span(kernel_bytes) {
-        Ok(s) => s,
-        Err(s) => {
-            uefi::println!("bootloader: cannot determine kernel span: {:?}", s);
-            return s;
+    // Validate every segment before writing memory or exiting firmware services.
+    let kernel_bytes = unsafe { slice::from_raw_parts(kernel_phys as *const u8, kernel_size) };
+    #[cfg(target_arch = "x86_64")]
+    const MACHINE: u16 = 62;
+    #[cfg(target_arch = "aarch64")]
+    const MACHINE: u16 = 183;
+    #[cfg(target_arch = "riscv64")]
+    const MACHINE: u16 = 243;
+    #[cfg(target_arch = "loongarch64")]
+    const MACHINE: u16 = 258;
+    let image = match elf::KernelImage::parse(kernel_bytes, MACHINE) {
+        Ok(image) => image,
+        Err(error) => {
+            uefi::println!("bootloader: invalid kernel image: {:?}", error);
+            return Status::LOAD_ERROR;
         }
     };
-
-    // Only executable PT_LOAD segments need UEFI `LOADER_CODE` attributes.
-    // On x86 the full kernel BSS can overlap firmware boot-services data;
-    // copying those pages after ExitBootServices is safe, and only the
-    // instruction-bearing range must be reserved before exiting.
-    let (exec_start, exec_end) = match elf::executable_span(kernel_bytes) {
-        Ok(s) => s,
-        Err(s) => {
-            uefi::println!("bootloader: cannot determine executable kernel span: {:?}", s);
-            return s;
-        }
-    };
-    let exec_pages = (exec_end - exec_start + 4095) / 4096;
-    match boot::allocate_pages(
-        AllocateType::Address(exec_start as PhysicalAddress),
+    let (span_start, span_end) = image.physical_span();
+    let pages = ((span_end - span_start) / 4096) as usize;
+    // Reserve data and BSS as well as instructions. Reusing unreserved
+    // boot-services pages could overwrite our own stack, file buffers or map.
+    if let Err(error) = boot::allocate_pages(
+        AllocateType::Address(span_start as PhysicalAddress),
         MemoryType::LOADER_CODE,
-        exec_pages,
+        pages,
     ) {
-        Ok(_) => {}
-        Err(e) => {
-            uefi::println!("bootloader: cannot reserve executable kernel pages: {:?}", e);
-            return e.status();
-        }
+        uefi::println!("bootloader: cannot reserve kernel span: {:?}", error);
+        return error.status();
     }
+    // SAFETY: AllocatePages reserved the whole validated physical span;
+    // firmware allocations holding the loader and source cannot overlap it.
+    unsafe { elf::load_segments(&image) };
 
     // ----- 4b. Select a modern display mode before capturing the
     //          framebuffer. UEFI's default mode is often 640x480 or
@@ -253,16 +202,12 @@ fn efi_main() -> Status {
     .expect("BootInfo page")
     .as_ptr() as u64;
 
-    // Capture the map now so we can copy it into BootInfo.
-    let map_owned: MemoryMapOwned = boot::memory_map(MemoryType::LOADER_DATA)
-        .expect("memory_map");
-
     let bootinfo: &mut BootInfo = unsafe { &mut *(bootinfo_ptr as *mut BootInfo) };
     *bootinfo = BootInfo::empty();
     bootinfo.magic = BootInfo::MAGIC;
     bootinfo.version = BootInfo::VERSION;
-    let aligned_span_end = (span_end + 4095) & !4095;
-    bootinfo.kernel_entry = 0;
+    let aligned_span_end = span_end;
+    bootinfo.kernel_entry = image.entry();
     bootinfo.kernel_load_start = span_start as u64;
     bootinfo.kernel_load_end = aligned_span_end as u64;
     bootinfo.initrd_addr = initrd_phys as u64;
@@ -271,42 +216,33 @@ fn efi_main() -> Status {
     // Kernel command line chosen in the boot menu (NUL-terminated, in the
     // loader pool). 0 = none (kernel uses its built-in default).
     bootinfo.cmdline_addr = menu::selected_cmdline(selected, pool_alloc);
-    bootinfo.kernel_free_start = aligned_span_end.max(bootinfo_ptr as usize + (BOOTINFO_PAGES * 4096)) as u64;
+    bootinfo.kernel_free_start =
+        aligned_span_end.max(bootinfo_ptr + (BOOTINFO_PAGES * 4096) as u64);
     bootinfo.kernel_free_end = (pool_addr + pool_len as u64) as u64;
     bootinfo.boot_pool_start = pool_addr;
     bootinfo.boot_pool_end = pool_addr + pool_len as u64;
     bootinfo.bootinfo_start = bootinfo_ptr;
     bootinfo.bootinfo_end = bootinfo_ptr + (BOOTINFO_PAGES * 4096) as u64;
-    boot_info::fill_memory_map_from(bootinfo, &map_owned);
+    bootinfo.rsdp_addr = uefi::system::with_config_table(|tables| {
+        use uefi::table::cfg::ConfigTableEntry;
+        tables
+            .iter()
+            .find(|table| table.guid == ConfigTableEntry::ACPI2_GUID)
+            .or_else(|| {
+                tables
+                    .iter()
+                    .find(|table| table.guid == ConfigTableEntry::ACPI_GUID)
+            })
+            .map_or(0, |table| table.address as u64)
+    });
 
-    uefi::println!(
-        "bootloader: {} memory-map entries, {} KiB usable",
-        bootinfo.memory_map_len,
-        bootinfo.total_memory() / 1024
-    );
-
-    // ----- 7. Exit boot services via the high-level wrapper. This call
-    //         internally re-snapshots the map and uses the new key.
-    //         After it returns, UEFI services are no longer available.
-    //         # Safety: by this point we hold no UEFI protocol references.
-    unsafe {
-        let _final_map = boot::exit_boot_services(None);
-    }
-
-    // All done with UEFI. Copy every PT_LOAD segment now, including BSS/data
-    // pages that may have overlapped boot-services allocations on x86.
-    let loaded = match elf::load_segments(kernel_bytes) {
-        Ok(l) => l,
-        Err(s) => {
-            uefi::println!("bootloader: ELF load failed: {:?}", s);
-            return s;
-        }
-    };
-    bootinfo.kernel_entry = loaded.entry as u64;
-    bootinfo.kernel_load_start = loaded.load_start as u64;
-    bootinfo.kernel_load_end = loaded.load_end as u64;
-    bootinfo.kernel_free_start =
-        loaded.load_end.max(bootinfo_ptr as usize + (BOOTINFO_PAGES * 4096)) as u64;
+    // Release all file/protocol handles while boot services are still active.
+    drop(root);
+    drop(sfs);
+    // SAFETY: no live protocol references remain and no firmware calls follow.
+    // Use the map returned by ExitBootServices, not an earlier snapshot.
+    let final_map = unsafe { boot::exit_boot_services(None) };
+    boot_info::fill_memory_map_from(bootinfo, &final_map);
 
     // Invoke the kernel entry point with the ABI the kernel binary expects.
     // The bootloader is built for an EFI target; on x86_64 that is the
@@ -315,10 +251,10 @@ fn efi_main() -> Status {
     // explicitly for x86 so the BootInfo pointer lands in RDI.
     #[cfg(target_arch = "x86_64")]
     let entry: extern "sysv64" fn(*const BootInfo) -> ! =
-        unsafe { core::mem::transmute(loaded.entry as usize) };
+        unsafe { core::mem::transmute(image.entry() as usize) };
     #[cfg(not(target_arch = "x86_64"))]
     let entry: extern "C" fn(*const BootInfo) -> ! =
-        unsafe { core::mem::transmute(loaded.entry as usize) };
+        unsafe { core::mem::transmute(image.entry() as usize) };
     entry(bootinfo as *const BootInfo)
 }
 
@@ -335,29 +271,31 @@ fn read_file(
         cpath_buf[i] = c;
         i += 1;
     }
-    let cpath = CStr16::from_u16_with_nul(&cpath_buf[..i + 1])
-        .map_err(|_| Status::INVALID_PARAMETER)?;
+    let cpath =
+        CStr16::from_u16_with_nul(&cpath_buf[..i + 1]).map_err(|_| Status::INVALID_PARAMETER)?;
     let f = root
         .open(cpath, FileMode::Read, FileAttribute::empty())
         .map_err(|e| e.status())?;
-    let mut file = f
-        .into_regular_file()
-        .ok_or(Status::INVALID_PARAMETER)?;
+    let mut file = f.into_regular_file().ok_or(Status::INVALID_PARAMETER)?;
 
-    let dest = unsafe { pool_alloc(FILE_CAP, 8) };
+    let info = file.get_boxed_info::<uefi::proto::media::file::FileInfo>()?;
+    let file_size = usize::try_from(info.file_size()).map_err(|_| Status::BAD_BUFFER_SIZE)?;
+    if file_size == 0 || file_size > FILE_CAP {
+        return Err(Status::BAD_BUFFER_SIZE.into());
+    }
+    let dest = unsafe { pool_alloc(file_size, 8) };
     if dest.is_null() {
-        uefi::println!("bootloader: scratch pool exhausted ({} MiB cap)", FILE_CAP / 1024 / 1024);
         return Err(Status::OUT_OF_RESOURCES.into());
     }
-    let slice = unsafe { slice::from_raw_parts_mut(dest, FILE_CAP) };
+    let slice = unsafe { slice::from_raw_parts_mut(dest, file_size) };
     let mut total = 0usize;
-    while total < FILE_CAP {
+    while total < file_size {
         let buf = &mut slice[total..];
         // Read in modest chunks: some firmware FAT drivers return
         // OUT_OF_RESOURCES for multi-megabyte single reads.
         let chunk = buf.len().min(1024 * 1024);
         match file.read(&mut buf[..chunk]) {
-            Ok(n) if n == 0 => break,
+            Ok(0) => return Err(Status::END_OF_FILE.into()),
             Ok(n) => total += n,
             Err(e) => return Err(e),
         }
