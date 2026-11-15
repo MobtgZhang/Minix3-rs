@@ -6,7 +6,7 @@
 #
 # Outputs:
 #   build/<arch>/system/       system root
-#   build/<arch>/image.iso     bootable hybrid UEFI ISO
+#   build/<arch>/image.iso     UEFI optical boot ISO (use image.img for disks)
 #   build/<arch>/image.img      bootable GPT disk image
 #   build/<arch>/initramfs.cpio  cpio archive of system/ for use as initramfs
 
@@ -17,16 +17,14 @@ SRC="$ROOT/source"
 BUILD="$ROOT/build"
 LOG_DIR="$ROOT/logs"
 
-mkdir -p "$LOG_DIR"
+mkdir -p "$LOG_DIR" "$BUILD"
 
 # Convert architecture to UEFI triple and image name.
 uefi_target() {
     case "$1" in
         x86_64)      echo "x86_64-unknown-uefi" ;;
         aarch64)     echo "aarch64-unknown-uefi" ;;
-        riscv64)     echo "riscv64gc-unknown-none-elf" ;;
-        loongarch64) echo "loongarch64-unknown-none" ;;
-        *) echo "unsupported arch for UEFI bootloader: $1" >&2; return 1 ;;
+        *) echo "no Rust UEFI target for $1; supply EFI_BOOTLOADER=/absolute/path/to/loader.efi" >&2; return 1 ;;
     esac
 }
 
@@ -66,28 +64,9 @@ assemble_initramfs() {
 
     echo ">>> building initramfs from $system_root"
 
-    if command -v find >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1; then
-        # Relative paths (find inside the system root) — the kernel's cpio
-        # parser expects paths like "sbin/uinit", not the staging prefix.
-        if (cd "$system_root" && find . -print0 2>/dev/null | cpio --null -ov --format=newc > "$out_cpio" 2>/dev/null); then
-            echo "    initramfs: cpio (newc) created"
-            return 0
-        fi
-        if (cd "$system_root" && find . -print | cpio -ov --format=newc > "$out_cpio" 2>/dev/null); then
-            echo "    initramfs: cpio (newc) created (no --null)"
-            return 0
-        fi
-    fi
+    command -v cpio >/dev/null || { echo "cpio is required (newc format)" >&2; return 1; }
+    (cd "$system_root" && find . -path ./EFI -prune -o -print0 | LC_ALL=C sort -z | cpio --null -o --format=newc > "$out_cpio")
 
-    # Last resort: just tar it.
-    if command -v tar >/dev/null 2>&1; then
-        echo "    initramfs: falling back to tar archive"
-        tar -C "$system_root" -cvf "$out_cpio" . 2>/dev/null || true
-        return 0
-    fi
-
-    echo "    initramfs: WARN – no cpio or tar found; skipping"
-    return 1
 }
 
 # ─── create_rc_script ────────────────────────────────────────────────────
@@ -152,6 +131,9 @@ stage_binaries() {
             mkdir -p "$(dirname "$dst")"
             cp "$src" "$dst"
             placed=$((placed + 1))
+        else
+            echo "missing built binary: $src" >&2
+            return 1
         fi
     done
 
@@ -159,11 +141,17 @@ stage_binaries() {
 }
 
 # ─── build_arch ───────────────────────────────────────────────────────────
-build_arch() {
+build_arch() (
     local arch="$1"
     local uefi_target_str
     local kernel_target_str
-    uefi_target_str="$(uefi_target "$arch")"
+    uefi_target_str="external"
+    if has_uefi_bootloader "$arch"; then
+        uefi_target_str="$(uefi_target "$arch")"
+    elif [[ ! -f "${EFI_BOOTLOADER:-}" ]]; then
+        echo "No Rust UEFI target for $arch. Supply a compatible EFI_BOOTLOADER; refusing an unbootable image." >&2
+        return 1
+    fi
     kernel_target_str="$(kernel_target "$arch")"
     local efi
     efi="$(efi_name "$arch")"
@@ -171,7 +159,10 @@ build_arch() {
     echo ">>> building $arch (uefi=$uefi_target_str, kernel=$kernel_target_str)"
 
     local out="$BUILD/$arch"
-    rm -rf "$out"
+    # Keep the last successful image if compilation or packaging fails.
+    local final_out="$out"
+    out="$(mktemp -d "$BUILD/.${arch}.XXXXXX")"
+    trap 'rm -rf -- "$out"' EXIT
     mkdir -p "$out/system/EFI/BOOT"
     mkdir -p "$out/system/EFI/MINIX"
     mkdir -p "$out/system/bin"
@@ -196,7 +187,7 @@ build_arch() {
         cargo build --release -p bootloader --target "$uefi_target_str" \
             2>&1 | tee "$LOG_DIR/${arch}-bootloader.log"
     else
-        echo "    (skipping UEFI bootloader for $arch — target not available)"
+        echo "    using external UEFI bootloader: $EFI_BOOTLOADER"
     fi
 
     # 3. Build all user-mode servers, file systems, drivers, and tools.
@@ -222,13 +213,11 @@ build_arch() {
         loongarch64) user_ld="$SRC/crates/userspace/user-loongarch64.ld" ;;
     esac
 
+    : > "$LOG_DIR/${arch}-bins.log"
     for b in "${bins[@]}"; do
-        if RUSTFLAGS="-C link-arg=-T$user_ld -C link-arg=-no-pie" cargo build --release --bin "$b" --target "$kernel_target_str" \
-            2>>"$LOG_DIR/${arch}-bins.log" >/dev/null; then
-            :
-        else
-            echo "warn: failed to build bin $b for $arch" >&2
-        fi
+        echo "    building $b"
+        RUSTFLAGS="-C link-arg=-T$user_ld -C link-arg=-no-pie" cargo build --release --bin "$b" --target "$kernel_target_str" \
+            >>"$LOG_DIR/${arch}-bins.log" 2>&1
     done
 
     # 3b. Build the ring-3 userspace: ulib + uinit + ush + busybox-style
@@ -247,11 +236,11 @@ build_arch() {
     fi
 
     # 6. Copy the UEFI bootloader.
-    local efi_src
-    efi_src=$(find "$SRC/target/$uefi_target_str/release" -name "*.efi" 2>/dev/null | head -n1 || true)
-    if [[ -n "$efi_src" && -f "$efi_src" ]]; then
-        cp "$efi_src" "$out/system/EFI/BOOT/$efi"
+    local efi_src="${EFI_BOOTLOADER:-}"
+    if has_uefi_bootloader "$arch"; then
+        efi_src="$SRC/target/$uefi_target_str/release/bootloader.efi"
     fi
+    cp "$efi_src" "$out/system/EFI/BOOT/$efi"
 
     # 7. Create default /etc/rc.
     create_rc_script "$out/system/etc"
@@ -259,7 +248,7 @@ build_arch() {
     # 8. Build initramfs cpio archive. It must live on the ESP under
     #    EFI/MINIX: the bootloader loads it from there before ExitBootServices.
     #    Build outside the system tree (find would include the archive).
-    assemble_initramfs "$out/system" "$out/initramfs.cpio" || true
+    assemble_initramfs "$out/system" "$out/initramfs.cpio"
     mkdir -p "$out/system/EFI/MINIX"
     cp "$out/initramfs.cpio" "$out/system/EFI/MINIX/initramfs.cpio"
 
@@ -272,13 +261,13 @@ menu=Recovery:kernel /EFI/MINIX/kernel.elf initrd=/EFI/MINIX/initramfs.cpio logl
 EOF
 
     # 10. Build ISO/IMG using the isoimage tool.
-    if cargo run --release -p isoimage -- "$arch" "$out/system" "$out" \
-        2>&1 | tee "$LOG_DIR/${arch}-iso.log"; then
-        echo ">>> done: $out/image.iso $out/image.img"
-    else
-        echo ">>> isoimage tool failed for $arch (see $LOG_DIR/${arch}-iso.log)"
-    fi
-}
+    cargo run --release -p isoimage -- "$arch" "$out/system" "$out" \
+        2>&1 | tee "$LOG_DIR/${arch}-iso.log"
+    rm -rf "$final_out"
+    mv "$out" "$final_out"
+    echo ">>> done: $final_out/image.iso $final_out/image.img"
+
+)
 
 if [[ $# -lt 1 ]]; then
     echo "usage: $0 <command> [arch]"
@@ -308,14 +297,22 @@ case "$cmd" in
         ;;
     all)
         for a in x86_64 aarch64 riscv64 loongarch64; do
-            build_arch "$a" || echo "build of $a failed"
+            build_arch "$a"
         done
         ;;
     check)
         arch="${1:-x86_64}"
         kt="$(kernel_target "$arch")"
         cd "$SRC"
-        cargo check --workspace --target "$kt" 2>&1 | tail -50
+        cargo check --workspace --exclude bootloader --exclude isoimage --exclude build --features kernel/smp --target "$kt" \
+            > "$LOG_DIR/${arch}-check.log" 2>&1
+        cargo check -p isoimage -p build >> "$LOG_DIR/${arch}-check.log" 2>&1
+        if has_uefi_bootloader "$arch"; then
+            cargo check -p bootloader --target "$(uefi_target "$arch")" >> "$LOG_DIR/${arch}-check.log" 2>&1
+        else
+            echo "Bare-metal check only: $arch has no bundled UEFI target."
+        fi
+        echo "check passed: $arch (see $LOG_DIR/${arch}-check.log)"
         ;;
     iso)
         arch="${1:-x86_64}"
