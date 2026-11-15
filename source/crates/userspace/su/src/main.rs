@@ -59,29 +59,8 @@ pub extern "C" fn main(_argc: usize, _argv: *const *const u8) -> i32 {
 
     // Direct execve /sbin/ush to replace this process with the shell.
     print("su: exec /sbin/ush\n");
-    let path: &[u8] = b"/sbin/ush\0";
-    let arg0: &[u8] = b"ush\0";
-    let mut cpath = [0u8; 256];
-    let np = path.len().min(255);
-    cpath[..np].copy_from_slice(&path[..np]);
-
-    // Build argv pointer array on the stack: [ptr_to_arg0, 0, 0]
-    let mut argv_ptrs: [*const u8; 3] = [arg0.as_ptr(), core::ptr::null(), core::ptr::null()];
-
-    let ret: i64;
-    unsafe {
-        core::arch::asm!(
-            "int 0x80",
-            inlateout("rax") 7i64 => ret,
-            in("rdi") cpath.as_ptr() as u64,
-            in("rsi") argv_ptrs.as_ptr() as u64,
-            in("rdx") 0u64,
-            in("rcx") 0u64,
-            in("r8") 0u64,
-            in("r9") 0u64,
-            options(nostack)
-        );
-    }
+    let arg0 = b"ush\0";
+    let ret = ulib::execve("/sbin/ush", &[arg0.as_ptr()]);
 
     // If we return here, execve failed.
     println(&alloc::format!("su: exec failed with return code {}", ret));
