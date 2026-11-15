@@ -7,19 +7,18 @@ rust-version.workspace = true
 [dependencies]
 common.workspace = true
 ipc.workspace = true
-kernel.workspace = true
 
 [dev-dependencies]
 criterion = "0.5"
 
 [[bench]]
 name = "syscall_bench"
-harness = false
+path = "src/syscall_bench.rs"
 
 [[bench]]
 name = "mm_bench"
-harness = false
+path = "src/mm_bench.rs"
 
 [[bench]]
 name = "schedule_bench"
-harness = false
+path = "src/schedule_bench.rs"

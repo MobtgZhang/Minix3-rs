@@ -7,7 +7,6 @@ rust-version.workspace = true
 [dependencies]
 common.workspace = true
 ipc.workspace = true
-kernel.workspace = true
 vm-testing = { path = "../vm-testing" }
 
 [dev-dependencies]
