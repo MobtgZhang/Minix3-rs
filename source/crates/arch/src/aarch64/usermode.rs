@@ -46,7 +46,12 @@ pub unsafe extern "C" fn svc_trampoline() {
         "msr elr_el1, x0",
         "msr spsr_el1, x1",
         "msr sp_el0, x2",
-        // x0 = argc, x1 = argv (preserved from frame).
+        // x0 = argc, x1 = argv — the user _start convention. They were
+        // loaded into x3/x4 above (x0/x1 held elr/spsr); move them back.
+        "mov x0, x3",
+        "mov x1, x4",
+        "mov x3, xzr",
+        "mov x4, xzr",
         // Zero the remaining scratch/caller-saved regs.
         "mov x2, xzr",
         "mov x5, xzr",
