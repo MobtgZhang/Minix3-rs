@@ -137,64 +137,22 @@ impl ExecError {
 // ELF Parsing
 // ============================================================================
 
-/// ELF magic number
-const ELFMAG: [u8; 4] = [0x7f, b'E', b'L', b'F'];
-
-/// ELF class: 64-bit
-const ELFCLASS64: u8 = 2;
-
-/// Parse ELF header from file data
+/// Parse the static executable format supported by exec_image.
+/// Validate the complete image before allocating pages or changing CR3.
 pub fn parse_elf_header(data: &[u8]) -> Option<ElfHeaderInfo> {
-    if data.len() < 64 {
-        return None;
-    }
-
-    // Check magic
-    if &data[0..4] != ELFMAG {
-        return None;
-    }
-
-    let class = data[4]; // 1 = 32-bit, 2 = 64-bit
-    let is_64bit = class == ELFCLASS64;
-
-    let machine = if is_64bit {
-        u16::from_le_bytes([data[18], data[19]])
-    } else {
-        u16::from_le_bytes([data[18], data[19]])
-    };
-
-    let entry = if is_64bit {
-        u64::from_le_bytes([data[24], data[25], data[26], data[27], data[28], data[29], data[30], data[31]])
-    } else {
-        u32::from_le_bytes([data[24], data[25], data[26], data[27]]) as u64
-    };
-
-    let phoff = if is_64bit {
-        u64::from_le_bytes([data[32], data[33], data[34], data[35], data[36], data[37], data[38], data[39]])
-    } else {
-        u32::from_le_bytes([data[28], data[29], data[30], data[31]]) as u64
-    };
-
-    let phentsize = if is_64bit {
-        u16::from_le_bytes([data[54], data[55]]) as usize
-    } else {
-        u16::from_le_bytes([data[42], data[43]]) as usize
-    };
-
-    let phnum = if is_64bit {
-        u16::from_le_bytes([data[56], data[57]]) as usize
-    } else {
-        u16::from_le_bytes([data[44], data[45]]) as usize
-    };
-
-    Some(ElfHeaderInfo {
-        entry,
-        phoff,
-        phentsize,
-        phnum,
-        is_64bit,
-        machine,
-    })
+    #[cfg(target_arch = "x86_64")]
+    let (machine, first) = (62, 0x800_0000_0000);
+    #[cfg(target_arch = "x86")]
+    let (machine, first) = (3, 4096);
+    #[cfg(target_arch = "aarch64")]
+    let (machine, first) = (183, 4096);
+    #[cfg(target_arch = "riscv64")]
+    let (machine, first) = (243, 4096);
+    #[cfg(target_arch = "loongarch64")]
+    let (machine, first) = (258, 4096);
+    let h = common::elf::parse_user_elf(data, machine, first, USER_STACK_TOP - 0x4_0000).ok()?;
+    Some(ElfHeaderInfo { entry: h.entry, phoff: h.phoff, phentsize: h.phentsize as usize,
+        phnum: h.phnum as usize, is_64bit: h.is_64bit, machine: h.machine })
 }
 
 /// Validate ELF header for execution
@@ -231,41 +189,17 @@ pub fn validate_elf_header(ehdr: &ElfHeaderInfo) -> Result<(), ExecError> {
 
 /// Parse program segment at given index
 pub fn parse_program_segment(data: &[u8], header: &ElfHeaderInfo, index: usize) -> Option<ProgramSegmentInfo> {
-    if index >= header.phnum {
-        return None;
-    }
-
-    let offset = header.phoff as usize + index * header.phentsize;
-
-    if header.is_64bit {
-        if offset + 56 > data.len() {
-            return None;
-        }
-        Some(ProgramSegmentInfo {
-            p_type: u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]]),
-            p_flags: u32::from_le_bytes([data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]]),
-            p_offset: u64::from_le_bytes([data[offset + 8], data[offset + 9], data[offset + 10], data[offset + 11], data[offset + 12], data[offset + 13], data[offset + 14], data[offset + 15]]),
-            p_vaddr: u64::from_le_bytes([data[offset + 16], data[offset + 17], data[offset + 18], data[offset + 19], data[offset + 20], data[offset + 21], data[offset + 22], data[offset + 23]]),
-            p_paddr: u64::from_le_bytes([data[offset + 24], data[offset + 25], data[offset + 26], data[offset + 27], data[offset + 28], data[offset + 29], data[offset + 30], data[offset + 31]]),
-            p_filesz: u64::from_le_bytes([data[offset + 32], data[offset + 33], data[offset + 34], data[offset + 35], data[offset + 36], data[offset + 37], data[offset + 38], data[offset + 39]]),
-            p_memsz: u64::from_le_bytes([data[offset + 40], data[offset + 41], data[offset + 42], data[offset + 43], data[offset + 44], data[offset + 45], data[offset + 46], data[offset + 47]]),
-            p_align: u64::from_le_bytes([data[offset + 48], data[offset + 49], data[offset + 50], data[offset + 51], data[offset + 52], data[offset + 53], data[offset + 54], data[offset + 55]]),
-        })
-    } else {
-        if offset + 32 > data.len() {
-            return None;
-        }
-        Some(ProgramSegmentInfo {
-            p_type: u32::from_le_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]]),
-            p_flags: u32::from_le_bytes([data[offset + 24], data[offset + 25], data[offset + 26], data[offset + 27]]),
-            p_offset: u32::from_le_bytes([data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]]) as u64,
-            p_vaddr: u32::from_le_bytes([data[offset + 8], data[offset + 9], data[offset + 10], data[offset + 11]]) as u64,
-            p_paddr: u32::from_le_bytes([data[offset + 12], data[offset + 13], data[offset + 14], data[offset + 15]]) as u64,
-            p_filesz: u32::from_le_bytes([data[offset + 16], data[offset + 17], data[offset + 18], data[offset + 19]]) as u64,
-            p_memsz: u32::from_le_bytes([data[offset + 20], data[offset + 21], data[offset + 22], data[offset + 23]]) as u64,
-            p_align: u32::from_le_bytes([data[offset + 28], data[offset + 29], data[offset + 30], data[offset + 31]]) as u64,
-        })
-    }
+    if index >= header.phnum { return None; }
+    let common_header = common::elf::ElfHeader {
+        entry: header.entry, phoff: header.phoff,
+        phentsize: u16::try_from(header.phentsize).ok()?,
+        phnum: u16::try_from(header.phnum).ok()?, is_64bit: header.is_64bit,
+        machine: header.machine,
+    };
+    let p = common::elf::get_program_headers(data, &common_header).nth(index)?;
+    Some(ProgramSegmentInfo { p_type: p.p_type, p_flags: p.p_flags, p_offset: p.p_offset,
+        p_vaddr: p.p_vaddr, p_paddr: p.p_paddr, p_filesz: p.p_filesz,
+        p_memsz: p.p_memsz, p_align: p.p_align })
 }
 
 // ============================================================================
