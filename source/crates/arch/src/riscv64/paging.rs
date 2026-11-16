@@ -246,6 +246,7 @@ pub unsafe fn init() {
     for &(dev_base, dev_end) in &[
         (0x0c00_0000_usize, 0x0c40_0000_usize), // PLIC
         (0x1000_0000_usize, 0x1010_1000_usize), // UART + virtio + RTC
+        (0x2000_0000_usize, 0x2001_0000_usize), // CLINT (mtime, mtimecmp)
     ] {
         cur = dev_base;
         while cur < dev_end {
@@ -271,6 +272,5 @@ pub unsafe fn init() {
 
     common::info!("paging: writing satp = {:#018x}", satp_val);
     set_satp(satp_val);
-
     common::info!("paging: riscv64 Sv48 MMU enabled");
 }

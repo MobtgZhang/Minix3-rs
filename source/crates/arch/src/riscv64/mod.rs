@@ -22,31 +22,26 @@ pub const VIRT_BASE: usize = 0xFFFF_FFC0_0000_0000;
 
 pub fn init() {
     unsafe {
+        // Install the supervisor trap vector BEFORE enabling the MMU, so
+        // any exception after `csrw satp` (e.g. the first instruction fetch
+        // with paging on) vectors to a valid handler instead of stvec == 0
+        // (unmapped → triple fault).  sscratch holds this hart's kernel sp
+        // for the trap_entry sp/sscratch swap.
+        //
+        // NOTE: medeleg/mideleg/sie are already programmed by OpenSBI
+        // (see MIDELEG=0x1666, MEDELEG=0xf4b509 in the OpenSBI banner).
+        // medeleg is M-mode-only — writing it from S-mode raises an
+        // illegal-instruction exception.  We only install stvec/sscratch here.
+        let ksp: usize;
+        core::arch::asm!("mv {ksp}, sp", ksp = out(reg) ksp, options(nostack, preserves_flags));
+        asm::write_stvec(usermode::trap_entry as u64);
+        asm::write_sscratch(ksp as u64);
+
         paging::init();
         <plic::Plic as crate::interrupt::InterruptController>::init();
         serial::init();
         timer::init();
         syscall::init();
-
-        // Install the supervisor trap vector and delegate user traps and
-        // timer/external interrupts to S-mode. Without this, every exception
-        // after `csrw satp` would vector to stvec == 0 (unmapped) and
-        // triple-fault the hart.
-        let ksp: usize;
-        core::arch::asm!("mv {ksp}, sp", ksp = out(reg) ksp, options(nostack, preserves_flags));
-        asm::write_stvec(usermode::trap_entry as u64);
-        asm::write_sscratch(ksp as u64);
-        let medeleg: u64 = (1u64 << 3) | (1u64 << 8) | (1u64 << 11) | (1u64 << 12) | (1u64 << 13);
-        let mideleg: u64 = (1u64 << 7) | (1u64 << 11);
-        core::arch::asm!(
-            "csrw medeleg, {m}",
-            "csrw mideleg, {d}",
-            "csrw sie, {s}",
-            m = in(reg) medeleg,
-            d = in(reg) mideleg,
-            s = in(reg) 0x88u64, // stie | seie
-            options(nostack, preserves_flags)
-        );
     }
     common::info!("arch: riscv64 online");
 }
