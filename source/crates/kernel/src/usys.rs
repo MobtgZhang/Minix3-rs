@@ -916,11 +916,13 @@ unsafe fn sys_read(slot: usize, fd: u64, buf: u64, len: u64) -> i64 {
 unsafe fn sys_write(slot: usize, fd: u64, buf: u64, len: u64) -> i64 {
     let src = core::slice::from_raw_parts(buf as *const u8, len as usize);
     if fd == 1 || fd == 2 {
-        // Output to serial (always available) and framebuffer (batched).
+        // Output to serial (always available), framebuffer (x86 linear FB),
+        // and GPU driver (non-x86: virtio-gpu, etc.).
         for &b in src {
             arch::current::console_putc(b);
         }
         crate::fbcon::write_bytes(src);
+        crate::gpu::write_bytes(src);
         return len as i64;
     }
     // Regular file write.

@@ -22,6 +22,8 @@
 // the kernel heap initialized in `mm::heap`.
 extern crate alloc;
 
+use alloc::boxed::Box;
+
 pub mod boot;
 pub mod crashdump;
 pub mod exec;
@@ -45,6 +47,7 @@ pub mod sprofile;        // Performance profiling support
 pub mod vdevio;         // Device I/O vector support
 pub mod watchdog;        // NMI watchdog support
 pub mod table;           // Boot image table
+pub mod gpu;             // GPU driver framework (virtio-gpu first)
 
 // x86-only hardware/ABI modules. Other architectures use the portable
 // implementations below instead of pretending an x86 ISA exists.
@@ -132,6 +135,18 @@ pub unsafe extern "C" fn kmain(boot_info: &'static BootInfo) -> ! {
 
     // 2b. Initialize fixmap for special memory access (BIOS, etc.)
     mm::fixmap::init();
+
+    // 2c. On non-x86 architectures the UEFI GOP is often Blt-only (no
+    //     linear framebuffer), so fbcon cannot draw to screen. Initialise
+    //     the GPU driver framework and register virtio-gpu so the kernel
+    //     can display output on the QEMU display.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        match gpu::register_driver(Box::new(gpu::VirtioGpu::new())) {
+            Ok(()) => common::info!("gpu: virtio-gpu registered"),
+            Err(e) => common::warn!("gpu: virtio-gpu init failed: {:?}", e),
+        }
+    }
 
     // 3. Process table.
     proc::init(boot_info);

@@ -10,13 +10,13 @@ pub struct KernelSink;
 
 impl Sink for KernelSink {
     fn write(&self, level: Level, msg: &str) {
-        // Serial only: the framebuffer console belongs to userland (the
-        // shell and applets print there), so kernel logs must never mix
-        // into user output on the VGA screen.
+        // Serial + framebuffer console + GPU driver (non-x86: virtio-gpu).
         arch::serial::write_str(level.as_str());
         arch::serial::write_str(": ");
         arch::serial::write_str(msg);
         arch::serial::write_str("\n");
+        crate::fbcon::write_str(msg);
+        crate::gpu::write_bytes(msg.as_bytes());
     }
 }
 
@@ -31,6 +31,7 @@ pub fn install() {
 pub fn write_str(s: &str) {
     arch::serial::write_str(s);
     crate::fbcon::write_str(s);
+    crate::gpu::write_bytes(s.as_bytes());
 }
 
 pub fn write_byte(b: u8) { arch::console_putc(b); }

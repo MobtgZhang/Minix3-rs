@@ -292,7 +292,8 @@ pub unsafe fn init() {
     );
 
     // The firmware identity map covers MMIO, but the kernel's new TTBR0
-    // tree replaces it. Map the MMIO pages used by the console, GIC and RTC.
+    // tree replaces it. Map the MMIO pages used by the console, GIC and RTC,
+    // plus the PCIe ECAM region used for PCI config enumeration.
     const MMIO_PAGES: [(usize, usize); 4] = [
         (0x0800_0000, 0x0800_0000), // GIC distributor
         (0x0801_0000, 0x0801_0000), // GIC CPU interface
@@ -304,6 +305,13 @@ pub unsafe fn init() {
             .expect("failed to map MMIO page");
     }
     common::info!("paging: mapped MMIO pages (GIC, UART, RTC)");
+
+    // Map the PCIe ECAM region for PCI config space enumeration.
+    // QEMU's `virt` machine places ECAM at 0x3000_0000; map 16 MiB to cover
+    // all buses/devices we might probe (bus 0-7, dev 0-31, func 0).
+    map_region_with_root(pgd_phys, 0x3000_0000, 0x3000_0000, 16 * 1024 * 1024, PTE_ATTR_IDX_DEVICE)
+        .expect("failed to map PCIe ECAM");
+    common::info!("paging: mapped PCIe ECAM at 0x3000_0000 (+16 MiB)");
 
     // --- TCR_EL1 ---
     // T0SZ = 16 (lower half covers 2^48 bytes)
