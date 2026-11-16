@@ -223,6 +223,38 @@ pub fn fixmap_set(virt: usize, phys: usize) {
     }
 }
 
+/// Read a 32-bit PCI configuration register via legacy I/O ports (x86).
+pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
+    unsafe {
+        let enable: u32 = 0x8000_0000
+            | ((bus as u32) << 16)
+            | ((dev as u32 & 0x1F) << 11)
+            | ((func as u32 & 0x07) << 8)
+            | (reg as u32 & 0xFC);
+        core::arch::asm!("outl %eax, %dx", in("eax") enable, in("dx") 0xCF8u16,
+                         options(nostack, preserves_flags, nomem));
+        let val: u32;
+        core::arch::asm!("inl %dx, %eax", out("eax") val, in("dx") 0xCFCu16,
+                         options(nostack, preserves_flags, nomem));
+        val
+    }
+}
+
+/// Write a 32-bit value to a PCI configuration register via legacy I/O ports (x86).
+pub fn pci_cfg_write(bus: u8, dev: u8, func: u8, reg: u8, val: u32) {
+    unsafe {
+        let enable: u32 = 0x8000_0000
+            | ((bus as u32) << 16)
+            | ((dev as u32 & 0x1F) << 11)
+            | ((func as u32 & 0x07) << 8)
+            | (reg as u32 & 0xFC);
+        core::arch::asm!("outl %eax, %dx", in("eax") enable, in("dx") 0xCF8u16,
+                         options(nostack, preserves_flags, nomem));
+        core::arch::asm!("outl %eax, %dx", in("eax") val, in("dx") 0xCFCu16,
+                         options(nostack, preserves_flags, nomem));
+    }
+}
+
 /// Remove one fixmap page.
 pub fn fixmap_clear(virt: usize) {
     // Safety: see `fixmap_set`.

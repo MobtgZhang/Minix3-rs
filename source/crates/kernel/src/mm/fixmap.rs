@@ -95,6 +95,8 @@ pub enum FixmapIndex {
     Reserved14 = 14,
     /// Crash kernel reserved
     CrashKernel = 15,
+    /// virtio-gpu MMIO window (mapped at init for non-x86 display output)
+    VirtGpuMmio = 16,
     /// Last entry - count marker
     Count = 32,
 }

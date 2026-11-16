@@ -47,8 +47,12 @@ QEMU_ARGS := -machine virt -cpu cortex-a72 -m 1024 -smp 2 \
              -drive if=pflash,format=raw,readonly=on,file=$(AARCH64_CODE) \
              -drive if=pflash,format=raw,file=$(AARCH64_VARS) \
              -drive format=raw,file=build/$(ARCH)/image.img,if=virtio \
-             -device virtio-gpu-pci \
-             -device virtio-keyboard-pci -device virtio-mouse-pci \
+             -device pcie-root-port,bus=pcie.0,chassis=1,port=0x10,id=rp1 \
+             -device virtio-gpu-pci,bus=rp1,addr=0x0 \
+             -device pcie-root-port,bus=pcie.0,chassis=2,port=0x11,id=rp2 \
+             -device virtio-keyboard-pci,bus=rp2 \
+             -device pcie-root-port,bus=pcie.0,chassis=3,port=0x12,id=rp3 \
+             -device virtio-mouse-pci,bus=rp3 \
              -net none -no-reboot
 else ifeq ($(ARCH),riscv64)
 QEMU := qemu-system-riscv64
@@ -56,8 +60,12 @@ QEMU_ARGS := -machine virt -cpu rv64 -m 1024 -smp 2 \
              -drive if=pflash,format=raw,readonly=on,file=$(RISCV_CODE) \
              -drive if=pflash,format=raw,file=$(RISCV_VARS) \
              -drive format=raw,file=build/$(ARCH)/image.img,if=virtio \
-             -device virtio-gpu-pci \
-             -device virtio-keyboard-pci -device virtio-mouse-pci \
+             -device pcie-root-port,bus=pcie.0,chassis=1,port=0x10,id=rp1 \
+             -device virtio-gpu-pci,bus=rp1,addr=0x0 \
+             -device pcie-root-port,bus=pcie.0,chassis=2,port=0x11,id=rp2 \
+             -device virtio-keyboard-pci,bus=rp2 \
+             -device pcie-root-port,bus=pcie.0,chassis=3,port=0x12,id=rp3 \
+             -device virtio-mouse-pci,bus=rp3 \
              -net none -no-reboot
 else ifeq ($(ARCH),loongarch64)
 QEMU := qemu-system-loongarch64
@@ -65,8 +73,12 @@ QEMU_ARGS := -machine virt -m 1024 -smp 2 \
              -drive if=pflash,format=raw,readonly=on,file=$(LOONGARCH_CODE) \
              -drive if=pflash,format=raw,file=$(LOONGARCH_VARS) \
              -drive format=raw,file=build/$(ARCH)/image.img,if=virtio \
-             -device virtio-gpu-pci \
-             -device virtio-keyboard-pci -device virtio-mouse-pci \
+             -device pcie-root-port,bus=pcie.0,chassis=1,port=0x10,id=rp1 \
+             -device virtio-gpu-pci,bus=rp1,addr=0x0 \
+             -device pcie-root-port,bus=pcie.0,chassis=2,port=0x11,id=rp2 \
+             -device virtio-keyboard-pci,bus=rp2 \
+             -device pcie-root-port,bus=pcie.0,chassis=3,port=0x12,id=rp3 \
+             -device virtio-mouse-pci,bus=rp3 \
              -net none -no-reboot
 else
 $(error unsupported ARCH=$(ARCH); one of x86_64 aarch64 riscv64 loongarch64)

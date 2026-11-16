@@ -167,3 +167,26 @@ pub fn virt_to_phys(v: usize) -> usize { v - 0xFFFF_0000_0000_0000 }
 pub fn flush_tlb() {
     unsafe { asm::flush_tlb() }
 }
+
+/// PCIe ECAM base on QEMU's `virt` machine (AArch64).
+const PCI_ECAM_BASE: usize = 0x3000_0000;
+
+/// Read a 32-bit PCI configuration register via ECAM MMIO.
+pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
+    let addr = PCI_ECAM_BASE
+        + ((bus as usize) << 20)
+        + ((dev as usize) << 15)
+        + ((func as usize) << 12)
+        + (reg as usize & 0xFFF);
+    unsafe { core::ptr::read_volatile(addr as *const u32) }
+}
+
+/// Write a 32-bit value to a PCI configuration register via ECAM MMIO.
+pub fn pci_cfg_write(bus: u8, dev: u8, func: u8, reg: u8, val: u32) {
+    let addr = PCI_ECAM_BASE
+        + ((bus as usize) << 20)
+        + ((dev as usize) << 15)
+        + ((func as usize) << 12)
+        + (reg as usize & 0xFFF);
+    unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+}

@@ -58,6 +58,24 @@ pub mod riscv64;
 #[cfg(target_arch = "loongarch64")]
 pub mod loongarch64;
 
+// ---------------------------------------------------------------------------
+// PCI configuration space access
+// ---------------------------------------------------------------------------
+//
+// On x86 we use the legacy I/O ports 0xCF8/0xCFC. On other architectures we
+// use ECAM (Enhanced Configuration Access Mechanism) via MMIO. On QEMU's
+// `virt` machine the ECAM base is 0x3000_0000 for AArch64/RISC-V/LoongArch.
+
+/// Read a 32-bit value from a PCI configuration register.
+pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
+    current::pci_cfg_read(bus, dev, func, reg)
+}
+
+/// Write a 32-bit value to a PCI configuration register.
+pub fn pci_cfg_write(bus: u8, dev: u8, func: u8, reg: u8, val: u32) {
+    current::pci_cfg_write(bus, dev, func, reg, val);
+}
+
 // Hook used by the architecture-specific paging code to allocate a
 // physical frame. The actual allocator lives in the kernel and is
 // wired up at init time; the kernel crate provides the strong
