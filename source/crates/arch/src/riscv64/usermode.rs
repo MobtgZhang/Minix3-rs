@@ -116,6 +116,10 @@ pub unsafe extern "C" fn page_fault_entry() {
 }
 
 /// irq_entry — timer/external interrupt.
+///
+/// Entered from `trap_entry` with `sp` already switched to the kernel
+/// stack. Delegates to `timer_irq_hook`; the PLIC claim/complete for
+/// external interrupts is handled there once the irq subsystem is wired up.
 #[link_section = ".text"]
 #[no_mangle]
 pub unsafe extern "C" fn irq_entry() {
@@ -156,6 +160,35 @@ pub unsafe extern "C" fn irq_entry() {
         "addi sp, sp, 112",
         "sret",
         hook = sym timer_irq_hook,
+        options(noreturn)
+    );
+}
+
+/// trap_entry — single supervisor-mode trap vector.
+///
+/// Entered on every synchronous exception and interrupt delegated to
+/// S-mode (see `riscv64::init`, which programs `stvec`, `medeleg`,
+/// `mideleg` and `sie`). Switches `sp` to the kernel stack via `sscratch`
+/// (which holds the current kernel sp), then dispatches on `scause`:
+///   bit 63 set                  -> irq_entry   (interrupt)
+///   scause == 8 (env call from U-mode) -> ecall_entry
+///   everything else             -> page_fault_entry
+#[link_section = ".text"]
+#[no_mangle]
+pub unsafe extern "C" fn trap_entry() {
+    core::arch::asm!(
+        // Switch to the kernel stack: sscratch holds this hart's kernel sp.
+        "csrrw sp, sscratch, sp",
+        // Classify the trap from scause.
+        "csrr t0, scause",
+        "srli t1, t0, 63",
+        "andi t1, t1, 1",
+        "bnez t1, 1f",                    // bit 63 set: interrupt
+        "li t1, 8",
+        "beq t0, t1, 2f",                 // scause == 8: ecall from U-mode
+        "j page_fault_entry",             // synchronous exception
+        "1: j irq_entry",
+        "2: j ecall_entry",
         options(noreturn)
     );
 }

@@ -27,6 +27,26 @@ pub fn init() {
         serial::init();
         timer::init();
         syscall::init();
+
+        // Install the supervisor trap vector and delegate user traps and
+        // timer/external interrupts to S-mode. Without this, every exception
+        // after `csrw satp` would vector to stvec == 0 (unmapped) and
+        // triple-fault the hart.
+        let ksp: usize;
+        core::arch::asm!("mv {ksp}, sp", ksp = out(reg) ksp, options(nostack, preserves_flags));
+        asm::write_stvec(usermode::trap_entry as u64);
+        asm::write_sscratch(ksp as u64);
+        let medeleg: u64 = (1u64 << 3) | (1u64 << 8) | (1u64 << 11) | (1u64 << 12) | (1u64 << 13);
+        let mideleg: u64 = (1u64 << 7) | (1u64 << 11);
+        core::arch::asm!(
+            "csrw medeleg, {m}",
+            "csrw mideleg, {d}",
+            "csrw sie, {s}",
+            m = in(reg) medeleg,
+            d = in(reg) mideleg,
+            s = in(reg) 0x88u64, // stie | seie
+            options(nostack, preserves_flags)
+        );
     }
     common::info!("arch: riscv64 online");
 }
