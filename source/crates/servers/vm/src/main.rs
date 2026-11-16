@@ -15,13 +15,21 @@
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("hlt", options(nomem, nostack, preserves_flags))
+    }; }
     #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
+    }; }
     #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
+    }; }
     #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags))
+    }; }
     }
 }
 
@@ -236,7 +244,8 @@ fn raw_syscall(nr: u32, args: &[u64; 6]) -> i32 {
     let ret: i32;
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        core::arch::asm!(
+        unsafe {
+core::arch::asm!(
             "mov rax, {nr}",
             "mov rdi, {a}",
             "syscall",
@@ -244,11 +253,13 @@ fn raw_syscall(nr: u32, args: &[u64; 6]) -> i32 {
             a = in(reg) args.as_ptr() as u64,
             lateout("rax") ret,
             options(nostack, preserves_flags)
-        );
+        )
+    };
     }
     #[cfg(target_arch = "x86")]
     unsafe {
-        core::arch::asm!(
+        unsafe {
+core::arch::asm!(
             "push ebx",
             "mov eax, {nr}",
             "mov ebx, {a}",
@@ -258,11 +269,13 @@ fn raw_syscall(nr: u32, args: &[u64; 6]) -> i32 {
             a = in(reg) args.as_ptr() as u32,
             lateout("eax") ret,
             options(nostack, preserves_flags)
-        );
+        )
+    };
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        core::arch::asm!(
+        unsafe {
+core::arch::asm!(
             "mov x0, {nr}",
             "mov x1, {a}",
             "svc #0",
@@ -270,11 +283,13 @@ fn raw_syscall(nr: u32, args: &[u64; 6]) -> i32 {
             a = in(reg) args.as_ptr() as u64,
             lateout("x0") ret,
             options(nostack, preserves_flags)
-        );
+        )
+    };
     }
     #[cfg(target_arch = "riscv64")]
     unsafe {
-        core::arch::asm!(
+        unsafe {
+core::arch::asm!(
             "mv a0, {nr}",
             "mv a1, {a}",
             "ecall",
@@ -282,11 +297,13 @@ fn raw_syscall(nr: u32, args: &[u64; 6]) -> i32 {
             a = in(reg) args.as_ptr() as u64,
             lateout("a0") ret,
             options(nostack, preserves_flags)
-        );
+        )
+    };
     }
     #[cfg(target_arch = "loongarch64")]
     unsafe {
-        core::arch::asm!(
+        unsafe {
+core::arch::asm!(
             "move $a7, {nr}",
             "move $a0, {a}",
             "syscall 0",
@@ -294,7 +311,8 @@ fn raw_syscall(nr: u32, args: &[u64; 6]) -> i32 {
             a = in(reg) args.as_ptr() as u64,
             lateout("$a0") ret,
             options(nostack, preserves_flags)
-        );
+        )
+    };
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
     {

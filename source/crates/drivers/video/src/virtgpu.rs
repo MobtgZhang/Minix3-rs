@@ -98,12 +98,14 @@ const COLOR_FG: u32 = 0x00C8C8C8; // light grey
 #[inline(always)]
 unsafe fn portio_read8(port: u16) -> u8 {
     let value: u8;
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "inb %dx, %al",
         out("al") value,
         in("dx") port,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
+    )
+    };
     value
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
@@ -113,12 +115,14 @@ unsafe fn portio_read8(_port: u16) -> u8 { 0xFF }
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn portio_write8(port: u16, value: u8) {
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "outb %al, %dx",
         in("al") value,
         in("dx") port,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
+    )
+    };
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 #[inline(always)]
@@ -128,12 +132,14 @@ unsafe fn portio_write8(_port: u16, _value: u8) {}
 #[inline(always)]
 unsafe fn portio_read16(port: u16) -> u16 {
     let value: u16;
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "inw %dx, %ax",
         out("ax") value,
         in("dx") port,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
+    )
+    };
     value
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
@@ -143,12 +149,14 @@ unsafe fn portio_read16(_port: u16) -> u16 { 0xFFFF }
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn portio_write16(port: u16, value: u16) {
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "outw %ax, %dx",
         in("ax") value,
         in("dx") port,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
+    )
+    };
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 #[inline(always)]
@@ -158,12 +166,14 @@ unsafe fn portio_write16(_port: u16, _value: u16) {}
 #[inline(always)]
 unsafe fn portio_read32(port: u16) -> u32 {
     let value: u32;
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "inl %dx, %eax",
         out("eax") value,
         in("dx") port,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
+    )
+    };
     value
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
@@ -173,12 +183,14 @@ unsafe fn portio_read32(_port: u16) -> u32 { 0xFFFF_FFFF }
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn portio_write32(port: u16, value: u32) {
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "outl %eax, %dx",
         in("eax") value,
         in("dx") port,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
+    )
+    };
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 #[inline(always)]
@@ -187,19 +199,23 @@ unsafe fn portio_write32(_port: u16, _value: u32) {}
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn pci_config_read(address: u32) -> u32 {
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "outl %eax, %dx",
         in("eax") address,
         in("dx") PCI_ADDR_PORT,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
+    )
+    };
     let data: u32;
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "inl %dx, %eax",
         out("eax") data,
         in("dx") PCI_DATA_PORT,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
+    )
+    };
     data
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
@@ -209,18 +225,22 @@ unsafe fn pci_config_read(_address: u32) -> u32 { 0xFFFF_FFFF }
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn pci_config_write(address: u32, value: u32) {
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "outl %eax, %dx",
         in("eax") address,
         in("dx") PCI_ADDR_PORT,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
-    core::arch::asm!(
+    )
+    };
+    unsafe {
+core::arch::asm!(
         "outl %eax, %dx",
         in("eax") value,
         in("dx") PCI_DATA_PORT,
         options(att_syntax, nostack, preserves_flags, nomem)
-    );
+    )
+    };
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 #[inline(always)]

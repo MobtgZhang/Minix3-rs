@@ -16,13 +16,21 @@
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("hlt", options(nomem, nostack, preserves_flags))
+    }; }
     #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
+    }; }
     #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
+    }; }
     #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags))
+    }; }
     }
 }
 
@@ -99,12 +107,14 @@ static mut BOOTTIME_TICKS: u64 = 0;
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "inb %dx, %al",
         out("al") value,
         in("dx") port,
         options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    )
+    };
     value
 }
 
@@ -119,12 +129,14 @@ unsafe fn inb(_port: u16) -> u8 {
 #[inline(always)]
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 unsafe fn outb(port: u16, value: u8) {
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "outb %al, %dx",
         in("dx") port,
         in("al") value,
         options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    )
+    };
 }
 
 /// Non-x86 builds have no port I/O; writes are dropped.

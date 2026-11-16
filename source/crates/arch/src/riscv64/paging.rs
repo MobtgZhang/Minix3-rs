@@ -42,7 +42,14 @@ const PTE_A:     u64 = 1 << 6;  // Accessed
 const PTE_D:     u64 = 1 << 7;  // Dirty
 
 /// PTE flags for a writable, readable, accessed kernel page (no execute).
-const PTE_KERNEL_RW: u64 = PTE_V | PTE_R | PTE_W | PTE_A;
+// The kernel runs on the identity map (it is linked at its physical
+// base), so kernel mappings must be executable. PTE_A/D are pre-set so
+// the first fetch after `csrw satp` cannot fault on them.
+const PTE_KERNEL_RW: u64 = PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
+
+// Device MMIO windows: readable/writable, never executable, never
+// user-accessible.
+const PTE_DEV_RW: u64 = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
 /// PTE flags for a readable kernel page (no write, no execute).
 const PTE_KERNEL_RO: u64 = PTE_V | PTE_R | PTE_A;
 
@@ -52,7 +59,8 @@ const PTE_KERNEL_RO: u64 = PTE_V | PTE_R | PTE_A;
 
 #[inline(always)]
 unsafe fn set_satp(val: u64) {
-    // satp.ppn = physical page number of root; satp.mode = 8 (Sv48)
+    // satp.ppn = physical page number of root; satp.mode = 9 (Sv48;
+    // note 8 is Sv39, a 3-level table).
     asm!("csrw satp, {v}", v = in(reg) val, options(nostack, preserves_flags));
     asm!("sfence.vma", options(nostack, preserves_flags));
 }
@@ -202,7 +210,7 @@ pub unsafe fn unmap_region(virt: usize, size: usize) {
 /// Initialise Sv48 virtual memory for RISC-V.
 ///
 /// Sets up a 4-level page table, identity-maps the kernel region, and
-/// enables the MMU by writing satp with mode = 8 (Sv48).
+/// enables the MMU by writing satp with mode = 9 (Sv48).
 pub unsafe fn init() {
     common::info!("paging: riscv64 init (Sv48, 4-level, 4 KiB)");
 
@@ -230,6 +238,23 @@ pub unsafe fn init() {
         cur += 1 << 12;
     }
 
+    // QEMU `virt` peripherals the kernel touches once the MMU is on: the
+    // PLIC (0x0c00_0000..0x0c40_0000) and the peripheral block holding the
+    // 16550 UART, the virtio MMIO slots and the RTC (0x1000_0000..0x1010_1000).
+    // Without these mappings the first serial output after `csrw satp`
+    // would take a store page fault and silently lock the kernel up.
+    for &(dev_base, dev_end) in &[
+        (0x0c00_0000_usize, 0x0c40_0000_usize), // PLIC
+        (0x1000_0000_usize, 0x1010_1000_usize), // UART + virtio + RTC
+    ] {
+        cur = dev_base;
+        while cur < dev_end {
+            map_page(pgd_phys, cur, cur, PTE_DEV_RW)
+                .expect("failed to identity-map an MMIO window");
+            cur += 1 << 12;
+        }
+    }
+
     common::info!(
         "paging: mapped RAM identity=[{:#x},{:#x}) and upper=[{:#x},{:#x})",
         RAM_BASE,
@@ -240,8 +265,9 @@ pub unsafe fn init() {
 
     // Compute PPN of the root: physical address >> 12.
     let satp_ppn = (pgd_phys >> 12) as u64;
-    // Sv48 mode = 8.
-    let satp_val = (8u64 << 60) | satp_ppn;
+    // Sv48 mode = 9 (MODE 8 would be Sv39, a 3-level table — using it
+    // with this 4-level root makes every translation fault).
+    let satp_val = (9u64 << 60) | satp_ppn;
 
     common::info!("paging: writing satp = {:#018x}", satp_val);
     set_satp(satp_val);

@@ -13,13 +13,21 @@
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("hlt", options(nomem, nostack, preserves_flags))
+    }; }
     #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
+    }; }
     #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
+    }; }
     #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+        unsafe { unsafe {
+core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags))
+    }; }
     }
 }
 
@@ -77,12 +85,14 @@ static mut DISK_BUFFER: [u8; DISK_SIZE] = [0u8; DISK_SIZE];
 #[inline(always)]
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "inb %dx, %al",
         out("al") value,
         in("dx") port,
         options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    )
+    };
     value
 }
 
@@ -90,12 +100,14 @@ unsafe fn inb(port: u16) -> u8 {
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn outb(port: u16, value: u8) {
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "outb %al, %dx",
         in("dx") port,
         in("al") value,
         options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    )
+    };
 }
 
 /// Read a 16-bit word from an I/O port.
@@ -103,12 +115,14 @@ unsafe fn outb(port: u16, value: u8) {
 #[inline(always)]
 unsafe fn inw(port: u16) -> u16 {
     let value: u16;
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "inw %dx, %ax",
         out("ax") value,
         in("dx") port,
         options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    )
+    };
     value
 }
 
@@ -116,12 +130,14 @@ unsafe fn inw(port: u16) -> u16 {
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[inline(always)]
 unsafe fn outw(port: u16, value: u16) {
-    core::arch::asm!(
+    unsafe {
+core::arch::asm!(
         "outw %ax, %dx",
         in("dx") port,
         in("ax") value,
         options(att_syntax, nomem, nostack, preserves_flags)
-    );
+    )
+    };
 }
 
 // Non-x86 builds have no port I/O. Reads behave like an absent device
