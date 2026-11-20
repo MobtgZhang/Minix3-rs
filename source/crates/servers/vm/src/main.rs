@@ -15,21 +15,13 @@
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { unsafe {
-core::arch::asm!("hlt", options(nomem, nostack, preserves_flags))
-    }; }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { unsafe {
-core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
-    }; }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { unsafe {
-core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
-    }; }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { unsafe {
-core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags))
-    }; }
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -218,14 +210,10 @@ impl ProcessVm {
     }
 }
 
-// ─── Static state ─────────────────────────────────────────────────────────────
-
-/// Region table: 64 entries per process (indexed by endpoint number % MAX_PROCESSES).
-/// In the current single-process scaffold this is used as a flat table.
-static mut REGIONS: [Region; MAX_REGIONS] = [Region::empty(); MAX_REGIONS];
-
-/// Per-process VM state.
-static mut PROCESSES: [ProcessVm; MAX_PROCESSES] = [ProcessVm::empty(); MAX_PROCESSES];
+struct VmState {
+    regions: [Region; MAX_REGIONS],
+    processes: [ProcessVm; MAX_PROCESSES],
+}
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -244,8 +232,7 @@ fn raw_syscall(nr: u32, args: &[u64; 6]) -> i32 {
     let ret: i32;
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        unsafe {
-core::arch::asm!(
+        core::arch::asm!(
             "mov rax, {nr}",
             "mov rdi, {a}",
             "syscall",
@@ -253,13 +240,11 @@ core::arch::asm!(
             a = in(reg) args.as_ptr() as u64,
             lateout("rax") ret,
             options(nostack, preserves_flags)
-        )
-    };
+        );
     }
     #[cfg(target_arch = "x86")]
     unsafe {
-        unsafe {
-core::arch::asm!(
+        core::arch::asm!(
             "push ebx",
             "mov eax, {nr}",
             "mov ebx, {a}",
@@ -269,13 +254,11 @@ core::arch::asm!(
             a = in(reg) args.as_ptr() as u32,
             lateout("eax") ret,
             options(nostack, preserves_flags)
-        )
-    };
+        );
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        unsafe {
-core::arch::asm!(
+        core::arch::asm!(
             "mov x0, {nr}",
             "mov x1, {a}",
             "svc #0",
@@ -283,13 +266,11 @@ core::arch::asm!(
             a = in(reg) args.as_ptr() as u64,
             lateout("x0") ret,
             options(nostack, preserves_flags)
-        )
-    };
+        );
     }
     #[cfg(target_arch = "riscv64")]
     unsafe {
-        unsafe {
-core::arch::asm!(
+        core::arch::asm!(
             "mv a0, {nr}",
             "mv a1, {a}",
             "ecall",
@@ -297,13 +278,11 @@ core::arch::asm!(
             a = in(reg) args.as_ptr() as u64,
             lateout("a0") ret,
             options(nostack, preserves_flags)
-        )
-    };
+        );
     }
     #[cfg(target_arch = "loongarch64")]
     unsafe {
-        unsafe {
-core::arch::asm!(
+        core::arch::asm!(
             "move $a7, {nr}",
             "move $a0, {a}",
             "syscall 0",
@@ -311,8 +290,7 @@ core::arch::asm!(
             a = in(reg) args.as_ptr() as u64,
             lateout("$a0") ret,
             options(nostack, preserves_flags)
-        )
-    };
+        );
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
     {
@@ -330,54 +308,34 @@ fn vmctl_call(request: usize, addr: usize, len: usize) -> i32 {
 }
 
 /// Allocate the next free region slot.
-fn alloc_region() -> Option<&'static mut Region> {
-    unsafe {
-        for r in REGIONS.iter_mut() {
-            if !r.is_active() {
-                return Some(r);
-            }
-        }
-        None
-    }
+fn alloc_region(state: &mut VmState) -> Option<&mut Region> {
+    state.regions.iter_mut().find(|region| !region.is_active())
 }
 
 /// Find the region that contains (or starts at) the given address.
-fn find_region(addr: usize) -> Option<&'static mut Region> {
-    unsafe {
-        for r in REGIONS.iter_mut() {
-            if r.is_active() && addr >= r.start && addr < r.end {
-                return Some(r);
-            }
-        }
-        None
-    }
+fn find_region(state: &VmState, addr: usize) -> Option<&Region> {
+    state.regions.iter().find(|region| {
+        region.is_active() && addr >= region.start && addr < region.end
+    })
 }
 
 /// Find the region that exactly starts at the given address.
-fn find_region_at(addr: usize) -> Option<&'static mut Region> {
-    unsafe {
-        for r in REGIONS.iter_mut() {
-            if r.is_active() && r.start == addr {
-                return Some(r);
-            }
-        }
-        None
-    }
+fn find_region_at(state: &mut VmState, addr: usize) -> Option<&mut Region> {
+    state.regions.iter_mut().find(|region| region.is_active() && region.start == addr)
 }
 
 /// Find a gap of at least `size` bytes in the user address space.
 /// Starts searching from `hint` if non-zero.
-fn find_free_addr(hint: usize, size: usize) -> Option<usize> {
+fn find_free_addr(state: &VmState, hint: usize, size: usize) -> Option<usize> {
     let start = if hint != 0 { hint } else { USER_BASE };
     let end_limit = USER_TOP.saturating_sub(size);
 
-    let mut cursor = page_align(start);
+    let cursor = page_align(start);
 
     // Scan through all regions looking for a gap
-    let regions = unsafe { &mut REGIONS[..] };
     let mut starts: [usize; MAX_REGIONS] = [0; MAX_REGIONS];
     let mut count = 0;
-    for r in regions.iter() {
+    for r in &state.regions {
         if r.is_active() {
             starts[count] = r.start;
             count += 1;
@@ -434,55 +392,46 @@ fn drop_region(r: &mut Region) {
     }
     r.ref_count -= 1;
     if r.ref_count == 0 {
-        let _ = vmctl_call(/* VMCTL_UNMAP = */ 2, r.start, r.len());
-        *r = Region::empty();
+        free_region(r);
     }
 }
 
 /// Clear all regions (used on exec and exit), dropping this process's
 /// reference on each. Regions shared with other processes (e.g. forked
 /// children) survive until their reference count reaches zero.
-fn clear_all_regions() {
-    unsafe {
-        for r in REGIONS.iter_mut() {
-            if r.is_active() {
-                drop_region(r);
-            }
+fn clear_all_regions(state: &mut VmState) {
+    for r in &mut state.regions {
+        if r.is_active() {
+            drop_region(r);
         }
     }
 }
 
 /// Copy all regions from parent to child (used on fork).
 /// Returns the number of regions copied, or a negative errno on failure.
-fn copy_regions_to_child() -> isize {
+fn copy_regions_to_child(state: &mut VmState) -> isize {
     let mut count = 0isize;
-    unsafe {
-        for r in REGIONS.iter_mut() {
-            if !r.is_active() {
-                continue;
-            }
-            // Find a free slot in the parent table (same table in scaffold)
-            // and register with kernel via VMCTL
-            let result = vmctl_call(
-                /* VMCTL_MAP = */ 1,
-                r.start,
-                r.len(),
-            );
-            if result < 0 {
-                warn!("vm: fork copy region failed: {}", result);
-                return result as isize;
-            }
-            // Fork shares the parent's regions with the child: one more
-            // reference per copied region.
-            r.ref_count = r.ref_count.saturating_add(1);
-            count += 1;
+    for r in &mut state.regions {
+        if !r.is_active() {
+            continue;
         }
+        // Find a free slot in the parent table (same table in scaffold)
+        // and register with kernel via VMCTL
+        let result = vmctl_call(/* VMCTL_MAP = */ 1, r.start, r.len());
+        if result < 0 {
+            warn!("vm: fork copy region failed: {}", result);
+            return result as isize;
+        }
+        // Fork shares the parent's regions with the child: one more
+        // reference per copied region.
+        r.ref_count = r.ref_count.saturating_add(1);
+        count += 1;
     }
     count
 }
 
 /// Register a new region with the kernel via SYS_VMCTL.
-fn kernel_map(start: usize, len: usize, flags: RegionFlags) -> i32 {
+fn kernel_map(start: usize, len: usize) -> i32 {
     vmctl_call(/* VMCTL_MAP = */ 1, start, len)
 }
 
@@ -509,20 +458,18 @@ pub extern "C" fn _start() -> ! {
     // Initialize brk for the init process to just past the data segment base.
     // Real Minix queries the kernel for the actual end of the loaded image.
     // Here we use a safe default just above USER_BASE.
-    unsafe {
-        PROCESSES[0] = ProcessVm {
-            brk: USER_BASE + 0x1000,
-            endpoint: Endpoint::new(0),
-        };
-    }
-
-    run_server(handle)
+    let mut state = VmState {
+        regions: [Region::empty(); MAX_REGIONS],
+        processes: [ProcessVm::empty(); MAX_PROCESSES],
+    };
+    state.processes[0].brk = USER_BASE + 0x1000;
+    run_server(|msg| handle(&mut state, msg))
 }
 
 // ─── Message handlers ────────────────────────────────────────────────────────
 
 /// Main message dispatch.
-fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
+fn handle(state: &mut VmState, msg: &mut RawMessage) -> Option<RawMessage> {
     let mut reply = RawMessage::zeroed();
     let call = msg.m_type();
 
@@ -540,7 +487,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 24-27 = hint address (upper 32 bits on 64-bit, or 0)
         //   offset 28-31 = hint address (lower 32 bits)
         VM_MAP => {
-            handle_vm_map(msg, &mut reply);
+            handle_vm_map(state, msg, &mut reply);
         }
 
         // ── VM_UNMAP / VM_MUNMAP (0x201) ──────────────────────────────────
@@ -548,8 +495,8 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         // Message layout:
         //   offset 4-7  = address
         //   offset 8-11 = length
-        VM_UNMAP | VM_MUNMAP => {
-            handle_vm_unmap(msg, &mut reply);
+        VM_UNMAP => {
+            handle_vm_unmap(state, msg, &mut reply);
         }
 
         // ── VM_MPROTECT (0x202) ──────────────────────────────────────────
@@ -559,7 +506,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 8-11 = length
         //   offset 12-15 = new protection bits
         VM_MPROTECT => {
-            handle_vm_mprotect(msg, &mut reply);
+            handle_vm_mprotect(state, msg, &mut reply);
         }
 
         // ── VM_BRK (0x203) ───────────────────────────────────────────────
@@ -568,7 +515,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 4-7  = new break value
         // Reply: offset 4-7 = actual break value (may differ from requested)
         VM_BRK => {
-            handle_vm_brk(msg, &mut reply);
+            handle_vm_brk(state, msg, &mut reply);
         }
 
         // ── VM_REMAP (0x204) ──────────────────────────────────────────────
@@ -589,7 +536,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 8-11 = flags
         // Reply: offset 4-7 = address
         VM_SHM_ALLOCATE => {
-            handle_vm_shm_allocate(msg, &mut reply);
+            handle_vm_shm_allocate(state, msg, &mut reply);
         }
 
         // ── VM_SHM_UNMAP (0x206) ───────────────────────────────────────────
@@ -598,7 +545,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 4-7  = address
         //   offset 8-11 = length
         VM_SHM_UNMAP => {
-            handle_vm_shm_unmap(msg, &mut reply);
+            handle_vm_shm_unmap(state, msg, &mut reply);
         }
 
         // ── VM_GETPHYS (0x207) ────────────────────────────────────────────
@@ -617,7 +564,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 4-7  = virtual address
         // Reply: offset 4-7 = reference count
         VM_GETREF => {
-            handle_vm_getref(msg, &mut reply);
+            handle_vm_getref(state, msg, &mut reply);
         }
 
         // ── VM_SET_REFCOUNT (0x209) ───────────────────────────────────────
@@ -626,7 +573,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 4-7  = virtual address
         //   offset 8-11 = refcount delta (or absolute)
         VM_SET_REFCOUNT => {
-            handle_vm_set_refcount(msg, &mut reply);
+            handle_vm_set_refcount(state, msg, &mut reply);
         }
 
         // ── VM_WILLEXIT (0x20A) ───────────────────────────────────────────
@@ -634,7 +581,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         // Message layout:
         //   offset 4-7  = process endpoint
         VM_WILLEXIT => {
-            handle_vm_willexit(msg, &mut reply);
+            handle_vm_willexit(state, msg, &mut reply);
         }
 
         // ── VM_EXIT (0x20B) ───────────────────────────────────────────────
@@ -650,7 +597,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 8-11 = parent endpoint
         // Reply: offset 4-7 = 0 on success, negative errno otherwise
         VM_FORK => {
-            handle_vm_fork(msg, &mut reply);
+            handle_vm_fork(state, msg, &mut reply);
         }
 
         // ── VM_EXEC_NEWMEM (0x20D) ───────────────────────────────────────
@@ -665,7 +612,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 28-31 = bss size
         //   offset 32-35 = entry point
         VM_EXEC_NEWMEM => {
-            handle_vm_exec_newmem(msg, &mut reply);
+            handle_vm_exec_newmem(state, msg, &mut reply);
         }
 
         // ── VM_EXEC_UPDATE (0x20E) ─────────────────────────────────────────
@@ -674,7 +621,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 4-7  = text start
         //   offset 8-11 = text end
         VM_EXEC_UPDATE => {
-            handle_vm_exec_update(msg, &mut reply);
+            handle_vm_exec_update(state, msg, &mut reply);
         }
 
         // ── VM_INFO (0x20F) ───────────────────────────────────────────────
@@ -684,7 +631,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //   offset 8-11 = output buffer size
         // Reply: offset 4-7 = number of bytes written
         VM_INFO => {
-            handle_vm_info(msg, &mut reply);
+            handle_vm_info(state, msg, &mut reply);
         }
 
         // ── VM_QUERY (0x210) ──────────────────────────────────────────────
@@ -695,7 +642,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         //        offset 8-11 = region end
         //        offset 12-15 = region flags
         VM_QUERY => {
-            handle_vm_query(msg, &mut reply);
+            handle_vm_query(state, msg, &mut reply);
         }
 
         // ── VM_CLEAR (0x211) ──────────────────────────────────────────────
@@ -703,7 +650,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         // Message layout:
         //   offset 4-7  = process endpoint
         VM_CLEAR => {
-            handle_vm_clear(msg, &mut reply);
+            handle_vm_clear(state, msg, &mut reply);
         }
 
         // ── VM_MADVISE (0x212) ─────────────────────────────────────────────
@@ -728,7 +675,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
 
 // ─── Individual call handlers ────────────────────────────────────────────────
 
-fn handle_vm_map(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_map(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let length = msg.get_u32(4) as usize;
     let _mmap_flags = msg.get_u32(8);
     let vnode_idx = msg.get_u32(12);
@@ -756,7 +703,7 @@ fn handle_vm_map(msg: &RawMessage, reply: &mut RawMessage) {
     let addr = if is_fixed && hint != 0 {
         page_align(hint)
     } else {
-        match find_free_addr(hint, actual_len) {
+        match find_free_addr(state, hint, actual_len) {
             Some(a) => a,
             None => {
                 warn!("vm: VM_MAP no free address for size={:#x}", actual_len);
@@ -769,7 +716,7 @@ fn handle_vm_map(msg: &RawMessage, reply: &mut RawMessage) {
     };
 
     // Allocate a region slot
-    let r = match alloc_region() {
+    let r = match alloc_region(state) {
         Some(r) => r,
         None => {
             warn!("vm: VM_MAP no free region slots");
@@ -787,7 +734,7 @@ fn handle_vm_map(msg: &RawMessage, reply: &mut RawMessage) {
     r.vnode_idx = vnode_idx;
 
     // Notify the kernel so it can update page tables
-    let _ = kernel_map(addr, actual_len, flags);
+    let _ = kernel_map(addr, actual_len);
 
     info!(
         "vm: VM_MAP addr={:#010x} len={:#x} prot={:#x} flags={:?}",
@@ -799,11 +746,11 @@ fn handle_vm_map(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u64(8, addr as u64);
 }
 
-fn handle_vm_unmap(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_unmap(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let addr = msg.get_u32(4) as usize;
     let _len = msg.get_u32(8) as usize;
 
-    let r = match find_region_at(addr) {
+    let r = match find_region_at(state, addr) {
         Some(r) => r,
         None => {
             reply.set_m_type(VM_UNMAP);
@@ -821,12 +768,12 @@ fn handle_vm_unmap(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u32(4, 0);
 }
 
-fn handle_vm_mprotect(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_mprotect(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let addr = msg.get_u32(4) as usize;
     let len = msg.get_u32(8) as usize;
     let prot = msg.get_u32(12);
 
-    let r = match find_region_at(addr) {
+    let r = match find_region_at(state, addr) {
         Some(r) => r,
         None => {
             reply.set_m_type(VM_MPROTECT);
@@ -848,51 +795,49 @@ fn handle_vm_mprotect(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u32(4, 0);
 }
 
-fn handle_vm_brk(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_brk(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let new_brk = msg.get_u32(4) as usize;
 
     // In the scaffold we simply acknowledge the brk request.
     // A real implementation would verify the range is valid and not
     // overlapping existing regions.
-    unsafe {
-        if PROCESSES[0].brk == 0 {
-            PROCESSES[0].brk = USER_BASE + 0x1000;
-        }
-        let current = PROCESSES[0].brk;
-
-        // Grow or shrink the heap region
-        if new_brk > current {
-            // Extend: find or create a HEAP region
-            if let Some(r) = find_region_at(current) {
-                r.end = new_brk;
-            } else if let Some(r) = alloc_region() {
-                *r = Region {
-                    start: current,
-                    end: new_brk,
-                    flags: RegionFlags::HEAP | RegionFlags::READ | RegionFlags::WRITE,
-                    offset: 0,
-                    vnode_idx: 0,
-                    ref_count: 1,
-                };
-                let _ = kernel_map(current, new_brk - current, RegionFlags::READ | RegionFlags::WRITE);
-            }
-        } else if new_brk < current && new_brk >= USER_BASE {
-            // Shrink: truncate the last heap region
-            if let Some(r) = find_region_at(new_brk) {
-                let old_len = r.len();
-                r.end = new_brk;
-                let _ = kernel_unmap(new_brk, old_len);
-            }
-        }
-
-        PROCESSES[0].brk = if new_brk > current { new_brk } else { current };
+    if state.processes[0].brk == 0 {
+        state.processes[0].brk = USER_BASE + 0x1000;
     }
+    let current = state.processes[0].brk;
+
+    // Grow or shrink the heap region
+    if new_brk > current {
+        // Extend: find or create a HEAP region
+        if let Some(r) = find_region_at(state, current) {
+            r.end = new_brk;
+        } else if let Some(r) = alloc_region(state) {
+            *r = Region {
+                start: current,
+                end: new_brk,
+                flags: RegionFlags::HEAP | RegionFlags::READ | RegionFlags::WRITE,
+                offset: 0,
+                vnode_idx: 0,
+                ref_count: 1,
+            };
+            let _ = kernel_map(current, new_brk - current);
+        }
+    } else if new_brk < current && new_brk >= USER_BASE {
+        // Shrink: truncate the last heap region
+        if let Some(r) = find_region_at(state, new_brk) {
+            let old_len = r.len();
+            r.end = new_brk;
+            let _ = kernel_unmap(new_brk, old_len);
+        }
+    }
+
+    state.processes[0].brk = if new_brk > current { new_brk } else { current };
 
     info!("vm: VM_BRK new_brk={:#010x}", new_brk);
 
     reply.set_m_type(VM_BRK);
     reply.set_u32(4, 0);
-    reply.set_u64(8, unsafe { PROCESSES[0].brk as u64 });
+    reply.set_u64(8, state.processes[0].brk as u64);
 }
 
 fn handle_vm_remap(msg: &RawMessage, reply: &mut RawMessage) {
@@ -910,13 +855,13 @@ fn handle_vm_remap(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u64(8, _addr as u64);
 }
 
-fn handle_vm_shm_allocate(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_shm_allocate(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let length = msg.get_u32(4) as usize;
     let _flags = msg.get_u32(8);
 
     let actual_len = if length == 0 { DEFAULT_REGION_SIZE } else { page_align(length) };
 
-    let addr = match find_free_addr(0, actual_len) {
+    let addr = match find_free_addr(state, 0, actual_len) {
         Some(a) => a,
         None => {
             reply.set_m_type(VM_SHM_ALLOCATE);
@@ -926,7 +871,7 @@ fn handle_vm_shm_allocate(msg: &RawMessage, reply: &mut RawMessage) {
         }
     };
 
-    let r = match alloc_region() {
+    let r = match alloc_region(state) {
         Some(r) => r,
         None => {
             reply.set_m_type(VM_SHM_ALLOCATE);
@@ -945,7 +890,7 @@ fn handle_vm_shm_allocate(msg: &RawMessage, reply: &mut RawMessage) {
         ref_count: 1,
     };
 
-    let _ = kernel_map(addr, actual_len, r.flags);
+    let _ = kernel_map(addr, actual_len);
 
     info!(
         "vm: VM_SHM_ALLOCATE addr={:#010x} len={:#x}",
@@ -957,11 +902,11 @@ fn handle_vm_shm_allocate(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u64(8, addr as u64);
 }
 
-fn handle_vm_shm_unmap(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_shm_unmap(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let addr = msg.get_u32(4) as usize;
     let _len = msg.get_u32(8) as usize;
 
-    let r = match find_region_at(addr) {
+    let r = match find_region_at(state, addr) {
         Some(r) => r,
         None => {
             reply.set_m_type(VM_SHM_UNMAP);
@@ -994,11 +939,11 @@ fn handle_vm_getphys(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u64(16, PAGE_SIZE as u64);
 }
 
-fn handle_vm_getref(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_getref(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let addr = msg.get_u32(4) as usize;
 
     // Get reference count on a mapped region.
-    let r = match find_region_at(addr) {
+    let r = match find_region_at(state, addr) {
         Some(r) => r,
         None => {
             reply.set_m_type(VM_GETREF);
@@ -1013,14 +958,14 @@ fn handle_vm_getref(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u64(8, r.ref_count as u64);
 }
 
-fn handle_vm_set_refcount(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_set_refcount(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let addr = msg.get_u32(4) as usize;
     let delta = msg.get_u32(8) as i32;
 
     // Set (adjust) reference count on a mapped region. A positive delta adds
     // references (e.g. fork), a negative delta removes them (e.g. exit or
     // unmap). When the count reaches zero the region is released.
-    let r = match find_region_at(addr) {
+    let r = match find_region_at(state, addr) {
         Some(r) => r,
         None => {
             reply.set_m_type(VM_SET_REFCOUNT);
@@ -1047,12 +992,12 @@ fn handle_vm_set_refcount(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u64(8, new_count as u64);
 }
 
-fn handle_vm_willexit(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_willexit(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let _ep = msg.get_u32(4);
 
     // Clean up all regions belonging to the exiting process.
     // In the scaffold, all processes share the same region table.
-    clear_all_regions();
+    clear_all_regions(state);
 
     info!("vm: VM_WILLEXIT ep={}", _ep);
 
@@ -1069,7 +1014,7 @@ fn handle_vm_exit(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u32(4, 0);
 }
 
-fn handle_vm_fork(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_fork(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let child_ep = Endpoint::new(msg.get_u32(4));
     let _parent_ep = Endpoint::new(msg.get_u32(8));
 
@@ -1077,15 +1022,13 @@ fn handle_vm_fork(msg: &RawMessage, reply: &mut RawMessage) {
     // The kernel has already copied the parent's page tables.
     // VM just needs to register the child's process slot.
     let slot = (child_ep.0 as usize) % MAX_PROCESSES;
-    unsafe {
-        PROCESSES[slot] = ProcessVm {
-            brk: PROCESSES[0].brk,
-            endpoint: child_ep,
-        };
-    }
+    state.processes[slot] = ProcessVm {
+        brk: state.processes[0].brk,
+        endpoint: child_ep,
+    };
 
     // Copy regions to child
-    let count = copy_regions_to_child();
+    let count = copy_regions_to_child(state);
 
     info!(
         "vm: VM_FORK child={:?} regions_copied={}",
@@ -1096,7 +1039,7 @@ fn handle_vm_fork(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u32(4, if count >= 0 { 0 } else { count as u32 });
 }
 
-fn handle_vm_exec_newmem(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_exec_newmem(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let _ep = msg.get_u32(4);
     let text_start = msg.get_u32(8) as usize;
     let text_size = msg.get_u32(12) as usize;
@@ -1107,11 +1050,11 @@ fn handle_vm_exec_newmem(msg: &RawMessage, reply: &mut RawMessage) {
     let _entry = msg.get_u32(32) as usize;
 
     // Clear all existing regions first
-    clear_all_regions();
+    clear_all_regions(state);
 
     // Install text segment (RX)
     if text_size > 0 {
-        if let Some(r) = alloc_region() {
+        if let Some(r) = alloc_region(state) {
             *r = Region {
                 start: page_align(text_start),
                 end: page_align(text_start + text_size),
@@ -1120,13 +1063,13 @@ fn handle_vm_exec_newmem(msg: &RawMessage, reply: &mut RawMessage) {
                 vnode_idx: 0,
                 ref_count: 1,
             };
-            let _ = kernel_map(r.start, r.len(), r.flags);
+            let _ = kernel_map(r.start, r.len());
         }
     }
 
     // Install data segment (RW)
     if data_size > 0 {
-        if let Some(r) = alloc_region() {
+        if let Some(r) = alloc_region(state) {
             *r = Region {
                 start: page_align(data_start),
                 end: page_align(data_start + data_size),
@@ -1135,13 +1078,13 @@ fn handle_vm_exec_newmem(msg: &RawMessage, reply: &mut RawMessage) {
                 vnode_idx: 0,
                 ref_count: 1,
             };
-            let _ = kernel_map(r.start, r.len(), r.flags);
+            let _ = kernel_map(r.start, r.len());
         }
     }
 
     // Install BSS (anonymous, RW)
     if bss_size > 0 {
-        if let Some(r) = alloc_region() {
+        if let Some(r) = alloc_region(state) {
             *r = Region {
                 start: page_align(bss_start),
                 end: page_align(bss_start + bss_size),
@@ -1150,15 +1093,13 @@ fn handle_vm_exec_newmem(msg: &RawMessage, reply: &mut RawMessage) {
                 vnode_idx: 0,
                 ref_count: 1,
             };
-            let _ = kernel_map(r.start, r.len(), r.flags);
+            let _ = kernel_map(r.start, r.len());
         }
     }
 
     // Reset brk to just after BSS
     let new_brk = bss_start.saturating_add(bss_size);
-    unsafe {
-        PROCESSES[0].brk = page_align(new_brk);
-    }
+    state.processes[0].brk = page_align(new_brk);
 
     info!(
         "vm: VM_EXEC_NEWMEM text={:#010x}+{:#x} data={:#010x}+{:#x} bss={:#010x}+{:#x}",
@@ -1169,13 +1110,13 @@ fn handle_vm_exec_newmem(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u32(4, 0);
 }
 
-fn handle_vm_exec_update(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_exec_update(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let text_start = msg.get_u32(4) as usize;
     let text_end = msg.get_u32(8) as usize;
 
     // Make the text segment read-only (remove WRITE and EXEC flags).
     // After exec, the text should be RX (read + execute, no write).
-    if let Some(r) = find_region_at(text_start) {
+    if let Some(r) = find_region_at(state, text_start) {
         if r.start == text_start && r.end <= text_end {
             r.flags.remove(RegionFlags::WRITE);
             r.flags.remove(RegionFlags::EXEC);
@@ -1193,13 +1134,13 @@ fn handle_vm_exec_update(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u32(4, 0);
 }
 
-fn handle_vm_info(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_info(state: &VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let _buf_addr = msg.get_u32(4) as usize;
     let _buf_size = msg.get_u32(8) as usize;
 
     // In the scaffold, VM_INFO returns basic statistics.
     // A real implementation would copy region info into the user's buffer.
-    let active_regions = unsafe { REGIONS.iter().filter(|r| r.is_active()).count() };
+    let active_regions = state.regions.iter().filter(|r| r.is_active()).count();
 
     info!(
         "vm: VM_INFO active_regions={} USER_BASE={:#010x}",
@@ -1211,10 +1152,10 @@ fn handle_vm_info(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u32(8, active_regions as u32);
 }
 
-fn handle_vm_query(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_query(state: &VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let vaddr = msg.get_u32(4) as usize;
 
-    match find_region(vaddr) {
+    match find_region(state, vaddr) {
         Some(r) => {
             reply.set_m_type(VM_QUERY);
             reply.set_u32(4, 0);
@@ -1229,16 +1170,14 @@ fn handle_vm_query(msg: &RawMessage, reply: &mut RawMessage) {
     }
 }
 
-fn handle_vm_clear(msg: &RawMessage, reply: &mut RawMessage) {
+fn handle_vm_clear(state: &mut VmState, msg: &RawMessage, reply: &mut RawMessage) {
     let _ep = msg.get_u32(4);
 
     // Clear all regions (used after exec to reset the address space).
-    clear_all_regions();
+    clear_all_regions(state);
 
     // Reset brk
-    unsafe {
-        PROCESSES[0].brk = 0;
-    }
+    state.processes[0].brk = 0;
 
     info!("vm: VM_CLEAR ep={}", _ep);
 
@@ -1260,10 +1199,3 @@ fn handle_vm_madvise(msg: &RawMessage, reply: &mut RawMessage) {
     reply.set_u32(4, 0);
 }
 
-// New modules for VM phase 1
-mod region;
-mod process;
-mod pagefault;
-mod forkexit;
-mod shared;
-mod filemap;

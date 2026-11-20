@@ -42,7 +42,6 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     }
 }
 
-use common::error::Error;
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
 use common::info;
@@ -71,7 +70,6 @@ struct Child {
     name: [u8; 32],
     name_len: u8,
     endpoint: Endpoint,
-    pid: u32,
     restart_count: u32,
     last_heartbeat_ticks: u64,
     boot_order: u8,
@@ -84,7 +82,6 @@ impl Child {
             name: [0; 32],
             name_len: 0,
             endpoint: Endpoint::new(0),
-            pid: 0,
             restart_count: 0,
             last_heartbeat_ticks: 0,
             boot_order: 0,
@@ -92,21 +89,16 @@ impl Child {
     }
 }
 
-static mut CHILDREN: [Child; MAX_CHILDREN] = [Child::empty(); MAX_CHILDREN];
-
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     info!("rs: reincarnation server starting (endpoint {:?})", RS_ENDPOINT);
-    register_defaults();
-    info!("rs: registered {} system services", count_active());
-    run_server(handle)
+    let mut children = [Child::empty(); MAX_CHILDREN];
+    register_defaults(&mut children);
+    info!("rs: registered {} system services", children.iter().filter(|child| child.active).count());
+    run_server(|msg| handle(&mut children, msg))
 }
 
-fn count_active() -> usize {
-    unsafe { CHILDREN.iter().filter(|c| c.active).count() }
-}
-
-fn register_defaults() {
+fn register_defaults(children: &mut [Child]) {
     // Service name, endpoint slot, boot order. The actual exec happens
     // via PM once the system is up; here we just remember the table.
     let defaults: &[(&str, u32, u8)] = &[
@@ -122,38 +114,24 @@ fn register_defaults() {
         ("mfs",    0x21, 10),
         ("init",   0x22, 11),
     ];
-    unsafe {
-        for (i, (name, ep, order)) in defaults.iter().enumerate() {
-            if i >= CHILDREN.len() {
-                break;
-            }
-            CHILDREN[i].active = true;
-            let bytes = name.as_bytes();
-            let n = bytes.len().min(31);
-            CHILDREN[i].name[..n].copy_from_slice(&bytes[..n]);
-            CHILDREN[i].name_len = n as u8;
-            CHILDREN[i].endpoint = Endpoint::new(*ep);
-            CHILDREN[i].boot_order = *order;
-        }
+    for (child, &(name, endpoint, order)) in children.iter_mut().zip(defaults) {
+        child.active = true;
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(31);
+        child.name[..len].copy_from_slice(&bytes[..len]);
+        child.name_len = len as u8;
+        child.endpoint = Endpoint::new(endpoint);
+        child.boot_order = order;
     }
 }
 
-fn find_child(name: &[u8]) -> Option<usize> {
-    unsafe {
-        CHILDREN.iter().position(|c| {
-            c.active && c.name_len as usize == name.len() &&
-                &c.name[..name.len()] == name
-        })
-    }
+fn find_child<'a>(children: &'a mut [Child], name: &[u8]) -> Option<&'a mut Child> {
+    children.iter_mut().find(|child| {
+        child.active && child.name_len as usize == name.len() && &child.name[..name.len()] == name
+    })
 }
 
-fn find_child_by_endpoint(ep: Endpoint) -> Option<usize> {
-    unsafe {
-        CHILDREN.iter().position(|c| c.active && c.endpoint == ep)
-    }
-}
-
-fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
+fn handle(children: &mut [Child], msg: &mut RawMessage) -> Option<RawMessage> {
     let mtype = msg.m_type();
     let mut reply = RawMessage::zeroed();
     match mtype {
@@ -162,23 +140,18 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             let name_len = (msg.data.len() - 4).min(31);
             let name = &msg.data[4..4 + name_len];
             let ep = Endpoint::new(msg.get_u32(4 + 32));
-            if let Some(idx) = find_child(name) {
-                unsafe {
-                    CHILDREN[idx].endpoint = ep;
-                    CHILDREN[idx].active = true;
-                    CHILDREN[idx].last_heartbeat_ticks = ticks();
-                    common::info!("rs: service {} up at {:?}", name_as_str(name), ep);
-                }
+            if let Some(child) = find_child(children, name) {
+                child.endpoint = ep;
+                child.last_heartbeat_ticks = ticks();
+                common::info!("rs: service {} up at {:?}", name_as_str(name), ep);
             }
             reply.set_m_type(rs_nr::RS_REPLY);
             Some(reply)
         }
         rs_nr::RS_HEARTBEAT => {
             let ep = Endpoint::new(msg.get_u32(0));
-            if let Some(idx) = find_child_by_endpoint(ep) {
-                unsafe {
-                    CHILDREN[idx].last_heartbeat_ticks = ticks();
-                }
+            if let Some(child) = children.iter_mut().find(|child| child.active && child.endpoint == ep) {
+                child.last_heartbeat_ticks = ticks();
             }
             reply.set_m_type(rs_nr::RS_REPLY);
             Some(reply)
@@ -187,26 +160,18 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             // RS_INIT / RS_DOWN: trigger a clean restart of the given service.
             let name_len = (msg.data.len() - 4).min(31);
             let name = &msg.data[4..4 + name_len];
-            if let Some(idx) = find_child(name) {
-                unsafe {
-                    CHILDREN[idx].restart_count += 1;
-                    CHILDREN[idx].active = false;
-                }
+            if let Some(child) = find_child(children, name) {
+                child.restart_count += 1;
+                child.active = false;
                 common::info!("rs: restarting {}", name_as_str(name));
                 // Forward an exec request to PM for the service binary.
                 let mut pm_msg = RawMessage::zeroed();
                 pm_msg.set_m_type(common::message::callnr::PM_EXEC);
                 let path = b"/sbin/";
                 pm_msg.write_bytes(16, path);
-                unsafe {
-                    let bytes = CHILDREN[idx].name;
-                    let n = CHILDREN[idx].name_len as usize;
-                    pm_msg.write_bytes(16 + 5, &bytes[..n]);
-                }
+                pm_msg.write_bytes(16 + path.len(), &child.name[..child.name_len as usize]);
                 let _ = libsys::ipc::sendrec(PM_ENDPOINT, &mut pm_msg);
-                unsafe {
-                    CHILDREN[idx].active = true;
-                }
+                child.active = true;
             }
             reply.set_m_type(rs_nr::RS_REPLY);
             Some(reply)
@@ -271,11 +236,3 @@ fn name_as_str(name: &[u8]) -> &str {
     core::str::from_utf8(name).unwrap_or("<invalid>")
 }
 
-// New modules for RS phase 2
-mod slot;
-mod boot;
-mod lifecycle;
-mod heartbeat;
-mod update;
-mod replica;
-mod privilege;

@@ -1,8 +1,8 @@
-//! Init server (the first user-mode process; module number 12).
+//! IPC-based init server prototype. The running system currently boots uinit.
 //!
-//! This implements the real rc-runner: it opens `/etc/rc` via VFS, parses
+//! The rc runner opens `/etc/rc` via VFS, parses
 //! each line, forks a child via PM_FORK, and execs the binary via PM_EXEC.
-//! It also waits for children with PM_WAIT4 and respawns getty on tty0
+//! It also waits for children with PM_WAIT4 and respawns getty
 //! when a child exits.
 
 #![no_std]
@@ -10,22 +10,25 @@
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    idle()
+}
+
+fn idle() -> ! {
     loop {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)) };
     }
 }
 
+use common::consts::{MSG_SIZE, NOTIFY_MESSAGE};
 use common::error::Error;
+use common::info;
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
-use common::info;
 use servers_common::run_server;
 
 /// Well-known endpoints.
@@ -34,8 +37,6 @@ const VFS: Endpoint = Endpoint::new(0x14);
 
 /// Open flags (O_RDONLY = 0).
 const O_RDONLY: u32 = 0;
-/// Open flags (O_RDWR).
-const O_RDWR: u32 = 2;
 
 /// Maximum line length in /etc/rc.
 const RC_LINE_MAX: usize = 256;
@@ -47,52 +48,16 @@ const RC_PATH: &str = "/etc/rc";
 const MAX_CHILDREN: usize = 32;
 
 /// Tracked child entry.
+#[derive(Clone, Copy)]
 struct Child {
     pid: u32,
-    exited: bool,
+    getty: bool,
 }
 
-static mut CHILDREN: [Child; MAX_CHILDREN] = {
-    const E: Child = Child { pid: 0, exited: false };
-    [E; MAX_CHILDREN]
-};
-
-/// Add a child to the tracked list.
-fn add_child(pid: u32) {
-    unsafe {
-        for c in CHILDREN.iter_mut() {
-            if c.pid == 0 {
-                c.pid = pid;
-                c.exited = false;
-                return;
-            }
-        }
-    }
-}
-
-/// Mark a child as exited by PID.
-fn mark_child_exited(pid: u32) {
-    unsafe {
-        for c in CHILDREN.iter_mut() {
-            if c.pid == pid {
-                c.exited = true;
-                c.pid = 0;
-                return;
-            }
-        }
-    }
-}
-
-/// Check if any child has exited; if so, mark it and return true.
-fn has_exited_child() -> bool {
-    unsafe {
-        for c in CHILDREN.iter() {
-            if c.exited {
-                return true;
-            }
-        }
-    }
-    false
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    let mut children = [None; MAX_CHILDREN];
+    run_server(|msg| handle(&mut children, msg))
 }
 
 /// Open a file via VFS and return the file descriptor.
@@ -124,21 +89,22 @@ fn vfs_read(fd: u32, buf: &mut [u8]) -> Option<usize> {
     msg.set_m_type(callnr::VFS_READ);
     msg.set_u32(4, fd);
     // buf address (placeholder – in real kernel this would be a physical addr)
-    // We use a simpler protocol: read up to 256 bytes and return inline.
-    let count = buf.len().min(256) as u32;
-    msg.set_u32(8, count);
+    // The prototype expects inline data in the response.
+    const DATA_OFFSET: usize = 8;
+    let count = buf.len().min(MSG_SIZE - 4 - DATA_OFFSET);
+    msg.set_u32(8, count as u32);
 
     if libsys::ipc::sendrec(VFS, &mut msg).is_err() {
         return None;
     }
     let result = msg.get_u32(4) as i32;
-    if result < 0 {
+    if result < 0 || result as usize > count {
         return None;
     }
     // In the scaffold VFS, read returns 0. Real impl would copy data.
     let n = result as usize;
     if n > 0 {
-        msg.read_bytes(8, &mut buf[..n]);
+        msg.read_bytes(DATA_OFFSET, &mut buf[..n]);
     }
     Some(n)
 }
@@ -159,12 +125,12 @@ fn pm_fork() -> (i32, u32) {
         return (Error::Io.errno(), 0);
     }
     let err = msg.get_u32(4) as i32;
-    let child_ep = msg.get_u32(8);
-    (err, child_ep)
+    let child_pid = msg.get_u32(8);
+    (err, child_pid)
 }
 
 /// Exec a binary via PM_EXEC. Takes a null-terminated path and optional args.
-fn pm_exec(path: &str, _args: &[&str]) -> i32 {
+fn pm_exec(path: &str) -> i32 {
     let mut msg = RawMessage::zeroed();
     msg.set_m_type(callnr::PM_EXEC);
     msg.set_u32(4, 0); // stack pointer
@@ -176,7 +142,7 @@ fn pm_exec(path: &str, _args: &[&str]) -> i32 {
     let path_bytes = path.as_bytes();
     let n = path_bytes.len().min(47);
     buf[..n].copy_from_slice(&path_bytes[..n]);
-    msg.write_bytes(0, &buf);
+    msg.write_bytes(16, &buf[..44]);
 
     if libsys::ipc::sendrec(PM, &mut msg).is_err() {
         return Error::Io.errno();
@@ -189,9 +155,8 @@ fn pm_wait4() -> (u32, u32) {
     let mut msg = RawMessage::zeroed();
     msg.set_m_type(callnr::PM_WAIT4);
     msg.set_u32(4, 0);   // pid = 0 (wait any)
-    msg.set_u32(8, 0);   // options = 0
-    // rusage at offset 12 (skip for now)
-    if libsys::ipc::sendrec(PM, &mut msg).is_err() {
+    msg.set_u32(8, 1);   // WNOHANG
+    if libsys::ipc::sendrec(PM, &mut msg).is_err() || msg.get_u32(4) != 0 {
         return (0, 0);
     }
     let w_pid = msg.get_u32(12);
@@ -199,60 +164,47 @@ fn pm_wait4() -> (u32, u32) {
     (w_pid, w_status)
 }
 
-/// Spawn a getty on the given tty name.
-fn spawn_getty(tty_name: &str) {
-    // /sbin/getty takes the tty device as argument.
-    // Path is null-terminated for the PM_EXEC message format.
-    let _ = pm_exec("/sbin/getty", &[]);
-}
-
 /// Execute a single rc script line: fork, then exec the binary.
-fn exec_rc_line(line: &str) {
-    // Find the first whitespace-separated word (the executable path).
-    let path_bytes = line.as_bytes();
-    let mut i = 0;
-    while i < path_bytes.len()
-        && path_bytes[i] != b' '
-        && path_bytes[i] != b'\t'
-        && path_bytes[i] != b'\r'
-    {
-        i += 1;
-    }
-    if i == 0 {
+fn exec_rc_line(children: &mut [Option<Child>], bytes: &[u8]) {
+    let Ok(line) = core::str::from_utf8(bytes) else {
+        return;
+    };
+    let Some(path) = line.split_ascii_whitespace().next() else {
+        return;
+    };
+    if path.starts_with('#') {
         return;
     }
-    let path = core::str::from_utf8(&path_bytes[..i]).unwrap_or("/bin/sh");
+    let getty = matches!(path, "/bin/getty" | "/sbin/getty" | "/sbin/ugetty");
+    spawn(children, if getty { "/sbin/ugetty" } else { path }, getty);
+}
 
-    let (err, child_ep) = pm_fork();
+fn spawn(children: &mut [Option<Child>], path: &str, getty: bool) {
+    let Some(slot) = children.iter_mut().find(|slot| slot.is_none()) else {
+        info!("init: child table full, cannot spawn {}", path);
+        return;
+    };
+    let (err, child_pid) = pm_fork();
     if err != 0 {
         info!("init: fork failed for {} (err={})", path, err);
         return;
     }
 
-    if child_ep != 0 {
+    if child_pid != 0 {
         // Parent: track the child.
-        add_child(child_ep);
-        info!("init: spawned {} -> ep={}", path, child_ep);
+        *slot = Some(Child { pid: child_pid, getty });
+        info!("init: spawned {} -> pid={}", path, child_pid);
     } else {
         // Child: exec the binary.
-        let exec_err = pm_exec(path, &[]);
+        let exec_err = pm_exec(path);
         // If exec returns (shouldn't happen in normal fork+exec), exit.
         info!("init: exec {} returned {} (child)", path, exec_err);
-        loop {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-        }
+        idle()
     }
 }
 
 /// Parse and run /etc/rc line by line.
-fn run_rc_script() {
+fn run_rc_script(children: &mut [Option<Child>]) {
     let fd = match vfs_open(RC_PATH, O_RDONLY) {
         Some(fd) => fd,
         None => {
@@ -263,32 +215,34 @@ fn run_rc_script() {
     info!("init: opened {} fd={}", RC_PATH, fd);
 
     let mut line_buf = [0u8; RC_LINE_MAX];
-    let mut line_start = 0;
+    let mut chunk = [0u8; RC_LINE_MAX];
+    let mut line_len = 0;
+    let mut truncated = false;
 
     loop {
-        let n = vfs_read(fd, &mut line_buf).unwrap_or(0);
+        let Some(n) = vfs_read(fd, &mut chunk) else {
+            info!("init: could not read {}", RC_PATH);
+            break;
+        };
         if n == 0 {
+            if !truncated {
+                exec_rc_line(children, &line_buf[..line_len]);
+            }
             break;
         }
 
-        for i in 0..n {
-            if line_buf[i] == b'\n' {
-                let line_bytes = &line_buf[line_start..i];
-                line_start = i + 1;
-
-                // Skip empty lines and comment lines.
-                if line_bytes.is_empty() || line_bytes[0] == b'#' {
-                    continue;
+        for &byte in &chunk[..n] {
+            if byte == b'\n' {
+                if !truncated {
+                    exec_rc_line(children, &line_buf[..line_len]);
                 }
-
-                // Trim trailing carriage return (for '\r\n' lines).
-                let end = line_bytes.iter().rposition(|&b| b != b'\r').unwrap_or(0) + 1;
-                if let Ok(line_str) = core::str::from_utf8(&line_bytes[..end]) {
-                    let trimmed = line_str.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                        exec_rc_line(trimmed);
-                    }
-                }
+                line_len = 0;
+                truncated = false;
+            } else if line_len < line_buf.len() {
+                line_buf[line_len] = byte;
+                line_len += 1;
+            } else {
+                truncated = true;
             }
         }
     }
@@ -297,36 +251,24 @@ fn run_rc_script() {
     info!("init: rc script done");
 }
 
-/// Handle a child exit: mark it and spawn a new getty on tty0.
-fn handle_child_exit() {
-    unsafe {
-        for c in CHILDREN.iter_mut() {
-            if c.exited {
-                let pid = c.pid;
-                c.pid = 0;
-                c.exited = false;
-                info!("init: child ep={} exited, respawning getty on tty0", pid);
-                spawn_getty("tty0");
-                break;
-            }
-        }
-    }
-}
-
 /// SIGCHLD-equivalent: try to reap children via PM_WAIT4 and handle exits.
-fn reap_children() {
-    loop {
+fn reap_children(children: &mut [Option<Child>]) {
+    for _ in 0..children.len() {
         let (w_pid, _w_status) = pm_wait4();
         if w_pid == 0 {
             // No more children to reap.
             break;
         }
-        mark_child_exited(w_pid);
-        info!("init: reaped child ep={}", w_pid);
+        info!("init: reaped child pid={}", w_pid);
+        if let Some(slot) = children.iter_mut().find(|slot| slot.is_some_and(|c| c.pid == w_pid)) {
+            if slot.take().is_some_and(|child| child.getty) {
+                spawn(children, "/sbin/ugetty", true);
+            }
+        }
     }
 }
 
-fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
+fn handle(children: &mut [Option<Child>], msg: &RawMessage) -> Option<RawMessage> {
     let call = msg.m_type();
     let mut reply = RawMessage::zeroed();
 
@@ -334,21 +276,15 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         0x0001 => {
             // Boot sequence requested: run /etc/rc.
             info!("init: boot sequence requested, running rc script");
-            run_rc_script();
-
-            // Wait for children and handle exits.
-            // In a real system this would be event-driven, but we do a
-            // simple loop here: wait for any child, respawn getty, continue.
-            loop {
-                let (w_pid, _status) = pm_wait4();
-                if w_pid != 0 {
-                    mark_child_exited(w_pid);
-                    info!("init: child ep={} exited", w_pid);
-                    // When a child exits (likely a getty/login session),
-                    // respawn a new getty on tty0.
-                    spawn_getty("tty0");
-                }
+            run_rc_script(children);
+            reap_children(children);
+            Some(reply)
+        }
+        NOTIFY_MESSAGE => {
+            if msg.get_u32(0) == PM.0 {
+                reap_children(children);
             }
+            None
         }
         0x0002 => {
             // Shutdown.

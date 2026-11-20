@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use common::Endpoint;
 
-use crate::constants::*;
+use common::sysv_ipc::*;
 use crate::ipc_table::IpcTable;
 use crate::sem_queue::{WaitQueue, SemOp, WaitQueueEntry, WaitType};
 

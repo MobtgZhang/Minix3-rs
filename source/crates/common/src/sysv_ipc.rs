@@ -1,6 +1,6 @@
-//! IPC Server Constants
+//! System V IPC limits, flags, and IPC server message numbers.
 
-use common::Endpoint;
+use crate::Endpoint;
 
 pub const IPC_ENDPOINT: Endpoint = Endpoint::new(0x1C);
 

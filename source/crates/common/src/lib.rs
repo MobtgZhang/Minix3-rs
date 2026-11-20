@@ -9,6 +9,7 @@
 
 pub mod endpoint;
 pub mod message;
+pub mod sysv_ipc;
 pub mod error;
 pub mod consts;
 pub mod boot_info;

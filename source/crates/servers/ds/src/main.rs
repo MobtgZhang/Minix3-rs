@@ -71,43 +71,33 @@ impl Entry {
     }
 }
 
-static mut SUBS: [Subscription; MAX_SUBSCRIBERS] = [Subscription::empty(); MAX_SUBSCRIBERS];
-static mut STORE: [Entry; MAX_KEYS] = [Entry::empty(); MAX_KEYS];
-
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     info!("ds: data-store server starting (endpoint {:?})", DS_ENDPOINT);
-    run_server(handle)
+    let mut subscriptions = [Subscription::empty(); MAX_SUBSCRIBERS];
+    let mut store = [Entry::empty(); MAX_KEYS];
+    run_server(|msg| handle(msg, &mut store, &mut subscriptions))
 }
 
-fn find_or_alloc_entry(key: &[u8]) -> Option<usize> {
-    unsafe {
-        let mut free = None;
-        for (i, e) in STORE.iter().enumerate() {
-            if e.valid && e.key_len == key.len() && &e.key[..key.len()] == key {
-                return Some(i);
-            }
-            if !e.valid && free.is_none() {
-                free = Some(i);
-            }
-        }
-        free
-    }
+fn find_entry(store: &[Entry], key: &[u8]) -> Option<usize> {
+    store.iter().position(|entry| entry.valid && &entry.key[..entry.key_len] == key)
 }
 
-fn notify_subscribers(key: &[u8]) {
-    unsafe {
-        for s in SUBS.iter() {
-            if s.active && s.key_len == key.len() && &s.key[..key.len()] == key {
-                let mut m = RawMessage::zeroed();
-                m.set_m_type(common::message::MessageType::Notify as u32);
-                let _ = libsys::ipc::send(s.subscriber, &m);
-            }
+fn notify_subscribers(subscriptions: &[Subscription], key: &[u8]) {
+    for subscription in subscriptions {
+        if subscription.active && &subscription.key[..subscription.key_len] == key {
+            let mut notification = RawMessage::zeroed();
+            notification.set_m_type(common::message::MessageType::Notify as u32);
+            let _ = libsys::ipc::send(subscription.subscriber, &notification);
         }
     }
 }
 
-fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
+fn handle(
+    msg: &RawMessage,
+    store: &mut [Entry],
+    subscriptions: &mut [Subscription],
+) -> Option<RawMessage> {
     let mut reply = RawMessage::zeroed();
     let mtype = msg.m_type();
     match mtype {
@@ -118,36 +108,27 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             let key = &msg.data[4..key_end];
             let val_len = msg.data.len().saturating_sub(key_end).min(MAX_VAL_LEN);
             let val = &msg.data[key_end..key_end + val_len];
-            unsafe {
-                if let Some(slot) = find_or_alloc_entry(key) {
-                    let e = &mut STORE[slot];
-                    e.valid = true;
-                    let klen = key.len();
-                    e.key[..klen].copy_from_slice(key);
-                    e.key_len = klen;
-                    let vlen = val.len();
-                    e.val[..vlen].copy_from_slice(val);
-                    e.val_len = vlen;
-                }
+            if let Some(slot) = find_entry(store, key).or_else(|| store.iter().position(|entry| !entry.valid)) {
+                let entry = &mut store[slot];
+                entry.valid = true;
+                entry.key[..key.len()].copy_from_slice(key);
+                entry.key_len = key.len();
+                entry.val[..val.len()].copy_from_slice(val);
+                entry.val_len = val.len();
             }
-            notify_subscribers(key);
+            notify_subscribers(subscriptions, key);
             reply.set_m_type(0x0001);
             Some(reply)
         }
         0x0002 => {
             // SUBSCRIBE
             let sub_ep = Endpoint::new(msg.get_u32(4));
-            let key_len = ((msg.data.len() - 8).min(MAX_KEY_LEN)) as usize;
-            unsafe {
-                for s in SUBS.iter_mut() {
-                    if !s.active {
-                        s.active = true;
-                        s.subscriber = sub_ep;
-                        s.key[..key_len].copy_from_slice(&msg.data[8..8 + key_len]);
-                        s.key_len = key_len;
-                        break;
-                    }
-                }
+            let key_len = (msg.data.len() - 8).min(MAX_KEY_LEN);
+            if let Some(subscription) = subscriptions.iter_mut().find(|subscription| !subscription.active) {
+                subscription.active = true;
+                subscription.subscriber = sub_ep;
+                subscription.key[..key_len].copy_from_slice(&msg.data[8..8 + key_len]);
+                subscription.key_len = key_len;
             }
             reply.set_m_type(0x0002);
             Some(reply)
@@ -157,19 +138,12 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             let key_len = msg.get_u32(0) as usize;
             let key_end = 4 + key_len.min(MAX_KEY_LEN);
             let key = &msg.data[4..key_end];
-            unsafe {
-                if let Some(slot) = find_or_alloc_entry(key) {
-                    let e = STORE[slot];
-                    if e.valid {
-                        reply.set_m_type(0x0003);
-                        reply.set_u32(0, e.val_len as u32);
-                        reply.write_bytes(4, &e.val[..e.val_len]);
-                        return Some(reply);
-                    }
-                }
-            }
             reply.set_m_type(0x0003);
-            reply.set_u32(0, 0);
+            if let Some(slot) = find_entry(store, key) {
+                let entry = &store[slot];
+                reply.set_u32(0, entry.val_len as u32);
+                reply.write_bytes(4, &entry.val[..entry.val_len]);
+            }
             Some(reply)
         }
         0x0004 => {
@@ -177,10 +151,8 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             let key_len = msg.get_u32(0) as usize;
             let key_end = 4 + key_len.min(MAX_KEY_LEN);
             let key = &msg.data[4..key_end];
-            unsafe {
-                if let Some(slot) = find_or_alloc_entry(key) {
-                    STORE[slot].valid = false;
-                }
+            if let Some(slot) = find_entry(store, key) {
+                store[slot].valid = false;
             }
             reply.set_m_type(0x0004);
             Some(reply)
@@ -192,7 +164,3 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
     }
 }
 
-// New modules for DS phase 1
-mod store;
-mod auth;
-mod subscribe;

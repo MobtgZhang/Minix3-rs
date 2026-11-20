@@ -2,7 +2,7 @@
 //!
 //! Defines the layout of IPC-related messages.
 
-use crate::constants::*;
+use common::sysv_ipc::*;
 
 // ============================================================================
 // Message Layouts

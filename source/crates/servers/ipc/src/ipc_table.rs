@@ -5,7 +5,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use crate::constants::*;
+use common::sysv_ipc::*;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]

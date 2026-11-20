@@ -17,13 +17,11 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     }
 }
 
-use common::{Endpoint, RawMessage};
+use common::RawMessage;
 use common::info;
 use servers_common::run_server;
 
-mod constants;
-
-use constants::*;
+use common::sysv_ipc::{IPC_ENDPOINT, IPC_SEMCTL, IPC_SEMGET, IPC_SEMOP};
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
