@@ -6,7 +6,7 @@
 use spin::Mutex;
 use common::info;
 
-use crate::port::{AhciPort, PortType};
+use crate::port::AhciPort;
 
 /// AHCI register offsets
 pub const AHCI_REG_CAP: usize = 0x00;      // Host Capabilities
@@ -327,6 +327,7 @@ const PCI_CONFIG_REVISION: u8 = 0x08;
 const PCI_CONFIG_BAR5: u8 = 0x24;
 
 /// Find and initialize AHCI controller via PCI
+#[cfg(target_arch = "x86_64")]
 pub fn find_and_init_ahci() {
     let mut controller = None;
     
@@ -370,7 +371,7 @@ pub fn find_and_init_ahci() {
                 }
                 
                 // Check if function exists
-                if (pci_read_config(pci_addr, pci_data, bus, dev, func, 0) == 0xFFFFFFFF) {
+                if pci_read_config(pci_addr, pci_data, bus, dev, func, 0) == 0xFFFFFFFF {
                     break;
                 }
             }
@@ -385,6 +386,7 @@ pub fn find_and_init_ahci() {
 }
 
 /// Read PCI configuration space
+#[cfg(target_arch = "x86_64")]
 fn pci_read_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
     unsafe {
         // Build address
@@ -415,6 +417,7 @@ fn pci_read_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, r
 }
 
 /// Write PCI configuration space
+#[cfg(target_arch = "x86_64")]
 fn pci_write_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, reg: u8, value: u32) {
     unsafe {
         // Build address

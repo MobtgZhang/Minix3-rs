@@ -2,7 +2,7 @@
 //!
 //! This module implements the SCSI device abstraction.
 
-use crate::scsi_cmd::{ScsiDeviceType, ScsiOpCode, ScsiReadCapacity10};
+use crate::scsi_cmd::ScsiDeviceType;
 use crate::ScsiTargetId;
 use common::error::Error;
 
@@ -38,8 +38,10 @@ impl ScsiDevice {
         let mut v = [0u8; 8];
         let mut p = [0u8; 16];
         
-        v.copy_from_slice(&vendor[..vendor.len().min(8)]);
-        p.copy_from_slice(&product[..product.len().min(16)]);
+        let vendor_len = vendor.len().min(v.len());
+        let product_len = product.len().min(p.len());
+        v[..vendor_len].copy_from_slice(&vendor[..vendor_len]);
+        p[..product_len].copy_from_slice(&product[..product_len]);
         
         Self {
             target,
@@ -73,6 +75,10 @@ impl ScsiDevice {
     /// Get product string
     pub fn product(&self) -> &[u8] {
         &self.product
+    }
+
+    pub fn revision(&self) -> &[u8] {
+        &self.revision
     }
     
     /// Get block size
@@ -132,13 +138,6 @@ impl ScsiDevice {
     
     /// Perform INQUIRY command
     pub fn inquiry(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        // Build INQUIRY command
-        let mut cmd = [0u8; 16];
-        cmd[0] = ScsiOpCode::Inquiry as u8;
-        cmd[1] = (self.target.lun & 0x1F) << 5;
-        cmd[3] = 0; // EVPD = 0
-        cmd[4] = buf.len() as u8;
-        
         // No allocator in drivers: copy vendor/product fields directly.
         let mut len = 0usize;
         for chunk in [&self.vendor, &[b' '][..], &self.product] {
@@ -156,11 +155,6 @@ impl ScsiDevice {
     
     /// Test if unit is ready
     pub fn test_ready(&mut self) -> Result<(), Error> {
-        // Build TEST UNIT READY command
-        let mut cmd = [0u8; 16];
-        cmd[0] = ScsiOpCode::TestUnitReady as u8;
-        
-        // In real implementation, would send command and check status
         if self.ready {
             Ok(())
         } else {
@@ -169,78 +163,17 @@ impl ScsiDevice {
     }
     
     /// Read sectors
-    pub fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        if !self.ready {
-            return Err(Error::NoDev);
-        }
-        
-        // Check if device type supports reading
-        match self.device_type {
-            ScsiDeviceType::DirectAccess |
-            ScsiDeviceType::Cdrom |
-            ScsiDeviceType::Optical => {
-                // Build READ (10) command
-                let mut scsi_cmd = [0u8; 16];
-                scsi_cmd[0] = ScsiOpCode::Read10 as u8;
-                scsi_cmd[1] = (self.target.lun & 0x1F) << 5;
-                
-                let lba_bytes = (lba as u32).to_be_bytes();
-                scsi_cmd[2..6].copy_from_slice(&lba_bytes);
-                
-                let sectors = (buf.len() / self.block_size as usize).min(u16::MAX as usize) as u16;
-                let len_bytes = sectors.to_be_bytes();
-                scsi_cmd[7..9].copy_from_slice(&len_bytes);
-                
-                // In real implementation, would send command to host
-                // and read data into buffer
-                let bytes_read = sectors as usize * self.block_size as usize;
-                Ok(bytes_read.min(buf.len()))
-            }
-            _ => Err(Error::NoSys),
-        }
+    pub fn read(&mut self, _lba: u64, _buf: &mut [u8]) -> Result<usize, Error> {
+        Err(Error::NoDev)
     }
-    
+
     /// Write sectors
-    pub fn write(&mut self, lba: u64, buf: &[u8]) -> Result<usize, Error> {
-        if !self.ready {
-            return Err(Error::NoDev);
-        }
-        
-        if self.write_protected {
-            return Err(Error::Perm);
-        }
-        
-        // Check if device type supports writing
-        match self.device_type {
-            ScsiDeviceType::DirectAccess |
-            ScsiDeviceType::WriteOnce |
-            ScsiDeviceType::Optical => {
-                // Build WRITE (10) command
-                let mut scsi_cmd = [0u8; 16];
-                scsi_cmd[0] = ScsiOpCode::Write10 as u8;
-                scsi_cmd[1] = (self.target.lun & 0x1F) << 5;
-                
-                let lba_bytes = (lba as u32).to_be_bytes();
-                scsi_cmd[2..6].copy_from_slice(&lba_bytes);
-                
-                let sectors = (buf.len() / self.block_size as usize).min(u16::MAX as usize) as u16;
-                let len_bytes = sectors.to_be_bytes();
-                scsi_cmd[7..9].copy_from_slice(&len_bytes);
-                
-                // In real implementation, would send command to host
-                let bytes_written = sectors as usize * self.block_size as usize;
-                Ok(bytes_written.min(buf.len()))
-            }
-            _ => Err(Error::NoSys),
-        }
+    pub fn write(&mut self, _lba: u64, _buf: &[u8]) -> Result<usize, Error> {
+        Err(Error::NoDev)
     }
-    
+
     /// Read capacity
     pub fn read_capacity(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        // Build READ CAPACITY (10) command
-        let mut cmd = [0u8; 16];
-        cmd[0] = ScsiOpCode::ReadCapacity10 as u8;
-        
         // Response format:
         // Bytes 0-3: Returned logical block address
         // Bytes 4-7: Block length in bytes
@@ -268,32 +201,11 @@ impl ScsiDevice {
             return Err(Error::NoDev);
         }
         
-        // Build SYNCHRONIZE CACHE command
-        let mut cmd = [0u8; 16];
-        cmd[0] = ScsiOpCode::StartStopUnit as u8; // Use START STOP for sync
-        cmd[1] = (self.target.lun & 0x1F) << 5;
-        cmd[2] = 0;
-        cmd[3] = 0;
-        cmd[4] = 0x02; // Immed bit + flush
-        
-        Ok(())
+        Err(Error::NoDev)
     }
-    
+
     /// Request sense data
-    pub fn request_sense(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        // Build REQUEST SENSE command
-        let mut cmd = [0u8; 16];
-        cmd[0] = ScsiOpCode::RequestSense as u8;
-        cmd[1] = (self.target.lun & 0x1F) << 5;
-        cmd[4] = buf.len() as u8;
-        
-        // Fill with sense data
-        if buf.len() >= 18 {
-            buf[0] = 0x70; // Current error
-            buf[2] = 0x00; // No sense
-            buf[7] = 10;  // Additional length
-        }
-        
-        Ok(buf.len().min(18))
+    pub fn request_sense(&mut self, _buf: &mut [u8]) -> Result<usize, Error> {
+        Err(Error::NoDev)
     }
 }

@@ -28,16 +28,11 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     }
 }
 
-mod usb_msc;
-mod scsi_translator;
-mod bulkonly;
-
 use common::error::Error;
 use common::{Endpoint, RawMessage};
 use common::info;
 use servers_common::run_server;
-use usb_msc::UsbMscDevice;
-use bulkonly::BulkOnlyTransport;
+use usb_storage::usb_msc::UsbMscDevice;
 
 /// USB Storage endpoint
 pub const USB_STORAGE_ENDPOINT: Endpoint = Endpoint::new(0x62);
@@ -72,18 +67,6 @@ impl UsbStorState {
         }
     }
     
-    /// Add a device
-    fn add_device(&mut self, device: UsbMscDevice) -> Option<usize> {
-        for i in 0..MAX_USB_STOR_DEVICES {
-            if self.devices[i].is_none() {
-                self.devices[i] = Some(device);
-                self.device_count += 1;
-                return Some(i);
-            }
-        }
-        None
-    }
-    
     /// Remove a device
     fn remove_device(&mut self, idx: usize) -> bool {
         if idx >= MAX_USB_STOR_DEVICES {
@@ -98,66 +81,35 @@ impl UsbStorState {
     }
 }
 
-static mut USB_STOR_STATE: UsbStorState = UsbStorState::new();
-
 /// Initialize USB Storage driver
-fn usb_stor_init() {
+fn usb_stor_init(state: &mut UsbStorState) {
     info!("usb_storage: USB Mass Storage driver initializing");
     
-    unsafe {
-        USB_STOR_STATE = UsbStorState::new();
-        
-        // Scan for USB storage devices
-        let count = scan_devices();
-        info!("usb_storage: found {} devices", count);
-        
-        USB_STOR_STATE.initialized = count > 0;
-    }
+    *state = UsbStorState::new();
+
+    // Scan for USB storage devices
+    let count = scan_devices();
+    info!("usb_storage: found {} devices", count);
+
+    state.initialized = count > 0;
 }
 
-/// Scan for USB storage devices
+/// USB storage enumeration is not implemented yet.
 fn scan_devices() -> usize {
-    let mut count = 0;
-    
-    unsafe {
-        // In real implementation, would scan USB bus for mass storage devices
-        // USB Mass Storage devices have:
-        // - Class code 0x08 (Mass Storage)
-        // - Subclass codes: 0x00-0x06
-        // - Protocol codes: 0x00 (CBI), 0x01 (BOT), 0x50 (BBB)
-        
-        // For now, we just return 0 as we don't have actual USB hardware
-        // In real implementation:
-        // for each USB device:
-        //   if device.class == 0x08:
-        //     init_device(device)
-    }
-    
-    count
-}
-
-/// Add a new device
-fn add_device(device: UsbMscDevice) -> Option<usize> {
-    unsafe {
-        let idx = USB_STOR_STATE.add_device(device);
-        if idx.is_some() {
-            info!("usb_storage: device added at index {}", idx.unwrap());
-        }
-        idx
-    }
+    0
 }
 
 /// Message handler
-fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
+fn handle(state: &mut UsbStorState, msg: &mut RawMessage) -> Option<RawMessage> {
     let mut reply = RawMessage::zeroed();
     let call = msg.m_type();
     
     match call {
         USB_STOR_OP_INIT => {
-            usb_stor_init();
+            usb_stor_init(state);
             reply.set_m_type(USB_STOR_OP_INIT);
-            reply.set_u32(4, if unsafe { USB_STOR_STATE.initialized } { 1 } else { 0 });
-            reply.set_u32(8, unsafe { USB_STOR_STATE.device_count as u32 });
+            reply.set_u32(4, if state.initialized { 1 } else { 0 });
+            reply.set_u32(8, state.device_count as u32);
         }
         
         USB_STOR_OP_READ => {
@@ -172,25 +124,23 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                 return Some(reply);
             }
             
-            unsafe {
-                if let Some(ref mut device) = USB_STOR_STATE.devices[device_idx] {
-                    let buf = core::slice::from_raw_parts_mut(buf_ptr as *mut u8, count);
-                    match device.read(lba, buf) {
-                        Ok(n) => {
-                            reply.set_m_type(USB_STOR_OP_READ);
-                            reply.set_u32(4, n as u32);
-                        }
-                        Err(e) => {
-                            reply.set_m_type(USB_STOR_OP_READ);
-                            reply.set_u32(4, 0xFFFFFFFF);
-                            reply.set_u32(8, e as u32);
-                        }
+            if let Some(ref mut device) = state.devices[device_idx] {
+                let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, count) };
+                match device.read(lba, buf) {
+                    Ok(n) => {
+                        reply.set_m_type(USB_STOR_OP_READ);
+                        reply.set_u32(4, n as u32);
                     }
-                } else {
-                    reply.set_m_type(USB_STOR_OP_READ);
-                    reply.set_u32(4, 0xFFFFFFFF);
-                    reply.set_u32(8, Error::NoEnt.errno() as u32);
+                    Err(e) => {
+                        reply.set_m_type(USB_STOR_OP_READ);
+                        reply.set_u32(4, 0xFFFFFFFF);
+                        reply.set_u32(8, e as u32);
+                    }
                 }
+            } else {
+                reply.set_m_type(USB_STOR_OP_READ);
+                reply.set_u32(4, 0xFFFFFFFF);
+                reply.set_u32(8, Error::NoEnt.errno() as u32);
             }
         }
         
@@ -206,25 +156,23 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                 return Some(reply);
             }
             
-            unsafe {
-                if let Some(ref mut device) = USB_STOR_STATE.devices[device_idx] {
-                    let buf = core::slice::from_raw_parts(buf_ptr as *const u8, count);
-                    match device.write(lba, buf) {
-                        Ok(n) => {
-                            reply.set_m_type(USB_STOR_OP_WRITE);
-                            reply.set_u32(4, n as u32);
-                        }
-                        Err(e) => {
-                            reply.set_m_type(USB_STOR_OP_WRITE);
-                            reply.set_u32(4, 0xFFFFFFFF);
-                            reply.set_u32(8, e as u32);
-                        }
+            if let Some(ref mut device) = state.devices[device_idx] {
+                let buf = unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, count) };
+                match device.write(lba, buf) {
+                    Ok(n) => {
+                        reply.set_m_type(USB_STOR_OP_WRITE);
+                        reply.set_u32(4, n as u32);
                     }
-                } else {
-                    reply.set_m_type(USB_STOR_OP_WRITE);
-                    reply.set_u32(4, 0xFFFFFFFF);
-                    reply.set_u32(8, Error::NoEnt.errno() as u32);
+                    Err(e) => {
+                        reply.set_m_type(USB_STOR_OP_WRITE);
+                        reply.set_u32(4, 0xFFFFFFFF);
+                        reply.set_u32(8, e as u32);
+                    }
                 }
+            } else {
+                reply.set_m_type(USB_STOR_OP_WRITE);
+                reply.set_u32(4, 0xFFFFFFFF);
+                reply.set_u32(8, Error::NoEnt.errno() as u32);
             }
         }
         
@@ -237,22 +185,20 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                 return Some(reply);
             }
             
-            unsafe {
-                if let Some(ref mut device) = USB_STOR_STATE.devices[device_idx] {
-                    match device.sync() {
-                        Ok(_) => {
-                            reply.set_m_type(USB_STOR_OP_SYNC);
-                            reply.set_u32(4, 0);
-                        }
-                        Err(e) => {
-                            reply.set_m_type(USB_STOR_OP_SYNC);
-                            reply.set_u32(4, e as u32);
-                        }
+            if let Some(ref mut device) = state.devices[device_idx] {
+                match device.sync() {
+                    Ok(_) => {
+                        reply.set_m_type(USB_STOR_OP_SYNC);
+                        reply.set_u32(4, 0);
                     }
-                } else {
-                    reply.set_m_type(USB_STOR_OP_SYNC);
-                    reply.set_u32(4, Error::NoEnt.errno() as u32);
+                    Err(e) => {
+                        reply.set_m_type(USB_STOR_OP_SYNC);
+                        reply.set_u32(4, e as u32);
+                    }
                 }
+            } else {
+                reply.set_m_type(USB_STOR_OP_SYNC);
+                reply.set_u32(4, Error::NoEnt.errno() as u32);
             }
         }
         
@@ -265,17 +211,15 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                 return Some(reply);
             }
             
-            unsafe {
-                if let Some(ref device) = USB_STOR_STATE.devices[device_idx] {
-                    reply.set_m_type(USB_STOR_OP_GET_INFO);
-                    reply.set_u64(8, device.block_count());
-                    reply.set_u32(16, device.block_size());
-                    reply.set_u64(24, device.capacity());
-                    reply.set_u32(32, device.removable() as u32);
-                } else {
-                    reply.set_m_type(USB_STOR_OP_GET_INFO);
-                    reply.set_u32(4, 0xFFFFFFFF);
-                }
+            if let Some(ref device) = state.devices[device_idx] {
+                reply.set_m_type(USB_STOR_OP_GET_INFO);
+                reply.set_u64(8, device.block_count());
+                reply.set_u32(16, device.block_size());
+                reply.set_u64(24, device.capacity());
+                reply.set_u32(32, device.removable() as u32);
+            } else {
+                reply.set_m_type(USB_STOR_OP_GET_INFO);
+                reply.set_u32(4, 0xFFFFFFFF);
             }
         }
         
@@ -288,23 +232,21 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                 return Some(reply);
             }
             
-            unsafe {
-                if let Some(ref mut device) = USB_STOR_STATE.devices[device_idx] {
-                    match device.eject() {
-                        Ok(_) => {
-                            USB_STOR_STATE.remove_device(device_idx);
-                            reply.set_m_type(USB_STOR_OP_EJECT);
-                            reply.set_u32(4, 0);
-                        }
-                        Err(e) => {
-                            reply.set_m_type(USB_STOR_OP_EJECT);
-                            reply.set_u32(4, e as u32);
-                        }
+            if let Some(ref mut device) = state.devices[device_idx] {
+                match device.eject() {
+                    Ok(_) => {
+                        state.remove_device(device_idx);
+                        reply.set_m_type(USB_STOR_OP_EJECT);
+                        reply.set_u32(4, 0);
                     }
-                } else {
-                    reply.set_m_type(USB_STOR_OP_EJECT);
-                    reply.set_u32(4, Error::NoEnt.errno() as u32);
+                    Err(e) => {
+                        reply.set_m_type(USB_STOR_OP_EJECT);
+                        reply.set_u32(4, e as u32);
+                    }
                 }
+            } else {
+                reply.set_m_type(USB_STOR_OP_EJECT);
+                reply.set_u32(4, Error::NoEnt.errno() as u32);
             }
         }
         
@@ -319,6 +261,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     info!("usb_storage: USB Mass Storage driver starting (endpoint {:?})", USB_STORAGE_ENDPOINT);
-    usb_stor_init();
-    run_server(handle)
+    let mut state = UsbStorState::new();
+    usb_stor_init(&mut state);
+    run_server(|msg| handle(&mut state, msg))
 }

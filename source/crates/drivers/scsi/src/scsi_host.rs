@@ -80,8 +80,7 @@ impl ScsiHost {
     
     /// Execute a SCSI command
     pub fn execute(&mut self, _target: ScsiTargetId, _cmd: &[u8],
-                   _data_ptr: usize, _data_len: usize, 
-                   _direction: u8) -> Result<usize, Error> {
+                   _response: &mut [u8]) -> Result<usize, Error> {
         // In real implementation:
         // 1. Build DMA descriptors
         // 2. Set up command structure

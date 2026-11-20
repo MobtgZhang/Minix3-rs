@@ -3,8 +3,6 @@
 //! This module implements the command structures needed for AHCI,
 //! including the Command List and Command Tables.
 
-use crate::fis::FisRegH2D;
-use crate::hba::HbaPrd;
 
 /// Maximum number of command slots (from AHCI spec)
 pub const MAX_CMD_SLOTS: usize = 32;

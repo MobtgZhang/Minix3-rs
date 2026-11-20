@@ -7,7 +7,6 @@
 use core::cell::Cell;
 
 use common::info;
-use crate::fis::{FisRegH2D, FisType};
 
 /// Port registers offsets
 const PORT_REG_CMD_LIST: usize = 0x00;     // Command List Base Address
@@ -126,14 +125,14 @@ impl CommandHeader {
 
     /// Initialize for ATA read
     pub fn init_read(&mut self, prd_count: u16) {
-        self.flags = (5 << 0) | (prd_count << 16); // CFL=5, PRDTL=prd_count
+        self.flags = 5;
         self.prdtl = prd_count;
         self.prdbc = 0;
     }
 
     /// Initialize for ATA write
     pub fn init_write(&mut self, prd_count: u16) {
-        self.flags = (5 << 0) | (1 << 6) | (prd_count << 16); // CFL=5, W=1, PRDTL=prd_count
+        self.flags = 5 | (1 << 6);
         self.prdtl = prd_count;
         self.prdbc = 0;
     }
@@ -657,26 +656,6 @@ impl AhciPort {
         for i in 16..64 {
             fis[i] = 0;
         }
-    }
-
-    /// Send ATA IDENTIFY command
-    pub fn identify(&self, identity: &mut [u16]) -> bool {
-        if self.port_type != PortType::SATA {
-            return false;
-        }
-
-        // Wait for device to be ready
-        let mut timeout = 1000;
-        while timeout > 0 && self.is_busy() {
-            timeout -= 1;
-        }
-
-        if self.has_error() {
-            return false;
-        }
-
-        info!("ahci port: identify command issued (stub)");
-        true
     }
 
     /// Read sectors using DMA

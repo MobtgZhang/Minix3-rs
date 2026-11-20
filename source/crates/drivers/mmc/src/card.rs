@@ -3,8 +3,8 @@
 //! This module implements the MMC/SD card abstraction.
 
 use crate::CardType;
-use crate::host::MmcHost;
-use crate::mmc_cmd::{Cid, Csd, Ocr, R1Status, SdCmd, MmcCmd};
+use crate::host::MmcTransport;
+use crate::mmc_cmd::{Cid, Csd, Ocr, SdCmd, MmcCmd};
 use common::error::Error;
 
 /// MMC card state
@@ -47,7 +47,7 @@ impl MmcCard {
     }
     
     /// Initialize the card
-    pub fn init(host: &mut MmcHost) -> Option<Self> {
+    pub fn init(host: &mut impl MmcTransport) -> Option<Self> {
         let mut card = Self::new();
         
         // Send GO_IDLE_STATE
@@ -73,7 +73,7 @@ impl MmcCard {
     }
     
     /// Initialize SD card
-    fn init_sd(&mut self, host: &mut MmcHost) -> Option<CardType> {
+    fn init_sd(&mut self, host: &mut impl MmcTransport) -> Option<CardType> {
         // Send SEND_IF_COND (CMD8) to check SD version support
         let arg = 0x000001AA; // VHS=2.7-3.6V, check pattern=0xAA
         if host.send_command(SdCmd::SendIfCond as u32, arg, 0).is_ok() {
@@ -130,7 +130,7 @@ impl MmcCard {
     }
     
     /// Initialize MMC card
-    fn init_mmc(&mut self, host: &mut MmcHost) -> Option<CardType> {
+    fn init_mmc(&mut self, host: &mut impl MmcTransport) -> Option<CardType> {
         // Send GO_IDLE_STATE
         host.send_command(MmcCmd::GoIdle as u32, 0, 0).ok()?;
         
@@ -202,7 +202,7 @@ impl MmcCard {
     }
     
     /// Read blocks
-    pub fn read(&mut self, host: &mut MmcHost, lba: u64, buf: &mut [u8]) -> Result<usize, Error> {
+    pub fn read(&mut self, host: &mut impl MmcTransport, lba: u64, buf: &mut [u8]) -> Result<usize, Error> {
         if !self.initialized {
             return Err(Error::NoDev);
         }
@@ -222,13 +222,11 @@ impl MmcCard {
         
         host.send_command(cmd, arg as u32, 0)?;
         
-        // In real implementation, would receive data via host
-        let bytes_read = blocks as usize * self.block_size as usize;
-        Ok(bytes_read.min(buf.len()))
+        host.read_data(buf)
     }
     
     /// Write blocks
-    pub fn write(&mut self, host: &mut MmcHost, lba: u64, buf: &[u8]) -> Result<usize, Error> {
+    pub fn write(&mut self, host: &mut impl MmcTransport, lba: u64, buf: &[u8]) -> Result<usize, Error> {
         if !self.initialized {
             return Err(Error::NoDev);
         }
@@ -248,12 +246,11 @@ impl MmcCard {
         
         host.send_command(cmd, arg as u32, 0)?;
         
-        let bytes_written = blocks as usize * self.block_size as usize;
-        Ok(bytes_written.min(buf.len()))
+        host.write_data(buf)
     }
     
     /// Erase blocks
-    pub fn erase(&mut self, host: &mut MmcHost, start: u64, end: u64) -> Result<(), Error> {
+    pub fn erase(&mut self, host: &mut impl MmcTransport, start: u64, end: u64) -> Result<(), Error> {
         if !self.initialized {
             return Err(Error::NoDev);
         }
@@ -280,7 +277,7 @@ impl MmcCard {
     }
     
     /// Set bus width
-    pub fn set_bus_width(&mut self, host: &mut MmcHost, width: u8) -> Result<(), Error> {
+    pub fn set_bus_width(&mut self, host: &mut impl MmcTransport, width: u8) -> Result<(), Error> {
         if !self.initialized {
             return Err(Error::NoDev);
         }

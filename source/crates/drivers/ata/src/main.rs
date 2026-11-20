@@ -13,21 +13,13 @@
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { unsafe {
-core::arch::asm!("hlt", options(nomem, nostack, preserves_flags))
-    }; }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { unsafe {
-core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
-    }; }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { unsafe {
-core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
-    }; }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { unsafe {
-core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags))
-    }; }
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -409,7 +401,9 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             let sectors = ((actual_len + 511) / 512).min(256) as u64;
 
             let buf_addr = buf_ptr as *mut u8;
-            let disk_addr = unsafe { DISK_BUFFER.as_mut_ptr().add((start_sector * 512) as usize) };
+            let disk_addr = unsafe {
+                (&raw mut DISK_BUFFER).cast::<u8>().add((start_sector * 512) as usize)
+            };
 
             let success = if op == 0 {
                 // Read: copy from disk buffer to user buffer

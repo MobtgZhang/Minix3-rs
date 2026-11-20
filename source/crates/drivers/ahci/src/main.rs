@@ -54,8 +54,7 @@ use common::error::Error;
 use common::{Endpoint, RawMessage};
 use common::info;
 use servers_common::run_server;
-use hba::{AhciController, AHCI_CONTROLLER};
-use port::{AhciPort, PortType};
+use hba::AHCI_CONTROLLER;
 
 /// AHCI Driver endpoint
 pub const AHCI_ENDPOINT: Endpoint = Endpoint::new(0x36);
@@ -152,12 +151,6 @@ fn ahci_init() {
                             // Configure port
                             if port.configure() {
                                 info!("ahci: port {} configured", i);
-                                
-                                // Read device identity
-                                let mut identity = [0u16; 256];
-                                if port.identify(&mut identity) {
-                                    parse_identity(i, &identity);
-                                }
                             }
                         }
                     }
@@ -172,9 +165,6 @@ fn ahci_init() {
 /// Parse ATA IDENTIFY device data
 fn parse_identity(port_idx: usize, identity: &[u16; 256]) {
     unsafe {
-        // Word 0: General configuration
-        let config = identity[0];
-        
         // Word 1-20: Model name (word-swapped ASCII)
         for i in 0..20 {
             let w = identity[27 + i];
@@ -246,22 +236,15 @@ fn ahci_read(port_idx: usize, lba: u64, count: u32, buffer: usize) -> Result<u32
     while remaining > 0 {
         let sectors_to_read = ((remaining / sector_size) as u32).min(128); // Max 128 sectors per command
         
-        unsafe {
-            if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
-                if let Some(port) = controller.port(port_idx) {
-                    let result = port.read_sectors(current_lba, sectors_to_read, buf_ptr);
-                    if result < 0 {
-                        return Err(Error::Io);
-                    }
-                    remaining -= result as usize;
-                    current_lba += sectors_to_read as u64;
-                } else {
-                    return Err(Error::NoEnt);
-                }
-            } else {
-                return Err(Error::NoEnt);
-            }
+        let mut controller = AHCI_CONTROLLER.lock();
+        let port = controller.as_mut().and_then(|controller| controller.port(port_idx))
+            .ok_or(Error::NoEnt)?;
+        let result = port.read_sectors(current_lba, sectors_to_read, buf_ptr);
+        if result < 0 {
+            return Err(Error::Io);
         }
+        remaining -= result as usize;
+        current_lba += sectors_to_read as u64;
     }
     
     Ok(total_bytes as u32)
@@ -287,22 +270,15 @@ fn ahci_write(port_idx: usize, lba: u64, count: u32, buffer: usize) -> Result<u3
     while remaining > 0 {
         let sectors_to_write = ((remaining / sector_size) as u32).min(128);
         
-        unsafe {
-            if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
-                if let Some(port) = controller.port(port_idx) {
-                    let result = port.write_sectors(current_lba, sectors_to_write, buf_ptr);
-                    if result < 0 {
-                        return Err(Error::Io);
-                    }
-                    remaining -= result as usize;
-                    current_lba += sectors_to_write as u64;
-                } else {
-                    return Err(Error::NoEnt);
-                }
-            } else {
-                return Err(Error::NoEnt);
-            }
+        let mut controller = AHCI_CONTROLLER.lock();
+        let port = controller.as_mut().and_then(|controller| controller.port(port_idx))
+            .ok_or(Error::NoEnt)?;
+        let result = port.write_sectors(current_lba, sectors_to_write, buf_ptr);
+        if result < 0 {
+            return Err(Error::Io);
         }
+        remaining -= result as usize;
+        current_lba += sectors_to_write as u64;
     }
     
     Ok(total_bytes as u32)
@@ -364,35 +340,16 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         
         AHCI_IDENTIFY => {
             let port_idx = msg.get_u32(4) as usize;
-            let buffer = msg.get_u32(8) as usize;
-            
-            if port_idx >= MAX_PORTS || !unsafe { DEVICES[port_idx].present } {
-                reply.set_m_type(AHCI_IDENTIFY);
-                reply.set_u32(4, 0xFFFFFFFF);
-                return Some(reply);
-            }
-            
-            unsafe {
-                if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
-                    if let Some(port) = controller.port(port_idx) {
-                        let identity_buf = buffer as *mut u16;
-                        let identity = core::slice::from_raw_parts_mut(identity_buf, 256);
-                        if port.identify(identity) {
-                            reply.set_m_type(AHCI_IDENTIFY);
-                            reply.set_u32(4, 0);
-                        } else {
-                            reply.set_m_type(AHCI_IDENTIFY);
-                            reply.set_u32(4, 0xFFFFFFFF);
-                        }
-                    } else {
-                        reply.set_m_type(AHCI_IDENTIFY);
-                        reply.set_u32(4, 0xFFFFFFFF);
-                    }
-                } else {
-                    reply.set_m_type(AHCI_IDENTIFY);
-                    reply.set_u32(4, 0xFFFFFFFF);
-                }
-            }
+            let error = if port_idx >= MAX_PORTS {
+                Error::Inval
+            } else if !unsafe { DEVICES[port_idx].present } {
+                Error::NoDev
+            } else {
+                Error::NoSys
+            };
+            reply.set_m_type(AHCI_IDENTIFY);
+            reply.set_u32(4, u32::MAX);
+            reply.set_u32(8, error.errno() as u32);
         }
         
         AHCI_FLUSH => {
@@ -404,25 +361,11 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                 return Some(reply);
             }
             
-            unsafe {
-                if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
-                    if let Some(port) = controller.port(port_idx) {
-                        if port.flush_cache() {
-                            reply.set_m_type(AHCI_FLUSH);
-                            reply.set_u32(4, 0);
-                        } else {
-                            reply.set_m_type(AHCI_FLUSH);
-                            reply.set_u32(4, 0xFFFFFFFF);
-                        }
-                    } else {
-                        reply.set_m_type(AHCI_FLUSH);
-                        reply.set_u32(4, 0xFFFFFFFF);
-                    }
-                } else {
-                    reply.set_m_type(AHCI_FLUSH);
-                    reply.set_u32(4, 0xFFFFFFFF);
-                }
-            }
+            let flushed = AHCI_CONTROLLER.lock().as_mut()
+                .and_then(|controller| controller.port(port_idx))
+                .is_some_and(|port| port.flush_cache());
+            reply.set_m_type(AHCI_FLUSH);
+            reply.set_u32(4, if flushed { 0 } else { u32::MAX });
         }
         
         AHCI_GET_INFO => {
@@ -446,20 +389,9 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         }
         
         AHCI_RESET => {
-            unsafe {
-                if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
-                    if controller.reset() {
-                        reply.set_m_type(AHCI_RESET);
-                        reply.set_u32(4, 0);
-                    } else {
-                        reply.set_m_type(AHCI_RESET);
-                        reply.set_u32(4, 0xFFFFFFFF);
-                    }
-                } else {
-                    reply.set_m_type(AHCI_RESET);
-                    reply.set_u32(4, 0xFFFFFFFF);
-                }
-            }
+            let reset = AHCI_CONTROLLER.lock().as_mut().is_some_and(|controller| controller.reset());
+            reply.set_m_type(AHCI_RESET);
+            reply.set_u32(4, if reset { 0 } else { u32::MAX });
         }
         
         AHCI_PORT_INIT => {
@@ -471,25 +403,11 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                 return Some(reply);
             }
             
-            unsafe {
-                if let Some(controller) = AHCI_CONTROLLER.lock().as_mut() {
-                    if let Some(port) = controller.port(port_idx) {
-                        if port.configure() {
-                            reply.set_m_type(AHCI_PORT_INIT);
-                            reply.set_u32(4, 0);
-                        } else {
-                            reply.set_m_type(AHCI_PORT_INIT);
-                            reply.set_u32(4, 0xFFFFFFFF);
-                        }
-                    } else {
-                        reply.set_m_type(AHCI_PORT_INIT);
-                        reply.set_u32(4, 0xFFFFFFFF);
-                    }
-                } else {
-                    reply.set_m_type(AHCI_PORT_INIT);
-                    reply.set_u32(4, 0xFFFFFFFF);
-                }
-            }
+            let configured = AHCI_CONTROLLER.lock().as_mut()
+                .and_then(|controller| controller.port(port_idx))
+                .is_some_and(|port| port.configure());
+            reply.set_m_type(AHCI_PORT_INIT);
+            reply.set_u32(4, if configured { 0 } else { u32::MAX });
         }
         
         _ => {

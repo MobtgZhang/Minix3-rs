@@ -3,143 +3,86 @@
 //! This module implements the USB Mass Storage Class Bulk-Only Transport
 //! protocol, which is the most common protocol for USB flash drives.
 
-use crate::scsi_translator::{BotCbw, BotCsw, BotCswStatus};
+use crate::scsi_translator::{BotCbw, BotCsw};
 use common::error::Error;
 
-/// BOT state
+pub trait BulkIo {
+    fn bulk_out(&mut self, endpoint: u8, bytes: &[u8]) -> Result<usize, Error>;
+    fn bulk_in(&mut self, endpoint: u8, bytes: &mut [u8]) -> Result<usize, Error>;
+}
+
 #[derive(Debug)]
 pub struct BulkOnlyTransport {
-    /// Bulk IN endpoint address
     bulk_in: u8,
-    /// Bulk OUT endpoint address
     bulk_out: u8,
-    /// Current tag for CBW/CSW matching
-    current_tag: u32,
-    /// Maximum sector size
-    max_sector_size: usize,
+    tag: u32,
 }
 
 impl BulkOnlyTransport {
-    /// Create a new BOT transport
     pub fn new(bulk_in: u8, bulk_out: u8) -> Self {
         Self {
             bulk_in,
             bulk_out,
-            current_tag: 0,
-            max_sector_size: 512,
+            tag: 0,
         }
     }
-    
-    /// Set maximum sector size
-    pub fn set_max_sector_size(&mut self, size: usize) {
-        self.max_sector_size = size;
-    }
-    
-    /// Get next tag
-    fn next_tag(&mut self) -> u32 {
-        self.current_tag += 1;
-        self.current_tag
-    }
-    
-    /// Reset recovery
-    pub fn reset_recovery(&mut self) {
-        // In real implementation:
-        // 1. Send Bulk-Only Mass Storage Reset
-        // 2. Clear HALT on bulk endpoints
-        // 3. Reset tag counter
-        self.current_tag = 0;
-    }
-    
-    /// Clear stall (error recovery)
-    pub fn clear_stall(&mut self, ep: u8) -> Result<(), Error> {
-        // In real implementation:
-        // 1. Send CLEAR_FEATURE (ENDPOINT_HALT) request
-        // 2. Reset data toggle
-        
-        if ep == self.bulk_in || ep == self.bulk_out {
-            Ok(())
-        } else {
-            Err(Error::Io)
-        }
-    }
-    
-    /// Send a BOT command and receive response
-    pub fn command(&mut self, cbw: &mut BotCbw, 
-                   data_buf: Option<&mut [u8]>) -> Result<BotCsw, Error> {
-        // Send CBW
-        self.send_cbw(cbw)?;
-        
-        // If there's data, send or receive it
-        if let Some(buf) = data_buf {
-            if cbw.flags & 0x80 != 0 {
-                // Device to host - receive data
-                self.recv_data(buf)?;
-            } else {
-                // Host to device - send data
-                self.send_data(buf)?;
-            }
-        }
-        
-        // Receive CSW
-        self.recv_csw()
-    }
-    
-    /// Send CBW (Command Block Wrapper)
-    fn send_cbw(&mut self, cbw: &BotCbw) -> Result<(), Error> {
-        // In real implementation:
-        // 1. Ensure bulk OUT endpoint is not stalled
-        // 2. Send 31-byte CBW via bulk OUT transfer
-        
-        // For now, just return success
-        Ok(())
-    }
-    
-    /// Receive CSW (Command Status Wrapper)
-    fn recv_csw(&mut self) -> Result<BotCsw, Error> {
-        let mut csw = BotCsw::new();
-        
-        // In real implementation:
-        // 1. Receive 13-byte CSW via bulk IN transfer
-        // 2. Validate signature
-        // 3. Validate tag matches CBW
-        
-        // For now, just return default CSW
-        Ok(csw)
-    }
-    
-    /// Send data to device
-    fn send_data(&mut self, buf: &[u8]) -> Result<(), Error> {
-        // In real implementation:
-        // 1. Send data via bulk OUT transfer
-        // 2. Handle short transfers
-        
-        let _ = buf;
-        Ok(())
-    }
-    
-    /// Receive data from device
-    fn recv_data(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        // In real implementation:
-        // 1. Receive data via bulk IN transfer
-        // 2. Return bytes received
-        
-        Ok(0)
-    }
-    
-    /// Get bulk IN endpoint
-    pub fn bulk_in(&self) -> u8 {
-        self.bulk_in
-    }
-    
-    /// Get bulk OUT endpoint
-    pub fn bulk_out(&self) -> u8 {
-        self.bulk_out
-    }
-}
 
-impl Default for BulkOnlyTransport {
-    fn default() -> Self {
-        Self::new(0x81, 0x02)
+    pub fn command(
+        &mut self,
+        io: &mut impl BulkIo,
+        cbw: &mut BotCbw,
+        data: &mut [u8],
+    ) -> Result<BotCsw, Error> {
+        if !cbw.check_signature()
+            || cbw.lun > 15
+            || !(1..=16).contains(&cbw.cbwcb_len)
+            || !matches!(cbw.flags, 0 | 0x80)
+            || data.len() != cbw.data_len as usize
+        {
+            return Err(Error::Inval);
+        }
+        self.tag = self.tag.wrapping_add(1);
+        cbw.tag = self.tag;
+        let mut packet = [0u8; 31];
+        packet[..4].copy_from_slice(&cbw.signature);
+        packet[4..8].copy_from_slice(&cbw.tag.to_le_bytes());
+        packet[8..12].copy_from_slice(&cbw.data_len.to_le_bytes());
+        packet[12] = cbw.flags;
+        packet[13] = cbw.lun;
+        packet[14] = cbw.cbwcb_len;
+        let command_end = 15 + usize::from(cbw.cbwcb_len);
+        packet[15..command_end].copy_from_slice(&cbw.cbwcb[..usize::from(cbw.cbwcb_len)]);
+        if io.bulk_out(self.bulk_out, &packet)? != packet.len() {
+            return Err(Error::Io);
+        }
+
+        let transferred = if data.is_empty() {
+            0
+        } else if cbw.flags == 0x80 {
+            io.bulk_in(self.bulk_in, data)?
+        } else {
+            io.bulk_out(self.bulk_out, data)?
+        };
+        let mut status = [0u8; 13];
+        if io.bulk_in(self.bulk_in, &mut status)? != status.len() {
+            return Err(Error::Io);
+        }
+        let csw = BotCsw {
+            signature: [status[0], status[1], status[2], status[3]],
+            tag: u32::from_le_bytes([status[4], status[5], status[6], status[7]]),
+            data_residue: u32::from_le_bytes([status[8], status[9], status[10], status[11]]),
+            status: status[12],
+        };
+        if !csw.check_signature()
+            || csw.tag != cbw.tag
+            || csw.data_residue > cbw.data_len
+            || csw.status > 2
+            || transferred > data.len()
+            || (cbw.flags == 0x80 && transferred < (cbw.data_len - csw.data_residue) as usize)
+        {
+            return Err(Error::Io);
+        }
+        Ok(csw)
     }
 }
 

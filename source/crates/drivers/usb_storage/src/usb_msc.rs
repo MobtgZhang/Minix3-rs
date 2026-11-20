@@ -47,18 +47,9 @@ impl UsbMscDevice {
     
     /// Initialize the device
     pub fn init(&mut self) -> Result<(), Error> {
-        // In real implementation:
-        // 1. Set address
-        // 2. Configure interface
-        // 3. Get max LUN
-        // 4. Send BOT Reset
-        // 5. Get inquiry data
-        // 6. Read capacity
-        
-        self.ready = true;
-        Ok(())
+        Err(Error::NoDev)
     }
-    
+
     /// Set bulk endpoints
     pub fn set_endpoints(&mut self, bulk_in: u8, bulk_out: u8) {
         self.bulk_in = bulk_in;
@@ -90,6 +81,18 @@ impl UsbMscDevice {
         self.write_protected = protected;
     }
     
+    pub fn interface_address(&self) -> (u8, u8) {
+        (self.address, self.interface)
+    }
+
+    pub fn bulk_endpoints(&self) -> (u8, u8) {
+        (self.bulk_in, self.bulk_out)
+    }
+
+    pub fn max_lun(&self) -> u8 {
+        self.max_lun
+    }
+
     /// Get block size
     pub fn block_size(&self) -> u32 {
         self.block_size
@@ -115,62 +118,20 @@ impl UsbMscDevice {
         self.ready
     }
     
-    /// Read blocks
-    pub fn read(&mut self, _lba: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        if !self.ready {
-            return Err(Error::NoDev);
-        }
-        
-        // In real implementation:
-        // 1. Build CBW (Command Block Wrapper)
-        // 2. Send CBW via bulk OUT
-        // 3. Receive data via bulk IN
-        // 4. Receive CSW (Command Status Wrapper)
-        // 5. Return data length
-        
-        let bytes = buf.len().min(self.block_size as usize);
-        Ok(bytes)
+    pub fn read(&mut self, _lba: u64, _buf: &mut [u8]) -> Result<usize, Error> {
+        Err(Error::NoDev)
     }
-    
-    /// Write blocks
-    pub fn write(&mut self, _lba: u64, buf: &[u8]) -> Result<usize, Error> {
-        if !self.ready {
-            return Err(Error::NoDev);
-        }
-        
-        if self.write_protected {
-            return Err(Error::Perm);
-        }
-        
-        // In real implementation:
-        // 1. Build CBW
-        // 2. Send CBW via bulk OUT
-        // 3. Send data via bulk OUT
-        // 4. Receive CSW
-        
-        let bytes = buf.len().min(self.block_size as usize);
-        Ok(bytes)
+
+    pub fn write(&mut self, _lba: u64, _buf: &[u8]) -> Result<usize, Error> {
+        Err(Error::NoDev)
     }
-    
-    /// Synchronize cache (flush)
+
     pub fn sync(&mut self) -> Result<(), Error> {
-        if !self.ready {
-            return Err(Error::NoDev);
-        }
-        
-        // Send SYNCHRONIZE CACHE SCSI command via BOT
-        Ok(())
+        Err(Error::NoDev)
     }
-    
-    /// Eject the device
+
     pub fn eject(&mut self) -> Result<(), Error> {
-        if !self.ready {
-            return Err(Error::NoDev);
-        }
-        
-        // Send START/STOP UNIT command with LoEj=1, Start=0
-        self.ready = false;
-        Ok(())
+        Err(Error::NoDev)
     }
 }
 

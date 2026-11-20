@@ -96,15 +96,11 @@ const VIRTIO_BLK_F_BLK_SIZE: u32 = 6;
 const VIRTIO_BLK_F_FLUSH: u32 = 9;
 const VIRTIO_BLK_F_TOPOLOGY: u32 = 10;
 const VIRTIO_BLK_F_CONFIG_WCE: u32 = 11;
-const VIRTIO_BLK_F_DISCARD: u32 = 13;
-const VIRTIO_BLK_F_WRITE_ZEROES: u32 = 14;
 
 /// VirtIO Block request types
 const VIRTIO_BLK_T_IN: u32 = 0;       // Read
 const VIRTIO_BLK_T_OUT: u32 = 1;      // Write
 const VIRTIO_BLK_T_FLUSH: u32 = 2;    // Flush
-const VIRTIO_BLK_T_DISCARD: u32 = 11; // Discard
-const VIRTIO_BLK_T_WRITE_ZEROES: u32 = 13; // Write zeroes
 const VIRTIO_BLK_T_GET_ID: u32 = 8;    // Get device ID
 const VIRTIO_BLK_T_OUT_FLUSH: u32 = 3; // Write + Flush
 const VIRTIO_BLK_T_IN_FLUSH: u32 = 4;   // Read + Flush
@@ -132,16 +128,16 @@ const VIRTIO_PCI_CAP_MSIX: u8 = 5;
 /// VirtIO common configuration offsets
 const VIRTIO_PCI_COMMON_DFSELECT: usize = 0x00;
 const VIRTIO_PCI_COMMON_GUEST_FEATURES: usize = 0x08;
-const VIRTIO_PCI_COMMON_GUEST_FEATURES_sel: usize = 0x0C;
+const VIRTIO_PCI_COMMON_GUEST_FEATURES_SEL: usize = 0x0C;
 const VIRTIO_PCI_COMMON_DRIVER_FEATURES: usize = 0x10;
-const VIRTIO_PCI_COMMON_DRIVER_FEATURES_sel: usize = 0x14;
+const VIRTIO_PCI_COMMON_DRIVER_FEATURES_SEL: usize = 0x14;
 const VIRTIO_PCI_COMMON_MSIX: usize = 0x18;
-const VIRTIO_PCI_COMMON_MSIX_vec: usize = 0x1A;
+const VIRTIO_PCI_COMMON_MSIX_VEC: usize = 0x1A;
 const VIRTIO_PCI_COMMON_STATUS: usize = 0x1C;
 const VIRTIO_PCI_COMMON_CONFIG_GENERATION: usize = 0x1D;
 const VIRTIO_PCI_COMMON_Q_SELECT: usize = 0x1E;
 const VIRTIO_PCI_COMMON_Q_SIZE: usize = 0x20;
-const VIRTIO_PCI_COMMON_Q_MSIX_vec: usize = 0x22;
+const VIRTIO_PCI_COMMON_Q_MSIX_VEC: usize = 0x22;
 const VIRTIO_PCI_COMMON_Q_ENABLE: usize = 0x24;
 const VIRTIO_PCI_COMMON_Q_NOTIFY_OFF: usize = 0x26;
 const VIRTIO_PCI_COMMON_Q_DESC_LOW: usize = 0x28;
@@ -236,15 +232,13 @@ struct BlkDevice {
 #[derive(Debug, Default)]
 struct BlkFeatures {
     flush: bool,
-    discard: bool,
-    write_zeroes: bool,
     blk_size: bool,
 }
 
 impl BlkFeatures {
     /// Constant counterpart of `Default::default()` for use in const fns.
     pub const fn const_default() -> Self {
-        Self { flush: false, discard: false, write_zeroes: false, blk_size: false }
+        Self { flush: false, blk_size: false }
     }
 }
 
@@ -269,9 +263,6 @@ impl BlkDevice {
     }
 }
 
-/// Global device state
-static mut BLK_DEVICE: BlkDevice = BlkDevice::new();
-
 /// PCI Configuration
 const VIRTIO_VENDOR_ID: u16 = 0x1AF4;
 const VIRTIO_BLK_DEVICE_ID: u16 = 0x1001;
@@ -283,6 +274,7 @@ const PCI_DATA_PORT: u16 = 0xCFC;
 /// Read an 8-bit register
 #[inline(always)]
 unsafe fn read8(base: usize, offset: usize) -> u8 {
+    #[cfg(target_arch = "x86_64")]
     if base < 0x10000 {
         // I/O port space
         let value: u8;
@@ -292,16 +284,15 @@ unsafe fn read8(base: usize, offset: usize) -> u8 {
             in("dx") (base as u16 + offset as u16),
             options(att_syntax, nostack, preserves_flags, nomem)
         );
-        value
-    } else {
-        // Memory-mapped I/O
-        core::ptr::read_volatile((base + offset) as *const u8)
+        return value;
     }
+    core::ptr::read_volatile((base + offset) as *const u8)
 }
 
 /// Write an 8-bit register
 #[inline(always)]
 unsafe fn write8(base: usize, offset: usize, value: u8) {
+    #[cfg(target_arch = "x86_64")]
     if base < 0x10000 {
         // I/O port space
         core::arch::asm!(
@@ -310,15 +301,15 @@ unsafe fn write8(base: usize, offset: usize, value: u8) {
             in("al") value,
             options(att_syntax, nostack, preserves_flags, nomem)
         );
-    } else {
-        // Memory-mapped I/O
-        core::ptr::write_volatile((base + offset) as *mut u8, value);
+        return;
     }
+    core::ptr::write_volatile((base + offset) as *mut u8, value);
 }
 
 /// Read a 16-bit register
 #[inline(always)]
 unsafe fn read16(base: usize, offset: usize) -> u16 {
+    #[cfg(target_arch = "x86_64")]
     if base < 0x10000 {
         let value: u16;
         core::arch::asm!(
@@ -327,15 +318,15 @@ unsafe fn read16(base: usize, offset: usize) -> u16 {
             in("dx") (base as u16 + offset as u16),
             options(att_syntax, nostack, preserves_flags, nomem)
         );
-        value
-    } else {
-        core::ptr::read_volatile((base + offset) as *const u16)
+        return value;
     }
+    core::ptr::read_volatile((base + offset) as *const u16)
 }
 
 /// Write a 16-bit register
 #[inline(always)]
 unsafe fn write16(base: usize, offset: usize, value: u16) {
+    #[cfg(target_arch = "x86_64")]
     if base < 0x10000 {
         core::arch::asm!(
             "outw %ax, %dx",
@@ -343,14 +334,15 @@ unsafe fn write16(base: usize, offset: usize, value: u16) {
             in("ax") value,
             options(att_syntax, nostack, preserves_flags, nomem)
         );
-    } else {
-        core::ptr::write_volatile((base + offset) as *mut u16, value);
+        return;
     }
+    core::ptr::write_volatile((base + offset) as *mut u16, value);
 }
 
 /// Read a 32-bit register
 #[inline(always)]
 unsafe fn read32(base: usize, offset: usize) -> u32 {
+    #[cfg(target_arch = "x86_64")]
     if base < 0x10000 {
         let value: u32;
         core::arch::asm!(
@@ -359,15 +351,15 @@ unsafe fn read32(base: usize, offset: usize) -> u32 {
             in("dx") (base as u16 + offset as u16),
             options(att_syntax, nostack, preserves_flags, nomem)
         );
-        value
-    } else {
-        core::ptr::read_volatile((base + offset) as *const u32)
+        return value;
     }
+    core::ptr::read_volatile((base + offset) as *const u32)
 }
 
 /// Write a 32-bit register
 #[inline(always)]
 unsafe fn write32(base: usize, offset: usize, value: u32) {
+    #[cfg(target_arch = "x86_64")]
     if base < 0x10000 {
         core::arch::asm!(
             "outl %eax, %dx",
@@ -375,12 +367,13 @@ unsafe fn write32(base: usize, offset: usize, value: u32) {
             in("eax") value,
             options(att_syntax, nostack, preserves_flags, nomem)
         );
-    } else {
-        core::ptr::write_volatile((base + offset) as *mut u32, value);
+        return;
     }
+    core::ptr::write_volatile((base + offset) as *mut u32, value);
 }
 
 /// Read PCI configuration
+#[cfg(target_arch = "x86_64")]
 fn pci_read_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
     let address = (bus as u32) << 16 |
                  ((dev as u32 & 0x1F) << 11) |
@@ -408,6 +401,7 @@ fn pci_read_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, r
 }
 
 /// Write PCI configuration
+#[cfg(target_arch = "x86_64")]
 fn pci_write_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, reg: u8, value: u32) {
     let address = (bus as u32) << 16 |
                  ((dev as u32 & 0x1F) << 11) |
@@ -448,6 +442,7 @@ unsafe fn virtio_get_isr(base: usize) -> u8 {
 }
 
 /// Find a capability in the PCI configuration space
+#[cfg(target_arch = "x86_64")]
 fn find_pci_capability(bus: u8, dev: u8, func: u8, cap_type: u8) -> Option<u8> {
     // Read capability pointer from PCI configuration
     let status = pci_read_config(PCI_ADDR_PORT, PCI_DATA_PORT, bus, dev, func, 0x06);
@@ -479,7 +474,11 @@ fn find_pci_capability(bus: u8, dev: u8, func: u8, cap_type: u8) -> Option<u8> {
 }
 
 /// Initialize VirtIO Block device
-fn virtio_blk_init() {
+#[cfg(target_arch = "x86_64")]
+fn virtio_blk_init(device: &mut BlkDevice) {
+    if device.configured {
+        return;
+    }
     info!("virtio_blk: initializing VirtIO block device");
 
     let mut base_address: usize = 0;
@@ -538,17 +537,17 @@ fn virtio_blk_init() {
     }
 
     unsafe {
-        BLK_DEVICE.present = true;
-        BLK_DEVICE.base_address = base_address;
-        BLK_DEVICE.is_mmio = is_mmio;
+        device.present = true;
+        device.base_address = base_address;
+        device.is_mmio = is_mmio;
 
         // Initialize DMA allocator
-        BLK_DEVICE.dma.init();
+        device.dma.init();
 
         // Allocate DMA buffer for I/O operations
-        if let Some((vaddr, paddr)) = BLK_DEVICE.dma.alloc_buffer(DMA_BUFFER_SIZE) {
-            BLK_DEVICE.dma_buffer = vaddr as *mut u8;
-            BLK_DEVICE.dma_buffer_phys = paddr;
+        if let Some((vaddr, paddr)) = device.dma.alloc_buffer(DMA_BUFFER_SIZE) {
+            device.dma_buffer = vaddr as *mut u8;
+            device.dma_buffer_phys = paddr;
             info!("virtio_blk: DMA buffer at virt 0x{:08x}, phys 0x{:08x}", vaddr, paddr);
         }
 
@@ -576,29 +575,17 @@ fn virtio_blk_init() {
 
         // Basic features we support
         driver_features |= 1 << VIRTIO_BLK_F_FLUSH;
-        BLK_DEVICE.features.flush = true;
+        device.features.flush = true;
 
         // Optional: block size
         if device_features & (1 << VIRTIO_BLK_F_BLK_SIZE) != 0 {
             driver_features |= 1 << VIRTIO_BLK_F_BLK_SIZE;
-            BLK_DEVICE.features.blk_size = true;
+            device.features.blk_size = true;
         }
 
         // Optional: read-only
         if device_features & (1 << VIRTIO_BLK_F_RO) != 0 {
-            BLK_DEVICE.read_only = true;
-        }
-
-        // Optional: discard
-        if device_features & (1 << VIRTIO_BLK_F_DISCARD) != 0 {
-            driver_features |= 1 << VIRTIO_BLK_F_DISCARD;
-            BLK_DEVICE.features.discard = true;
-        }
-
-        // Optional: write zeroes
-        if device_features & (1 << VIRTIO_BLK_F_WRITE_ZEROES) != 0 {
-            driver_features |= 1 << VIRTIO_BLK_F_WRITE_ZEROES;
-            BLK_DEVICE.features.write_zeroes = true;
+            device.read_only = true;
         }
 
         write32(base_address, VIRTIO_PCI_COMMON_DRIVER_FEATURES, driver_features);
@@ -617,10 +604,10 @@ fn virtio_blk_init() {
         }
 
         // 7. Read device configuration
-        read_device_config(&mut BLK_DEVICE);
+        read_device_config(device);
 
         // 8. Create virtqueue
-        if !create_virtqueue(&mut BLK_DEVICE) {
+        if !create_virtqueue(device) {
             info!("virtio_blk: failed to create virtqueue");
             return;
         }
@@ -637,17 +624,21 @@ fn virtio_blk_init() {
         status |= VIRTIO_PCI_STATUS_DRIVER_OK;
         virtio_set_status(base_address, status);
 
-        BLK_DEVICE.configured = true;
+        device.configured = true;
 
         info!("virtio_blk: device configured successfully");
         info!("virtio_blk: capacity = {} sectors ({} bytes)",
-              BLK_DEVICE.capacity, BLK_DEVICE.capacity * 512);
-        info!("virtio_blk: block size = {} bytes", BLK_DEVICE.block_size);
-        info!("virtio_blk: features: flush={}, discard={}, write_zeroes={}",
-              BLK_DEVICE.features.flush,
-              BLK_DEVICE.features.discard,
-              BLK_DEVICE.features.write_zeroes);
+              device.capacity, device.capacity * 512);
+        info!("virtio_blk: block size = {} bytes", device.block_size);
+        info!("virtio_blk: features: flush={}, blk_size={}",
+              device.features.flush, device.features.blk_size);
     }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn virtio_blk_init(device: &mut BlkDevice) {
+    *device = BlkDevice::new();
+    info!("virtio_blk: user-space PCI transport is not configured on this platform");
 }
 
 /// Read device configuration
@@ -865,60 +856,34 @@ fn submit_request(device: &mut BlkDevice, request_type: u32, sector: u64,
 }
 
 /// Perform a block read
-fn virtio_blk_read(sector: u64, count: u32, buffer: usize) -> Result<u32, Error> {
-    unsafe {
-        submit_request(&mut BLK_DEVICE, VIRTIO_BLK_T_IN, sector, buffer,
-                      count as usize * 512, false)
-    }
+fn virtio_blk_read(device: &mut BlkDevice, sector: u64, count: u32, buffer: usize) -> Result<u32, Error> {
+    submit_request(device, VIRTIO_BLK_T_IN, sector, buffer, count as usize * 512, false)
 }
 
 /// Perform a block write
-fn virtio_blk_write(sector: u64, count: u32, buffer: usize) -> Result<u32, Error> {
-    unsafe {
-        if BLK_DEVICE.read_only {
-            return Err(Error::Perm);
-        }
-        submit_request(&mut BLK_DEVICE, VIRTIO_BLK_T_OUT, sector, buffer,
-                      count as usize * 512, true)
+fn virtio_blk_write(device: &mut BlkDevice, sector: u64, count: u32, buffer: usize) -> Result<u32, Error> {
+    if device.read_only {
+        return Err(Error::Perm);
     }
+    submit_request(device, VIRTIO_BLK_T_OUT, sector, buffer, count as usize * 512, true)
 }
 
 /// Flush cache
-fn virtio_blk_flush() -> Result<(), Error> {
-    unsafe {
-        submit_request(&mut BLK_DEVICE, VIRTIO_BLK_T_FLUSH, 0, 0, 0, false)?;
-        Ok(())
-    }
-}
-
-/// Discard sectors
-fn virtio_blk_discard(sector: u64, count: u32) -> Result<(), Error> {
-    if !unsafe { BLK_DEVICE.features.discard } {
-        return Err(Error::NoSys);
-    }
-
-    unsafe {
-        // Build discard request
-        let mut request = [0u8; 16];
-        request[0..4].copy_from_slice(&VIRTIO_BLK_T_DISCARD.to_le_bytes());
-        request[8..16].copy_from_slice(&sector.to_le_bytes());
-
-        submit_request(&mut BLK_DEVICE, VIRTIO_BLK_T_DISCARD, sector, 0, 0, false)?;
-        Ok(())
-    }
+fn virtio_blk_flush(device: &mut BlkDevice) -> Result<(), Error> {
+    submit_request(device, VIRTIO_BLK_T_FLUSH, 0, 0, 0, false).map(|_| ())
 }
 
 /// Handle interrupt
-fn handle_interrupt() {
+fn handle_interrupt(device: &mut BlkDevice) {
     unsafe {
-        if !BLK_DEVICE.configured {
+        if !device.configured {
             return;
         }
 
-        let isr = virtio_get_isr(BLK_DEVICE.base_address);
+        let isr = virtio_get_isr(device.base_address);
 
         if isr != 0 {
-            BLK_DEVICE.irq_pending = true;
+            device.irq_pending = true;
 
             // Check what caused the interrupt
             if (isr & 0x01) != 0 {
@@ -937,23 +902,21 @@ fn handle_interrupt() {
 }
 
 /// Enable IRQ handling
-fn virtio_blk_enable_irq() {
-    unsafe {
-        BLK_DEVICE.msi_enabled = true;
-        info!("virtio_blk: IRQ handling enabled");
-    }
+fn virtio_blk_enable_irq(device: &mut BlkDevice) {
+    device.msi_enabled = true;
+    info!("virtio_blk: IRQ handling enabled");
 }
 
 /// Message handler
-fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
+fn handle(device: &mut BlkDevice, msg: &mut RawMessage) -> Option<RawMessage> {
     let mut reply = RawMessage::zeroed();
     let call = msg.m_type();
 
     match call {
         BLK_INIT => {
-            virtio_blk_init();
+            virtio_blk_init(device);
             reply.set_m_type(BLK_INIT);
-            reply.set_u32(4, 0);
+            reply.set_u32(4, if device.configured { 0 } else { Error::NoDev as u32 });
         }
 
         BLK_READ => {
@@ -963,7 +926,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             let count = msg.get_u32(12);
             let buffer = msg.get_u32(16) as usize;
 
-            match virtio_blk_read(sector, count, buffer) {
+            match virtio_blk_read(device, sector, count, buffer) {
                 Ok(bytes_read) => {
                     reply.set_m_type(BLK_READ);
                     reply.set_u32(4, bytes_read);
@@ -983,7 +946,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             let count = msg.get_u32(12);
             let buffer = msg.get_u32(16) as usize;
 
-            match virtio_blk_write(sector, count, buffer) {
+            match virtio_blk_write(device, sector, count, buffer) {
                 Ok(bytes_written) => {
                     reply.set_m_type(BLK_WRITE);
                     reply.set_u32(4, bytes_written);
@@ -997,7 +960,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         }
 
         BLK_FLUSH => {
-            match virtio_blk_flush() {
+            match virtio_blk_flush(device) {
                 Ok(()) => {
                     reply.set_m_type(BLK_FLUSH);
                     reply.set_u32(4, 0);
@@ -1011,70 +974,24 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         }
 
         BLK_GET_INFO => {
-            unsafe {
-                reply.set_m_type(BLK_GET_INFO);
-                reply.set_u32(4, if BLK_DEVICE.present { 1 } else { 0 });
-                reply.set_u32(8, if BLK_DEVICE.read_only { 1 } else { 0 });
-                reply.set_u32(12, BLK_DEVICE.block_size);
-                reply.set_u32(16, (BLK_DEVICE.capacity & 0xFFFFFFFF) as u32);
-                reply.set_u32(20, ((BLK_DEVICE.capacity >> 32) & 0xFFFFFFFF) as u32);
-                // Additional info
-                reply.set_u32(24, if BLK_DEVICE.features.flush { 1 } else { 0 });
-                reply.set_u32(28, if BLK_DEVICE.features.discard { 1 } else { 0 });
-                reply.set_u32(32, if BLK_DEVICE.features.write_zeroes { 1 } else { 0 });
-            }
+            reply.set_m_type(BLK_GET_INFO);
+            reply.set_u32(4, u32::from(device.present));
+            reply.set_u32(8, u32::from(device.read_only));
+            reply.set_u32(12, device.block_size);
+            reply.set_u32(16, device.capacity as u32);
+            reply.set_u32(20, (device.capacity >> 32) as u32);
+            reply.set_u32(24, u32::from(device.features.flush));
+            reply.set_u32(28, 0);
+            reply.set_u32(32, 0);
         }
 
-        BLK_DISCARD => {
-            if unsafe { BLK_DEVICE.features.discard } {
-                let sector_low = msg.get_u32(4) as u64;
-                let sector_high = msg.get_u32(8) as u64;
-                let sector = sector_low | (sector_high << 32);
-                let count = msg.get_u32(12);
-
-                match virtio_blk_discard(sector, count) {
-                    Ok(()) => {
-                        reply.set_m_type(BLK_DISCARD);
-                        reply.set_u32(4, 0);
-                    }
-                    Err(e) => {
-                        reply.set_m_type(BLK_DISCARD);
-                        reply.set_u32(4, 0xFFFFFFFF);
-                        reply.set_u32(8, e as u32);
-                    }
-                }
-            } else {
-                reply.set_m_type(BLK_DISCARD);
-                reply.set_u32(4, Error::NoSys as u32);
-            }
-        }
-
-        BLK_WRITE_ZEROES => {
-            if unsafe { BLK_DEVICE.features.write_zeroes } {
-                let sector_low = msg.get_u32(4) as u64;
-                let sector_high = msg.get_u32(8) as u64;
-                let sector = sector_low | (sector_high << 32);
-                let count = msg.get_u32(12);
-
-                match virtio_blk_discard(sector, count) {
-                    Ok(()) => {
-                        reply.set_m_type(BLK_WRITE_ZEROES);
-                        reply.set_u32(4, 0);
-                    }
-                    Err(e) => {
-                        reply.set_m_type(BLK_WRITE_ZEROES);
-                        reply.set_u32(4, 0xFFFFFFFF);
-                        reply.set_u32(8, e as u32);
-                    }
-                }
-            } else {
-                reply.set_m_type(BLK_WRITE_ZEROES);
-                reply.set_u32(4, Error::NoSys as u32);
-            }
+        BLK_DISCARD | BLK_WRITE_ZEROES => {
+            reply.set_m_type(call);
+            reply.set_u32(4, Error::NoSys as u32);
         }
 
         BLK_IRQ_ENABLE => {
-            virtio_blk_enable_irq();
+            virtio_blk_enable_irq(device);
             reply.set_m_type(BLK_IRQ_ENABLE);
             reply.set_u32(4, 0);
         }
@@ -1092,7 +1009,9 @@ pub extern "C" fn _start() -> ! {
     info!("virtio_blk: VirtIO block driver starting (endpoint {:?})", VIRTIO_BLK_ENDPOINT);
 
     // Initialize VirtIO Block device
-    virtio_blk_init();
+    init_allocator();
+    let mut device = BlkDevice::new();
+    virtio_blk_init(&mut device);
 
     // Notify RS that we are up
     let _ = libsys::ipc::send(
@@ -1104,5 +1023,5 @@ pub extern "C" fn _start() -> ! {
         },
     );
 
-    run_server(handle)
+    run_server(|message| handle(&mut device, message))
 }
