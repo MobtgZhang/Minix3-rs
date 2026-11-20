@@ -14,8 +14,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 SRC="$ROOT/source"
-BUILD="$ROOT/build"
-LOG_DIR="$ROOT/logs"
+BUILD="${MINIX_BUILD_DIR:-$ROOT/build}"
+if [[ "$BUILD" != /* ]]; then BUILD="$PWD/$BUILD"; fi
+LOG_DIR="${MINIX_LOG_DIR:-$ROOT/logs}"
+if [[ "$LOG_DIR" != /* ]]; then LOG_DIR="$PWD/$LOG_DIR"; fi
+if [[ "${SMOKE_FIXTURES:-0}" == 1 ]]; then
+    BUILD="$BUILD/smoke"
+    LOG_DIR="$LOG_DIR/smoke-build"
+fi
 
 mkdir -p "$LOG_DIR" "$BUILD"
 
@@ -75,7 +81,7 @@ efi_name() {
 }
 
 # ─── build_bootloader_efi ─────────────────────────────────────────────
-# Build the UEFI bootloader .efi for an architecture and echo its path.
+# Build the UEFI bootloader .efi for an architecture at the given path.
 #   * x86_64/aarch64: `cargo build --target <arch>-unknown-uefi` emits
 #     a real PE32+ file directly.
 #   * riscv64/loongarch64: no upstream UEFI target — the bootloader
@@ -86,22 +92,22 @@ efi_name() {
 # EFI_BOOTLOADER overrides the bundled build for any architecture.
 build_bootloader_efi() {
     local arch="$1"
+    local destination="$2"
     local uefi_target_str log
     log="$LOG_DIR/${arch}-bootloader.log"
 
     if [[ -n "${EFI_BOOTLOADER:-}" ]]; then
         [[ -f "$EFI_BOOTLOADER" ]] || { echo "EFI_BOOTLOADER not found: $EFI_BOOTLOADER" >&2; return 1; }
         echo "    using external UEFI bootloader: $EFI_BOOTLOADER"
-        echo "$EFI_BOOTLOADER"
-        return 0
+        cp "$EFI_BOOTLOADER" "$destination"
+        return
     fi
 
     uefi_target_str="$(uefi_target "$arch")" || return 1
     # Cargo only honours .cargo/config.toml from the crate directory
     # (it holds the riscv64/loongarch64 linker configuration), so the
     # bootloader build runs from there — not from the workspace root.
-    # All build output goes to the log so stdout only carries the
-    # resulting .efi path (the caller captures it).
+    # Keep the bootloader compiler and wrapper diagnostics in the build log.
     echo "    building UEFI bootloader for $arch" >&2
     ( cd "$SRC/crates/bootloader" &&
       cargo build --release -p bootloader --target "$uefi_target_str" ) \
@@ -111,13 +117,12 @@ build_bootloader_efi() {
         [[ -f "$bin_dir/bootloader" ]] || return 1
         ( cd "$SRC" &&
           cargo run --release --quiet -p efiwrap -- "$arch" \
-              "$bin_dir/bootloader" "$bin_dir/bootloader.efi" ) \
+              "$bin_dir/bootloader" "$destination" ) \
             >> "$log" 2>&1 || { cat "$log" >&2; return 1; }
     else
         # The upstream *-unknown-uefi targets emit a real PE32+ .efi.
-        [[ -f "$bin_dir/bootloader.efi" ]] || return 1
+        cp "$bin_dir/bootloader.efi" "$destination"
     fi
-    echo "$bin_dir/bootloader.efi"
 }
 
 # ─── assemble_initramfs ──────────────────────────────────────────────────
@@ -183,7 +188,7 @@ stage_binaries() {
         # ring-3 applets (ulib syscall based)
         ls cat cp mv chmod touch stat ln mkdir rmdir rm kill head tail wc echo pwd
         ps uname uptime sleep
-        # ring-3 userspace (overwrites any legacy leftovers)
+        # ring-3 init and shell
         uinit ush
     )
 
@@ -240,23 +245,22 @@ build_arch() (
     # 2. Build the UEFI bootloader. All four architectures are covered:
     #    x86_64/aarch64 via upstream UEFI targets, riscv64/loongarch64
     #    via the ELF→PE32+ conversion in tools/efiwrap.
-    local efi_file
-    efi_file="$(build_bootloader_efi "$arch")" || return 1
+    build_bootloader_efi "$arch" "$out/system/EFI/BOOT/$efi" || return 1
 
     # 3. Build all user-mode servers, file systems, drivers, and tools.
-    local bins=(
+    local packages=(
         ds rs pm sched vfs mib vm init
         mfs pfs procfs
         ext2 fat32 ntfs xfs isofs
-        pci ata tty clock net_driver input random logd video
+        pci ata tty clock net_driver input random klog video
         ugetty ulogin
-        su passwd useradd userdel usermod groupadd chown whoami id
-        # ring-3 applets (ulib syscall based)
-        ls cat cp mv chmod touch stat ln mkdir rmdir rm kill head tail wc echo pwd
-        ps uname uptime sleep
-        # ring-3 userspace (overwrites any legacy leftovers)
-        uinit ush
+        usu upasswd uuseradm uchown uwhoami uid
+        ruinit rush rapplets
     )
+    local package_args=() package
+    for package in "${packages[@]}"; do
+        package_args+=(-p "$package")
+    done
     # Select the per-architecture user linker script. x86_64 uses
     # user.ld (0x800_0000_0000); other ISAs get their own linker scripts.
     local user_ld="$SRC/crates/userspace/user.ld"
@@ -266,18 +270,15 @@ build_arch() (
         loongarch64) user_ld="$SRC/crates/userspace/user-loongarch64.ld" ;;
     esac
 
-    : > "$LOG_DIR/${arch}-bins.log"
-    for b in "${bins[@]}"; do
-        echo "    building $b"
-        RUSTFLAGS="-C link-arg=-T$user_ld -C link-arg=-no-pie" cargo build --release --bin "$b" --target "$kernel_target_str" \
-            >>"$LOG_DIR/${arch}-bins.log" 2>&1
-    done
-
-    # 3b. Build the ring-3 userspace: ulib + uinit + ush + busybox-style
-    #     applets (int-0x80 ABI, linked via the per-arch user linker script).
-    RUSTFLAGS="-C link-arg=-T$user_ld -C link-arg=-no-pie" cargo build --release -p ruinit -p rush -p rapplets \
-        --target "$kernel_target_str" \
-        2>&1 | tee "$LOG_DIR/${arch}-userspace.log"
+    local user_rustflags="-C link-arg=-T$user_ld -C link-arg=-no-pie -C link-arg=--fatal-warnings"
+    {
+        RUSTFLAGS="$user_rustflags" cargo build --release --bins "${package_args[@]}" \
+            --target "$kernel_target_str" || return 1
+        if [[ "${SMOKE_FIXTURES:-0}" == 1 ]]; then
+            RUSTFLAGS="$user_rustflags" cargo build --release -p ucoreutils --bin tar --bin gzip --bin awk \
+                --target "$kernel_target_str" || return 1
+        fi
+    } 2>&1 | tee "$LOG_DIR/${arch}-bins.log"
 
     # 4. Stage binaries into the system tree.
     stage_binaries "$arch" "$out"
@@ -288,11 +289,25 @@ build_arch() (
         cp "$target_dir/kernel" "$out/system/EFI/MINIX/kernel.elf"
     fi
 
-    # 6. Copy the UEFI bootloader built in step 2.
-    cp "$efi_file" "$out/system/EFI/BOOT/$efi"
-
     # 7. Create default /etc/rc.
     create_rc_script "$out/system/etc"
+    if [[ "${SMOKE_FIXTURES:-0}" == 1 ]]; then
+        cp "$target_dir/smoke-abi" "$out/system/sbin/smoke-abi"
+        cp "$target_dir/tar" "$out/system/sbin/tar"
+        cp "$target_dir/gzip" "$out/system/sbin/gzip"
+        cp "$target_dir/awk" "$out/system/sbin/awk"
+        local row
+        for row in {00..49}; do
+            printf 'Row%s\tABCDEFGHIJK %s\n' "$row" "$row"
+        done > "$out/system/etc/smoke-tabs"
+        for row in {00..49}; do
+            printf 'Row%s   ABCDEFGHIJK %s\n' "$row" "$row"
+        done > "$out/system/etc/smoke-text"
+        tail -n 3 "$out/system/etc/smoke-text" > "$out/system/etc/smoke-tail"
+        printf 'Console UTF-8: 键盘输入与滚屏\n' > "$out/system/etc/smoke-utf8"
+        printf '中文X\tMIXED\n' > "$out/system/etc/smoke-wide-tab"
+        printf '中文X   MIXED\n' > "$out/system/etc/smoke-wide-spaces"
+    fi
 
     # 8. Build initramfs cpio archive. It must live on the ESP under
     #    EFI/MINIX: the bootloader loads it from there before ExitBootServices.
@@ -307,6 +322,16 @@ default=1
 timeout=5
 menu=Start Minix3-Rust:kernel /EFI/MINIX/kernel.elf initrd=/EFI/MINIX/initramfs.cpio loglevel=4
 menu=Recovery:kernel /EFI/MINIX/kernel.elf initrd=/EFI/MINIX/initramfs.cpio loglevel=7 single
+EOF
+
+    # 9b. startup.nsh at the ESP root. The UEFI shell auto-runs it after
+    #    its countdown, so boot works even when the firmware's NVRAM
+    #    (fresh/blank RISCV_VIRT_VARS.fd & co.) boots the shell instead of
+    #    the \EFI\BOOT fallback loader. The shell resolves the script's
+    #    own filesystem, so a relative path is enough.
+    cat > "$out/system/startup.nsh" <<EOF
+@echo -off
+EFI\BOOT\\$efi
 EOF
 
     # 10. Build ISO/IMG using the isoimage tool.
@@ -336,6 +361,10 @@ if [[ $# -lt 1 ]]; then
     echo "  build/<arch>/image.iso      bootable UEFI ISO"
     echo "  build/<arch>/image.img      bootable GPT disk image"
     echo "  build/<arch>/initramfs.cpio cpio archive of system/"
+    echo "  SMOKE_FIXTURES=1 writes to build/smoke/<arch>/ instead"
+    echo "  MINIX_BUILD_DIR overrides the build/ root for image outputs"
+    echo "  MINIX_LOG_DIR overrides the logs/ root for build diagnostics"
+    echo "  MINIX_CHECK_NO_WARNINGS=1 fails check if any compiler warning is found"
     exit 0
 fi
 
@@ -343,8 +372,12 @@ cmd="$1"; shift || true
 
 case "$cmd" in
     clean)
-        rm -rf "$BUILD" "$LOG_DIR"
-        echo "cleaned $BUILD and $LOG_DIR"
+        if [[ -n "${MINIX_BUILD_DIR:-}" ]]; then
+            echo "clean only supports the default build root; unset MINIX_BUILD_DIR first" >&2
+            exit 1
+        fi
+        rm -rf "$ROOT/build" "$ROOT/logs"
+        echo "cleaned $ROOT/build and $ROOT/logs"
         ;;
     all)
         for a in x86_64 aarch64 riscv64 loongarch64; do
@@ -355,23 +388,31 @@ case "$cmd" in
         arch="${1:-x86_64}"
         kt="$(kernel_target "$arch")"
         cd "$SRC"
-        cargo check --workspace --exclude bootloader --exclude isoimage --exclude build --exclude efiwrap --features kernel/smp --target "$kt" \
-            > "$LOG_DIR/${arch}-check.log" 2>&1
-        cargo check -p isoimage -p build -p efiwrap >> "$LOG_DIR/${arch}-check.log" 2>&1
-        # Every architecture has a bundled UEFI bootloader build now;
-        # riscv64/loongarch64 check against their *-unknown-none targets.
-        cargo check -p bootloader --target "$(uefi_target "$arch")" >> "$LOG_DIR/${arch}-check.log" 2>&1
-        echo "check passed: $arch (see $LOG_DIR/${arch}-check.log)"
+        check_log="$LOG_DIR/${arch}-check.log"
+        if ! {
+            cargo check --workspace --exclude bootloader --exclude isoimage --exclude build --exclude efiwrap --features kernel/smp --target "$kt" &&
+            cargo check -p isoimage -p build -p efiwrap &&
+            cargo check -p bootloader --target "$(uefi_target "$arch")"
+        } > "$check_log" 2>&1; then
+            tail -n 60 "$check_log" >&2
+            echo "check failed: $arch (see $check_log)" >&2
+            exit 1
+        fi
+        warnings="$(awk '/^warning: / && !/^warning: `[^`]+` \(.*\) generated [0-9]+ warnings?/ { count++ } END { print count+0 }' "$check_log")"
+        if [[ "${MINIX_CHECK_NO_WARNINGS:-0}" == 1 && "$warnings" != 0 ]]; then
+            echo "check failed: $arch emitted $warnings warning(s) (see $check_log)" >&2
+            exit 1
+        fi
+        echo "check passed: $arch ($warnings warning(s); see $check_log)"
         ;;
     efi)
         # Build only the UEFI bootloader .efi for one architecture.
         arch="${1:?architecture required: x86_64|aarch64|riscv64|loongarch64}"
         has_uefi_bootloader "$arch" || { echo "unsupported arch: $arch" >&2; exit 1; }
         efi="$(efi_name "$arch")"
-        src="$(build_bootloader_efi "$arch")" || exit 1
         dest="$BUILD/$arch/efi"
         mkdir -p "$dest"
-        cp "$src" "$dest/$efi"
+        build_bootloader_efi "$arch" "$dest/$efi" || exit 1
         echo ">>> done: $dest/$efi"
         ;;
     iso)
