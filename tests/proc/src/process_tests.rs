@@ -14,6 +14,7 @@ fn test_process_lifecycle() {
     }
 
     let mut state = State::Created;
+    assert_eq!(state, State::Created);
 
     // Created -> Ready
     state = State::Ready;
@@ -106,9 +107,10 @@ fn test_exec_semantics() {
     assert_ne!(old_entry, new_entry);
 
     // Signal handlers should be reset
-    let old_signals = 0xFFFFFFFFu32; // All signals
-    let new_signals = 0x00000000u32; // Cleared
-    assert_eq!(new_signals, 0);
+    let old_signals = u32::MAX;
+    let ignored_signals = 1 << 12;
+    let new_signals = old_signals & ignored_signals;
+    assert_eq!(new_signals, ignored_signals);
 }
 
 /// Test exit semantics
@@ -125,6 +127,7 @@ fn test_exit_semantics() {
     }
 
     let mut state = State::Running;
+    assert_eq!(state, State::Running);
     let exit_status: u32 = 42;
 
     state = State::Dead;
@@ -191,6 +194,7 @@ fn test_zombie_state() {
     }
 
     let mut state = State::Running;
+    assert_eq!(state, State::Running);
 
     // Process exits
     state = State::Zombie;
@@ -246,7 +250,6 @@ fn test_default_signal_actions() {
         Terminate,
         Stop,
         Ignore,
-        Custom,
     }
 
     fn default_action(sig: u32) -> DefaultAction {
@@ -424,6 +427,8 @@ fn test_credential_inheritance() {
     let child_creds = parent_creds.clone();
     assert_eq!(child_creds.uid, parent_creds.uid);
     assert_eq!(child_creds.euid, parent_creds.euid);
+    assert_eq!(child_creds.gid, parent_creds.gid);
+    assert_eq!(child_creds.egid, parent_creds.egid);
 
     // exec() with setuid bit could change euid
     let new_creds = if false {
@@ -449,14 +454,12 @@ fn test_fd_inheritance() {
 
     struct FdTable {
         fds: [Option<u32>; 64],
-        next_fd: usize,
     }
 
     impl FdTable {
         fn new() -> Self {
             Self {
                 fds: [const { None }; 64],
-                next_fd: 0,
             }
         }
 
@@ -490,4 +493,7 @@ fn test_fd_inheritance() {
     assert_eq!(child_table.fds[0], table.fds[0]);
     assert_eq!(child_table.fds[1], table.fds[1]);
     assert_eq!(child_table.fds[2], table.fds[2]);
+    assert_eq!(child_table.dup(1), Some(3));
+    assert_eq!(child_table.fds[3], table.fds[1]);
+    assert_eq!(table.fds[3], None);
 }

@@ -66,7 +66,7 @@ fn test_scheduler_selection() {
         Dead,
     }
 
-    let mut processes = vec![
+    let processes = vec![
         (0, State::Running), // idle
         (1, State::Ready),   // system
         (2, State::Ready),   // user 1
@@ -341,7 +341,7 @@ fn test_smp_awareness() {
     }
 
     // Simulate 4 CPUs
-    let mut cpus = [
+    let cpus = [
         PerCpu { current: 0 },
         PerCpu { current: 1 },
         PerCpu { current: 2 },

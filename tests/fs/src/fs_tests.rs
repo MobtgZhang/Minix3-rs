@@ -8,7 +8,6 @@ fn test_file_mode() {
     const S_IFMT: u16 = 0o170000;
     const S_IFREG: u16 = 0o100000;
     const S_IFDIR: u16 = 0o040000;
-    const S_IFLNK: u16 = 0o120000;
 
     // Create file mode
     let mode = S_IFREG | 0o644;
@@ -59,8 +58,6 @@ fn test_open_flags() {
     const O_WRONLY: i32 = 1;
     const O_RDWR: i32 = 2;
     const O_CREAT: i32 = 0o100;
-    const O_EXCL: i32 = 0o200;
-    const O_TRUNC: i32 = 0o1000;
 
     // Basic modes
     assert_eq!(O_RDONLY, 0);
@@ -75,14 +72,9 @@ fn test_open_flags() {
 /// Test directory entry types
 #[test]
 fn test_dirent_types() {
-    const DT_UNKNOWN: u8 = 0;
-    const DT_FIFO: u8 = 1;
-    const DT_CHR: u8 = 2;
     const DT_DIR: u8 = 4;
-    const DT_BLK: u8 = 6;
     const DT_REG: u8 = 8;
     const DT_LNK: u8 = 10;
-    const DT_SOCK: u8 = 12;
 
     // Verify types
     assert_eq!(DT_REG, 8);
@@ -116,6 +108,9 @@ fn test_stat_fields() {
     assert_eq!(file_stat.st_ino, 100);
     assert_eq!(file_stat.st_nlink, 1);
     assert_eq!(file_stat.st_uid, 1000);
+    assert_eq!(file_stat.st_gid, 1000);
+    assert_eq!(file_stat.st_dev, 0x200);
+    assert_eq!(file_stat.st_mode, 0o100644);
 }
 
 /// Test link operations
@@ -134,6 +129,7 @@ fn test_link_operations() {
     // Create hard link
     inode.link_count += 1;
     assert_eq!(inode.link_count, 2);
+    assert_eq!(inode.ino, 100);
 
     // Remove link
     inode.link_count -= 1;
@@ -234,6 +230,8 @@ fn test_mount_operations() {
     ];
 
     assert_eq!(mounts.len(), 2);
+    assert_eq!(mounts[0].mount_point, "/");
+    assert_eq!(mounts[1].mount_point, "/home");
     assert!(mounts[0].device.is_none()); // Root has no device
     assert!(mounts[1].device.is_some()); // /home has device
 }
@@ -243,7 +241,6 @@ fn test_mount_operations() {
 fn test_file_locks() {
     const LOCK_SH: u32 = 1;
     const LOCK_EX: u32 = 2;
-    const LOCK_UN: u32 = 8;
     const LOCK_NB: u32 = 4;
 
     // Shared lock
@@ -272,13 +269,10 @@ fn test_rename_operations() {
 /// Test truncate operations
 #[test]
 fn test_truncate() {
-    let mut file_size: i64 = 1024;
-
-    // Truncate to smaller size
-    file_size = 512;
-    assert_eq!(file_size, 512);
-
-    // Extend (sparse)
-    file_size = 2048;
-    assert_eq!(file_size, 2048);
+    let mut bytes = vec![1; 1024];
+    bytes.truncate(512);
+    assert_eq!(bytes.len(), 512);
+    bytes.resize(2048, 0);
+    assert!(bytes[..512].iter().all(|&byte| byte == 1));
+    assert!(bytes[512..].iter().all(|&byte| byte == 0));
 }

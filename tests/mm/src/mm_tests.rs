@@ -7,7 +7,6 @@ fn test_frame_alloc() {
 
     // Simulate frame allocator
     let mut next_frame = 0x100000usize; // Start after BIOS area
-    let mut free_frames: Vec<usize> = vec![];
 
     fn alloc_frame(next: &mut usize) -> Option<usize> {
         let frame = *next;
@@ -30,7 +29,6 @@ fn test_frame_alloc() {
 /// Test frame allocation with free list
 #[test]
 fn test_frame_free_list() {
-    const PAGE_SIZE: usize = 4096;
 
     let mut free_list = vec![0x100000usize, 0x101000usize, 0x102000usize];
 
@@ -278,7 +276,7 @@ fn test_munmap() {
     // Unmap middle region
     let addr = 0x401000usize;
 
-    regions.retain(|r| r.start != addr);
+    regions.retain(|region| !(region.start..region.end).contains(&addr));
     assert_eq!(regions.len(), 2);
     assert!(regions.iter().all(|r| r.start != addr));
 }
@@ -310,6 +308,7 @@ fn test_mprotect() {
     // Make executable
     region.prot = PROT_READ | PROT_EXEC;
     assert_eq!(region.prot, PROT_READ | PROT_EXEC);
+    assert_eq!(region.end - region.start, 0x1000);
 }
 
 /// Test brk/sbrk behavior
@@ -391,6 +390,9 @@ fn test_vm_area() {
         file_offset: None,
     };
 
+    assert_eq!(anon.end - anon.start, 0x1000);
+    assert_eq!(anon.flags & 0x20, 0x20);
+    assert_eq!(anon.prot & 0x2, 0x2);
     assert!(anon.file_offset.is_none());
 
     // File-backed mapping
@@ -412,7 +414,7 @@ fn test_aslr() {
 
     fn random_base(base: u64, range: u64) -> u64 {
         // Simulate randomization (base + small offset)
-        base + 0x1000
+        base + (range / 256).clamp(1, 0x1000)
     }
 
     let stack_base = 0x00007FFF_FFFF_F000u64;

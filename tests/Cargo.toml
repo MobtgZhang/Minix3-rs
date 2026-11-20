@@ -22,12 +22,9 @@ authors = ["Minix3-Rust Contributors"]
 [workspace.dependencies]
 spin = "0.10"
 common = { path = "../source/crates/common" }
-ipc = { path = "../source/crates/ipc" }
-kernel = { path = "../source/crates/kernel" }
 
 # Test framework dependencies
 proptest = "1.5"
-trybuild = "1.0"
 
 [profile.release]
 opt-level = 3

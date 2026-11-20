@@ -99,28 +99,9 @@ fn test_posix_signals() {
     // Standard POSIX signals
 
     // Signal numbers
-    const SIGHUP: u32 = 1;
-    const SIGINT: u32 = 2;
-    const SIGQUIT: u32 = 3;
-    const SIGILL: u32 = 4;
-    const SIGTRAP: u32 = 5;
-    const SIGABRT: u32 = 6;
-    const SIGBUS: u32 = 7;
-    const SIGFPE: u32 = 8;
     const SIGKILL: u32 = 9;
-    const SIGUSR1: u32 = 10;
-    const SIGSEGV: u32 = 11;
-    const SIGUSR2: u32 = 12;
-    const SIGPIPE: u32 = 13;
-    const SIGALRM: u32 = 14;
-    const SIGTERM: u32 = 15;
-    const SIGSTKFLT: u32 = 16;
     const SIGCHLD: u32 = 17;
-    const SIGCONT: u32 = 18;
     const SIGSTOP: u32 = 19;
-    const SIGTSTP: u32 = 20;
-    const SIGTTIN: u32 = 21;
-    const SIGTTOU: u32 = 22;
 
     // Verify signal numbers
     assert_eq!(SIGKILL, 9);
@@ -136,9 +117,6 @@ fn test_posix_signals() {
 /// Test POSIX memory operations
 #[test]
 fn test_posix_memory_operations() {
-    // mmap/munmap
-    const MAP_FAILED: usize = !0usize; // (void*)-1
-
     // Page size should be power of 2
     const PAGE_SIZE: usize = 4096;
     assert_eq!(PAGE_SIZE & (PAGE_SIZE - 1), 0);
@@ -153,7 +131,6 @@ fn test_posix_memory_operations() {
     assert!(MAP_ANONYMOUS & MAP_FIXED == 0);
 
     // mprotect prot
-    const PROT_NONE: usize = 0x0;
     const PROT_READ: usize = 0x1;
     const PROT_WRITE: usize = 0x2;
     const PROT_EXEC: usize = 0x4;
@@ -166,13 +143,6 @@ fn test_posix_memory_operations() {
 fn test_posix_ipc() {
     // POSIX message queue
     // mq_open, mq_send, mq_receive, mq_close, mq_unlink
-
-    // mq_open flags
-    const O_CREAT: i32 = 0o100;
-    const O_EXCL: i32 = 0o200;
-    const O_RDONLY: i32 = 0;
-    const O_WRONLY: i32 = 1;
-    const O_RDWR: i32 = 2;
 
     // Test basic IPC semantics
     // Messages should be FIFO
@@ -195,27 +165,17 @@ fn test_posix_ipc() {
 fn test_posix_permissions() {
     // File mode bits
     const S_IRWXU: u16 = 0o700; // User read/write/execute
-    const S_IRUSR: u16 = 0o400; // User read
-    const S_IWUSR: u16 = 0o200; // User write
-    const S_IXUSR: u16 = 0o100; // User execute
 
-    const S_IRWXG: u16 = 0o070; // Group read/write/execute
     const S_IRGRP: u16 = 0o040; // Group read
-    const S_IWGRP: u16 = 0o020; // Group write
     const S_IXGRP: u16 = 0o010; // Group execute
 
-    const S_IRWXO: u16 = 0o007; // Others read/write/execute
     const S_IROTH: u16 = 0o004; // Others read
-    const S_IWOTH: u16 = 0o002; // Others write
     const S_IXOTH: u16 = 0o001; // Others execute
 
     // File type bits
     const S_IFMT: u16 = 0o170000;
     const S_IFREG: u16 = 0o100000; // Regular file
     const S_IFDIR: u16 = 0o040000; // Directory
-    const S_IFLNK: u16 = 0o120000; // Symbolic link
-    const S_IFIFO: u16 = 0o010000; // FIFO
-    const S_IFSOCK: u16 = 0o140000; // Socket
 
     // Create mode 0755 (rwxr-xr-x)
     let mode = S_IFREG | S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH;
@@ -237,8 +197,6 @@ fn test_posix_time() {
 
     const CLOCK_REALTIME: i32 = 0;
     const CLOCK_MONOTONIC: i32 = 1;
-    const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
-    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 
     assert_eq!(CLOCK_REALTIME, 0);
     assert_eq!(CLOCK_MONOTONIC, 1);

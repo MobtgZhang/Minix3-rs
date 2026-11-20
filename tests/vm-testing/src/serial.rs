@@ -46,38 +46,20 @@ mod regs {
     pub const MODEM_CTRL: u16 = 4;
     /// Line status register
     pub const LINE_STATUS: u16 = 5;
-    /// Modem status register
-    pub const MODEM_STATUS: u16 = 6;
 }
 
 /// Line status register bits
 mod lsr {
     /// Data ready
     pub const DR: u8 = 1 << 0;
-    /// Overrun error
-    pub const OE: u8 = 1 << 1;
-    /// Parity error
-    pub const PE: u8 = 1 << 2;
-    /// Framing error
-    pub const FE: u8 = 1 << 3;
-    /// Break interrupt
-    pub const BI: u8 = 1 << 4;
     /// Transmitter holding register empty
     pub const THRE: u8 = 1 << 5;
-    /// Transmitter empty
-    pub const TEMT: u8 = 1 << 6;
 }
 
 /// Line control register bits
 mod lcr {
-    /// Word length select bits
-    pub const WORD_LEN: u8 = 0b11;
     /// Stop bit select (0: 1 stop bit, 1: 2 stop bits)
     pub const STOP: u8 = 1 << 2;
-    /// Parity select bits
-    pub const PARITY: u8 = 0b111 << 3;
-    /// Break control
-    pub const BREAK: u8 = 1 << 6;
     /// Divisor latch access bit
     pub const DLAB: u8 = 1 << 7;
 }
@@ -95,6 +77,7 @@ impl SerialWriter {
 
     /// Initialize the serial port
     pub fn init(&mut self, config: SerialConfig) {
+        self.port = config.port;
         // Disable interrupts
         self.outb(regs::INT_EN, 0x00);
 
@@ -121,7 +104,7 @@ impl SerialWriter {
         };
         self.outb(
             regs::LINE_CTRL,
-            word_len | stop | parity_val,
+            word_len | stop | (parity_val << 3),
         );
 
         // Enable FIFO, clear receive and transmit FIFOs
@@ -182,18 +165,18 @@ impl SerialWriter {
 
     /// Output a byte to an I/O port (x86 specific)
     #[inline]
-    fn outb(&mut self, port: u16, value: u8) {
+    fn outb(&mut self, register: u16, value: u8) {
         unsafe {
-            core::arch::asm!("out dx, al", in("al") value, in("dx") port);
+            core::arch::asm!("out dx, al", in("al") value, in("dx") (self.port + register));
         }
     }
 
     /// Input a byte from an I/O port (x86 specific)
     #[inline]
-    fn inb(&mut self, port: u16) -> u8 {
+    fn inb(&mut self, register: u16) -> u8 {
         let value: u8;
         unsafe {
-            core::arch::asm!("in al, dx", in("dx") port, out("al") value);
+            core::arch::asm!("in al, dx", in("dx") (self.port + register), out("al") value);
         }
         value
     }
@@ -248,10 +231,10 @@ impl SerialReader {
     }
 
     #[inline]
-    fn inb(&mut self, port: u16) -> u8 {
+    fn inb(&mut self, register: u16) -> u8 {
         let value: u8;
         unsafe {
-            core::arch::asm!("in al, dx", in("dx") port, out("al") value);
+            core::arch::asm!("in al, dx", in("dx") (self.port + register), out("al") value);
         }
         value
     }

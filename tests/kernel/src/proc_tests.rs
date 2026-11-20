@@ -52,7 +52,6 @@ fn test_slot_calculation() {
     assert!(system_slot < first_user_slot);
 
     // Calculate child endpoint - using wrapping to avoid overflow
-    let parent_slot = 5;
     let child_slot = 10;
     let base_ep: u32 = 0xFFFF_FF00; // Base for child endpoints
 
@@ -68,7 +67,6 @@ fn test_slot_calculation() {
 /// Test signal bitmask operations
 #[test]
 fn test_signal_bitmask() {
-    const NSIG: u32 = 32;
 
     // Signal pending mask
     let mut pending: u32 = 0;
@@ -98,8 +96,8 @@ fn test_signal_bitmask() {
 /// Test signal mask operations
 #[test]
 fn test_signal_mask() {
-    let mut pending: u32 = 0b00000000000000000000000001010101; // Some signals pending
-    let mut mask: u32 = 0b00000000000000000000000000110011; // Block some signals
+    let pending: u32 = 0b00000000000000000000000001010101; // Some signals pending
+    let mask: u32 = 0b00000000000000000000000000110011; // Block some signals
 
     // Effective pending = pending & !mask
     let effective = pending & !mask;
@@ -183,6 +181,8 @@ fn test_credentials() {
     // Root check
     assert_eq!(creds.uid, 0);
     assert_eq!(creds.euid, 0);
+    assert_eq!(creds.gid, 0);
+    assert_eq!(creds.egid, 0);
 
     // Non-root process
     let user_creds = Credentials {
@@ -236,7 +236,7 @@ fn test_context_structure() {
     // x86_64 specific context
     #[cfg(target_arch = "x86_64")]
     {
-        #[derive(Debug, Clone, Copy)]
+        #[repr(C)]
         struct X86_64Context {
             rip: u64,
             rsp: u64,
@@ -279,8 +279,13 @@ fn test_context_structure() {
             rflags: 0,
         };
 
-        // Verify structure size (18 u64 fields)
-        assert!(core::mem::size_of::<X86_64Context>() > 0);
+        let X86_64Context {
+            rip, rsp, rax, rbx, rcx, rdx, rsi, rdi, rbp,
+            r8, r9, r10, r11, r12, r13, r14, r15, rflags,
+        } = ctx;
+        assert_eq!((rip, rsp), (0x401000, 0x7FFF_FFFF_F000));
+        assert_eq!([rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13, r14, r15, rflags], [0; 16]);
+        assert_eq!(core::mem::size_of::<X86_64Context>(), 18 * core::mem::size_of::<u64>());
     }
 }
 
@@ -403,7 +408,7 @@ fn test_fork_return() {
     };
 
     // Parent receives child's PID
-    assert!(result.parent_ret > 0);
+    assert_eq!(result.parent_ret as usize, result.child_slot);
 
     // Child receives 0
     assert_eq!(result.child_ret, 0);

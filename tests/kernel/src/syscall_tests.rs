@@ -1,6 +1,5 @@
 //! Tests for system call numbers and dispatch constants.
 
-use common::consts::*;
 
 /// Test basic syscall numbers
 #[test]

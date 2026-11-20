@@ -6,8 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 common.workspace = true
-ipc.workspace = true
-kernel.workspace = true
+ipc = { path = "../../source/crates/ipc" }
+kernel = { path = "../../source/crates/kernel" }
 
 [profile.release]
 lto = true

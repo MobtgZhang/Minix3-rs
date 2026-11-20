@@ -16,6 +16,7 @@ mod kernel_ipc;
 #[test]
 fn notification_survives_an_occupied_mailbox() {
     use common::{Endpoint, RawMessage};
+    kernel_ipc::init();
     let dest = Endpoint::new(201);
     let sender = Endpoint::new(7);
     let mut message = RawMessage::zeroed();

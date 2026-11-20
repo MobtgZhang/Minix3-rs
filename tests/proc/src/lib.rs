@@ -10,3 +10,4 @@
 #![cfg(test)]
 
 mod process_tests;
+mod sched_tests;

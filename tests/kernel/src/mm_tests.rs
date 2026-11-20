@@ -41,8 +41,6 @@ fn test_memory_region() {
     // Simulate MemoryRegion struct behavior
     let start: usize = 0x400000;
     let end: usize = 0x401000;
-    let prot: usize = 0x1 | 0x2; // READ | WRITE
-    let flags: usize = 0x20; // ANONYMOUS
 
     let size = end - start;
     assert_eq!(size, 0x1000); // One page
@@ -118,8 +116,6 @@ fn test_stack_addresses() {
 fn test_heap_addresses() {
     // User base for 32-bit (i386)
     let user_base_32: u32 = 0x08000000;
-    // User base for 64-bit
-    let user_base_64: u64 = 0x40000000;
 
     // Initial heap after code (using 32-bit example)
     let code_end: u32 = 0x08040000;
@@ -187,6 +183,7 @@ fn test_frame_ref_counting() {
     }
 
     assert_eq!(ref_counts[0].1, 1);
+    assert_eq!(count, 1);
 }
 
 /// Test page table entry flags
@@ -204,6 +201,7 @@ fn test_pte_flags() {
     assert_eq!(present, 0x1);
     assert_eq!(writable, 0x2);
     assert_eq!(user, 0x4);
+    assert_eq!(accessed | dirty, 0x60);
 
     // Common combinations
     let rw = present | writable;
@@ -279,6 +277,8 @@ fn test_address_space() {
 
     assert!(is_canonical(addr1));
     assert!(is_canonical(addr2));
+    assert!(is_canonical(user_base));
+    assert_eq!(addr2, kernel_base);
 
     // Non-canonical address
     let bad_addr = 0x0000FFFF_FFFF_FFFFu64;
@@ -312,7 +312,7 @@ fn test_region_tracking() {
     let find_addr = 0x400500;
     let found = regions.iter().find(|r| {
         if let Some(ref reg) = r {
-            reg.start <= find_addr && find_addr < reg.end
+            reg.used && reg.start <= find_addr && find_addr < reg.end
         } else {
             false
         }
