@@ -4,7 +4,7 @@
 //! the C mproc structure in Minix3.
 
 use bitflags::bitflags;
-use spin::Mutex;
+use spin::{Mutex, MutexGuard};
 
 /// Maximum number of supplemental groups
 pub const NGROUPS_MAX: usize = 32;
@@ -21,8 +21,8 @@ pub const MP_MAGIC: u32 = 0xC0FFEE0;
 /// Number of interval timers per process
 pub const NR_ITIMERS: usize = 3;
 
-/// Process flags matching C mproc flags
 bitflags! {
+    /// Process flags matching C mproc flags
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ProcFlags: u32 {
         /// Set when 'mproc' slot in use
@@ -66,8 +66,8 @@ bitflags! {
     }
 }
 
-/// Trace flags for debugger control
 bitflags! {
+    /// Trace flags for debugger control
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct TraceFlags: u32 {
         /// Trace this process
@@ -81,50 +81,6 @@ bitflags! {
 
 /// Signal set type (simplified - 32 signals)
 pub type SigSet = u32;
-
-/// Interval timer types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ItimerType {
-    Real = 0,
-    Virtual = 1,
-    Profile = 2,
-}
-
-/// Interval timer structure
-#[derive(Debug, Clone, Copy, Default)]
-#[repr(C)]
-pub struct IntervalTimer {
-    /// Repetition interval
-    pub interval_ticks: u32,
-    /// Current value (ticks remaining)
-    pub value_ticks: u32,
-}
-
-/// Per-process signal action
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct SigAction {
-    /// Handler address (0 = default, u64::MAX = ignore)
-    pub handler: u64,
-    /// Flags (SA_RESTART, SA_SIGINFO, etc.)
-    pub flags: u64,
-    /// Restorer function for RT signals
-    pub restorer: u64,
-    /// Signal mask during handler execution
-    pub mask: u64,
-}
-
-impl SigAction {
-    pub const fn default() -> Self {
-        Self {
-            handler: 0,
-            flags: 0,
-            restorer: 0,
-            mask: 0,
-        }
-    }
-}
 
 /// Extended process table entry (equivalent to C struct mproc)
 ///
@@ -302,7 +258,7 @@ impl MProc {
         proc.mp_procgrp = 1;
         proc.mp_sid = 1;  // Init is session leader
         proc.mp_flags = ProcFlags::IN_USE | ProcFlags::PRIV_PROC;
-        proc.mp_name[..5].copy_from_slice(b"init\0");
+        proc.set_name(b"init");
         proc.mp_magic = MP_MAGIC;
         proc
     }
@@ -329,18 +285,6 @@ impl MProc {
     #[inline]
     pub fn is_stopped(&self) -> bool {
         self.mp_flags.contains(ProcFlags::PROC_STOPPED)
-    }
-
-    /// Check if the process is tainted (executed setuid/setgid)
-    #[inline]
-    pub fn is_tainted(&self) -> bool {
-        self.mp_flags.contains(ProcFlags::TAINTED)
-    }
-
-    /// Check if the process is privileged (system process)
-    #[inline]
-    pub fn is_priv(&self) -> bool {
-        self.mp_flags.contains(ProcFlags::PRIV_PROC)
     }
 
     /// Set the process name
@@ -379,15 +323,6 @@ impl MProc {
         self.mp_ignore |= 1 << 17;
     }
 
-    /// Check if signal is blocked for this process
-    #[inline]
-    pub fn is_signal_blocked(&self, sig: u32) -> bool {
-        if sig >= 32 {
-            return false;
-        }
-        (self.mp_sigmask & (1 << sig)) != 0
-    }
-
     /// Check if signal is ignored for this process
     #[inline]
     pub fn is_signal_ignored(&self, sig: u32) -> bool {
@@ -405,20 +340,6 @@ impl MProc {
         }
     }
 
-    /// Clear a pending signal
-    #[inline]
-    pub fn clear_pending_signal(&mut self, sig: u32) {
-        if sig < 32 {
-            self.mp_sigpending &= !(1 << sig);
-        }
-    }
-
-    /// Get pending signals (excluding blocked)
-    #[inline]
-    pub fn get_pending_signals(&self) -> SigSet {
-        self.mp_sigpending & !self.mp_sigmask
-    }
-
     /// Check if process has a tracer
     #[inline]
     pub fn has_tracer(&self) -> bool {
@@ -427,144 +348,76 @@ impl MProc {
 
     /// Set supplemental groups
     pub fn set_groups(&mut self, groups: &[u32], ngroups: i32) {
-        let count = (ngroups as usize).min(NGROUPS_MAX);
+        let count = (ngroups.max(0) as usize).min(groups.len()).min(NGROUPS_MAX);
+        self.mp_sgroups.fill(0);
         self.mp_sgroups[..count].copy_from_slice(&groups[..count]);
         self.mp_ngroups = count as i32;
     }
 }
 
-/// Process table
-pub static mut MPROCS: [MProc; MAX_PROCS] = {
-    const E: MProc = MProc::empty();
-    [E; MAX_PROCS]
-};
-
-/// Next PID to allocate
-static mut NEXT_PID: u32 = 1;
-
-/// Number of processes currently in use
-static mut PROCS_IN_USE: u32 = 0;
-
-/// Get mutable reference to process table
-pub fn get_mprocs_mut() -> &'static mut [MProc; MAX_PROCS] {
-    unsafe { &mut MPROCS }
+pub(crate) struct ProcessTable {
+    pub(crate) slots: [MProc; MAX_PROCS],
+    next_pid: u32,
 }
 
-/// Get mutable reference to next PID counter
-pub fn get_next_pid_mut() -> &'static mut u32 {
-    unsafe { &mut NEXT_PID }
-}
-
-/// Get mutable reference to process count
-pub fn get_procs_in_use_mut() -> &'static mut u32 {
-    unsafe { &mut PROCS_IN_USE }
-}
-
-/// Get immutable reference to process table
-pub fn get_mprocs() -> &'static [MProc; MAX_PROCS] {
-    unsafe { &MPROCS }
-}
-
-/// Find process by PID
-pub fn find_by_pid(pid: u32) -> Option<&'static MProc> {
-    unsafe {
-        for p in MPROCS.iter() {
-            if p.mp_pid == pid && p.is_in_use() {
-                return Some(p);
-            }
+impl ProcessTable {
+    const fn new() -> Self {
+        Self {
+            slots: [const { MProc::empty() }; MAX_PROCS],
+            next_pid: 1,
         }
     }
-    None
-}
 
-/// Find process by PID (mutable)
-pub fn find_by_pid_mut(pid: u32) -> Option<&'static mut MProc> {
-    unsafe {
-        for p in MPROCS.iter_mut() {
-            if p.mp_pid == pid && p.is_in_use() {
-                return Some(p);
-            }
-        }
+    pub(crate) fn slot_by_endpoint(&self, endpoint: u32) -> Option<usize> {
+        self.slots.iter().position(|proc| proc.is_in_use() && proc.mp_endpoint == endpoint)
     }
-    None
-}
 
-/// Find process by endpoint
-pub fn find_by_endpoint(endpoint: u32) -> Option<&'static MProc> {
-    unsafe {
-        for p in MPROCS.iter() {
-            if p.mp_endpoint == endpoint && p.is_in_use() {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
-/// Find process by endpoint (mutable)
-pub fn find_by_endpoint_mut(endpoint: u32) -> Option<&'static mut MProc> {
-    unsafe {
-        for p in MPROCS.iter_mut() {
-            if p.mp_endpoint == endpoint && p.is_in_use() {
-                return Some(p);
-            }
-        }
-    }
-    None
-}
-
-/// Allocate a new PID
-pub fn alloc_pid() -> Option<u32> {
-    unsafe {
-        // Simple linear search for free PID
-        let start = NEXT_PID;
+    pub(crate) fn alloc_pid(&mut self) -> u32 {
         loop {
-            let pid = NEXT_PID;
-            NEXT_PID = NEXT_PID.wrapping_add(1);
-
-            // Check if PID is in use
-            let mut found = false;
-            for p in MPROCS.iter() {
-                if p.mp_pid == pid && p.is_in_use() {
-                    found = true;
-                    break;
-                }
-            }
-
-            if !found {
-                return Some(pid);
-            }
-
-            // Prevent infinite loop if table is full
-            if NEXT_PID == start {
-                return None;
+            let pid = self.next_pid;
+            self.next_pid = pid.wrapping_add(1).max(1);
+            if !self.slots.iter().any(|proc| proc.is_in_use() && proc.mp_pid == pid) {
+                return pid;
             }
         }
     }
-}
 
-/// Allocate a free slot in the process table
-pub fn alloc_slot() -> Option<&'static mut MProc> {
-    unsafe {
-        for p in MPROCS.iter_mut() {
-            if !p.is_in_use() {
-                *p = MProc::empty();
-                p.mp_flags = ProcFlags::IN_USE;
-                return Some(p);
-            }
-        }
+    pub(crate) fn free_slot_index(&self) -> Option<usize> {
+        self.slots.iter().position(|proc| !proc.is_in_use())
     }
-    None
+
+    pub(crate) fn count_active(&self) -> usize {
+        self.slots.iter().filter(|proc| proc.is_in_use()).count()
+    }
 }
 
-/// Free a process slot
-pub fn free_slot(proc: &mut MProc) {
-    *proc = MProc::empty();
+static PROCESS_TABLE: Mutex<ProcessTable> = Mutex::new(ProcessTable::new());
+
+pub(crate) fn lock_process_table() -> MutexGuard<'static, ProcessTable> {
+    PROCESS_TABLE.lock()
 }
 
-/// Count active processes
-pub fn count_active() -> usize {
-    unsafe {
-        MPROCS.iter().filter(|p| p.is_in_use()).count()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_distinguishes_empty_slots_and_live_endpoints() {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.slot_by_endpoint(0), None);
+        assert_eq!(table.free_slot_index(), Some(0));
+        table.slots[0] = MProc::new_init(18);
+        assert_eq!(table.slot_by_endpoint(18), Some(0));
+        assert_eq!(table.count_active(), 1);
+        assert_eq!(table.free_slot_index(), Some(1));
+    }
+
+    #[test]
+    fn pid_allocation_skips_live_pids_and_zero_on_wrap() {
+        let mut table = ProcessTable::new();
+        table.slots[0] = MProc::new_init(18);
+        table.next_pid = u32::MAX;
+        assert_eq!(table.alloc_pid(), u32::MAX);
+        assert_eq!(table.alloc_pid(), 2);
     }
 }

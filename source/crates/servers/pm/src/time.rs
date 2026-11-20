@@ -3,8 +3,6 @@
 //! Provides handlers for time, gettimeofday, settimeofday, clock_gettime,
 //! clock_settime, clock_getres, itimer, getrusage, and ptrace.
 
-#![allow(unused_variables)]
-
 use common::consts::{HZ, SYSTEM_ENDPOINT};
 use common::error::Error;
 use common::message::callnr;
@@ -52,7 +50,7 @@ fn ticks_to_timeval(ticks: u64) -> (u32, u32) {
 /// Get current time of day. This scaffold has no RTC or time-of-day
 /// daemon, so the value is derived from the kernel uptime (monotonic time
 /// since boot) until a clock server maintains wall-clock time.
-pub fn do_gettimeofday(msg: &RawMessage) -> (i32, RawMessage) {
+pub fn do_gettimeofday() -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_GETTIMEOFDAY);
     let ticks = uptime_ticks();
@@ -65,7 +63,7 @@ pub fn do_gettimeofday(msg: &RawMessage) -> (i32, RawMessage) {
 /// Handle PM_SETTIMEOFDAY (0x041).
 ///
 /// Set current time of day.
-pub fn do_settimeofday(msg: &RawMessage) -> (i32, RawMessage) {
+pub fn do_settimeofday() -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_SETTIMEOFDAY);
     reply.set_u32(4, 0); // success
@@ -105,7 +103,7 @@ pub fn do_clock_gettime(msg: &RawMessage) -> (i32, RawMessage) {
 /// Handle PM_CLOCK_SETTIME (0x045).
 ///
 /// Set time for a specific clock.
-pub fn do_clock_settime(msg: &RawMessage) -> (i32, RawMessage) {
+pub fn do_clock_settime() -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_CLOCK_SETTIME);
     reply.set_u32(4, 0); // success
@@ -137,7 +135,7 @@ pub fn do_clock_getres(msg: &RawMessage) -> (i32, RawMessage) {
 /// Handle PM_ITIMER (0x036).
 ///
 /// Handle interval timer operations.
-pub fn do_itimer(msg: &RawMessage) -> (i32, RawMessage) {
+pub fn do_itimer() -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_ITIMER);
     reply.set_u32(4, 0); // success
@@ -148,7 +146,7 @@ pub fn do_itimer(msg: &RawMessage) -> (i32, RawMessage) {
 /// Handle PM_GETITIMER (0x042).
 ///
 /// Get interval timer value.
-pub fn do_getitimer(msg: &RawMessage) -> (i32, RawMessage) {
+pub fn do_getitimer() -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_GETITIMER);
     reply.set_u32(4, 0);  // it_interval.tv_sec
@@ -161,7 +159,7 @@ pub fn do_getitimer(msg: &RawMessage) -> (i32, RawMessage) {
 /// Handle PM_SETITIMER (0x043).
 ///
 /// Set interval timer value.
-pub fn do_setitimer(msg: &RawMessage) -> (i32, RawMessage) {
+pub fn do_setitimer() -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_SETITIMER);
     reply.set_u32(4, 0); // success
@@ -176,38 +174,11 @@ pub fn do_getrusage(msg: &RawMessage) -> (i32, RawMessage) {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(callnr::PM_GETRUSAGE);
     
-    let who = msg.get_u32(4) as i32;
-    
-    // Return resource usage for the specified process
-    // For now, return minimal info
-    match who {
-        0 => { /* RUSAGE_SELF */ }
-        -1 => { /* RUSAGE_CHILDREN */ }
-        _ => {}
+    if !matches!(msg.get_u32(4) as i32, 0 | -1) {
+        reply.set_u32(4, Error::Inval.errno() as u32);
+        return (Error::Inval.errno(), reply);
     }
-    
-    // Fill in rusage structure (simplified)
-    reply.set_u32(4, 0);   // ru_utime.tv_sec
-    reply.set_u32(8, 0);   // ru_utime.tv_usec
-    reply.set_u32(12, 0);  // ru_stime.tv_sec
-    reply.set_u32(16, 0);  // ru_stime.tv_usec
-    reply.set_u32(20, 0);  // ru_maxrss
-    reply.set_u32(24, 0);  // ru_ixrss
-    reply.set_u32(28, 0);  // ru_idrss
-    reply.set_u32(32, 0);   // ru_isrss
-    reply.set_u32(36, 0);  // ru_minflt
-    reply.set_u32(40, 0);  // ru_cminflt
-    reply.set_u32(44, 0);  // ru_majflt
-    reply.set_u32(48, 0);  // ru_cmajflt
-    reply.set_u32(52, 0);  // ru_nswap
-    reply.set_u32(56, 0);  // ru_inblock
-    reply.set_u32(60, 0);  // ru_oublock
-    reply.set_u32(64, 0);  // ru_msgsnd
-    reply.set_u32(68, 0);  // ru_msgrcv
-    reply.set_u32(72, 0);  // ru_nsignals
-    reply.set_u32(76, 0);  // ru_nvcsw
-    reply.set_u32(80, 0);  // ru_nivcsw
-    
+
     (0, reply)
 }
 
@@ -231,31 +202,6 @@ pub const PTRACE_SETFPREGS: u32 = 15;
 pub const PTRACE_ATTACH: u32 = 16;
 pub const PTRACE_DETACH: u32 = 17;
 pub const PTRACE_SYSCALL: u32 = 24;
-
-/// Tracee state
-#[derive(Debug, Clone, Copy)]
-pub enum TraceState {
-    NotTraced,
-    Traced,
-    Stopped,
-}
-
-/// Process trace information
-pub struct TraceInfo {
-    pub state: TraceState,
-    pub stop_signal: u32,
-    pub exit_code: i32,
-}
-
-impl Default for TraceInfo {
-    fn default() -> Self {
-        Self {
-            state: TraceState::NotTraced,
-            stop_signal: 0,
-            exit_code: 0,
-        }
-    }
-}
 
 /// Handle PM_PTRACE (0x035).
 ///

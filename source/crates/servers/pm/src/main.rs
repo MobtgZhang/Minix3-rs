@@ -7,8 +7,8 @@
 //! `libsys::sys_exec` syscall. Real Minix routes the actual mmap
 //! work through VM; we just update the bookkeeping.
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
 mod proc;
 mod sigaction;
@@ -18,6 +18,7 @@ mod time;
 mod ipc;
 mod exec;
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
@@ -38,23 +39,8 @@ use common::{Endpoint, RawMessage};
 use common::info;
 use servers_common::run_server;
 
-use crate::proc::{MProc, ProcFlags, get_mprocs_mut, find_by_endpoint_mut, count_active,
-                  MP_MAGIC, NGROUPS_MAX};
-use crate::ipc::{
-    nice_to_priority, priority_to_quantum, DEFAULT_USER_TIME_SLICE,
-    sched_init, sched_stop, sched_nice,
-    tell_vfs_fork, tell_vfs_exit, tell_vfs_exec,
-    tell_vm_fork, tell_vm_willexit, tell_vm_exit, tell_vm_clear,
-};
-use crate::time::{
-    PTRACE_TRACEME, PTRACE_PEEKTEXT, PTRACE_PEEKDATA, PTRACE_PEEKUSER,
-    PTRACE_POKETEXT, PTRACE_POKEDATA, PTRACE_POKEUSER,
-    PTRACE_CONT, PTRACE_KILL, PTRACE_SINGLESTEP,
-    PTRACE_GETREGS, PTRACE_SETREGS, PTRACE_GETFPREGS, PTRACE_SETFPREGS,
-    PTRACE_ATTACH, PTRACE_DETACH, PTRACE_SYSCALL,
-    TraceState, TraceInfo,
-    do_ptrace as time_do_ptrace,
-};
+use crate::proc::{lock_process_table, MProc};
+use crate::time::do_ptrace as time_do_ptrace;
 
 const PM_ENDPOINT: Endpoint = Endpoint::new(0x12);
 
@@ -103,42 +89,17 @@ impl PProc {
     }
 }
 
-/// Get mutable reference to process table.
-pub fn get_procs_mut() -> &'static mut [MProc; proc::MAX_PROCS] {
-    proc::get_mprocs_mut()
-}
-
-/// Get mutable reference to next PID counter.
-pub fn get_next_pid_mut() -> &'static mut u32 {
-    proc::get_next_pid_mut()
-}
-
 /// Initialize the process table with init process
 fn init_process_table() {
-    let procs = proc::get_mprocs_mut();
-    if let Some(init) = procs.first_mut() {
-        init.mp_endpoint = PM_ENDPOINT.0;
-        init.mp_pid = 1;
-        init.mp_parent = 0;
-        init.mp_realuid = 0;
-        init.mp_effuid = 0;
-        init.mp_svuid = 0;
-        init.mp_realgid = 0;
-        init.mp_effgid = 0;
-        init.mp_svgid = 0;
-        init.mp_procgrp = 1;
-        init.mp_sid = 1;  // Init is session leader
-        init.mp_flags = ProcFlags::IN_USE | ProcFlags::PRIV_PROC;
-        init.mp_magic = MP_MAGIC;
-        init.mp_name[..5].copy_from_slice(b"init\0");
-
-        common::info!(
-            "pm: init process table - pid={} ep={:?} pgrp={}",
-            init.mp_pid, init.mp_endpoint, init.mp_procgrp
-        );
-    }
+    let init = MProc::new_init(PM_ENDPOINT.0);
+    common::info!(
+        "pm: init process table - name={} pid={} ep={:?} pgrp={}",
+        init.get_name().unwrap_or("?"), init.mp_pid, init.mp_endpoint, init.mp_procgrp
+    );
+    lock_process_table().slots[0] = init;
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     info!("pm: process manager starting (endpoint {:?})", PM_ENDPOINT);
@@ -216,7 +177,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
 
         // ─── Credentials (uid/gid) ───────────────────────────────────────
         callnr::PM_MKNOD => {
-            let (_err, r) = credentials::do_mknod(msg);
+            let (_err, r) = credentials::do_mknod();
             Some(r)
         }
         callnr::PM_GETGID => {
@@ -280,7 +241,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             Some(r)
         }
         callnr::PM_GETSYSINFO => {
-            let (_err, r) = credentials::do_getsysinfo(msg);
+            let (_err, r) = credentials::do_getsysinfo();
             Some(r)
         }
 
@@ -294,7 +255,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             Some(r)
         }
         callnr::PM_SIGPENDING => {
-            let (_err, r) = sigaction::do_sigpending(msg);
+            let (_err, r) = sigaction::do_sigpending();
             Some(r)
         }
         callnr::PM_SIGPROCMASK => {
@@ -302,17 +263,17 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             Some(r)
         }
         callnr::PM_SIGRETURN => {
-            let (_err, r) = sigaction::do_sigreturn(msg);
+            let (_err, r) = sigaction::do_sigreturn();
             Some(r)
         }
 
         // ─── Time / Timer ────────────────────────────────────────────────
         callnr::PM_GETTIMEOFDAY => {
-            let (_err, r) = time::do_gettimeofday(msg);
+            let (_err, r) = time::do_gettimeofday();
             Some(r)
         }
         callnr::PM_SETTIMEOFDAY => {
-            let (_err, r) = time::do_settimeofday(msg);
+            let (_err, r) = time::do_settimeofday();
             Some(r)
         }
         callnr::PM_CLOCK_GETTIME => {
@@ -320,7 +281,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             Some(r)
         }
         callnr::PM_CLOCK_SETTIME => {
-            let (_err, r) = time::do_clock_settime(msg);
+            let (_err, r) = time::do_clock_settime();
             Some(r)
         }
         callnr::PM_CLOCK_GETRES => {
@@ -328,15 +289,15 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             Some(r)
         }
         callnr::PM_ITIMER => {
-            let (_err, r) = time::do_itimer(msg);
+            let (_err, r) = time::do_itimer();
             Some(r)
         }
         callnr::PM_GETITIMER => {
-            let (_err, r) = time::do_getitimer(msg);
+            let (_err, r) = time::do_getitimer();
             Some(r)
         }
         callnr::PM_SETITIMER => {
-            let (_err, r) = time::do_setitimer(msg);
+            let (_err, r) = time::do_setitimer();
             Some(r)
         }
 

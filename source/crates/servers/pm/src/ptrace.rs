@@ -13,7 +13,6 @@ use crate::time::{
     PTRACE_ATTACH, PTRACE_DETACH, PTRACE_SYSCALL,
     TraceState, TraceInfo,
 };
-use crate::proc::{MProc, get_mprocs_mut};
 
 /// Extended ptrace request types
 pub const PTRACE_TRACESYSGOOD: u32 = 0x100;

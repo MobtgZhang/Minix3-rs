@@ -7,11 +7,10 @@
 //! - Nice value and priority operations
 //! - Endpoint and process number lookups
 
-use crate::proc::{MProc, ProcFlags, get_mprocs_mut, find_by_endpoint, NGROUPS_MAX};
-use crate::ipc::{nice_to_priority, sched_nice};
+use crate::proc::{lock_process_table, ProcFlags};
+use crate::ipc::sched_nice;
 use common::error::Error;
 use common::message::callnr;
-use common::Endpoint;
 
 /// Maximum nice value
 pub const PRIO_MAX: i32 = 19;
@@ -26,7 +25,7 @@ pub fn do_getuid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     reply.set_m_type(callnr::PM_GETUID);
 
     let caller_ep = msg.get_u32(0);
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
 
     let mut ruid = 0u32;
     let mut euid = 0u32;
@@ -58,7 +57,7 @@ pub fn do_setuid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     let caller_ep = msg.get_u32(0);
     let new_uid = msg.get_u32(4);
 
-    let procs = get_mprocs_mut();
+    let procs = &mut lock_process_table().slots;
 
     for p in procs.iter_mut() {
         if p.mp_endpoint == caller_ep && p.is_in_use() {
@@ -101,7 +100,7 @@ pub fn do_seteuid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     let caller_ep = msg.get_u32(0);
     let new_euid = msg.get_u32(4);
 
-    let procs = get_mprocs_mut();
+    let procs = &mut lock_process_table().slots;
 
     for p in procs.iter_mut() {
         if p.mp_endpoint == caller_ep && p.is_in_use() {
@@ -129,7 +128,7 @@ pub fn do_getgid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     reply.set_m_type(callnr::PM_GETGID);
 
     let caller_ep = msg.get_u32(0);
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
 
     let mut rgid = 0u32;
     let mut egid = 0u32;
@@ -160,7 +159,7 @@ pub fn do_setgid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     let caller_ep = msg.get_u32(0);
     let new_gid = msg.get_u32(4);
 
-    let procs = get_mprocs_mut();
+    let procs = &mut lock_process_table().slots;
 
     for p in procs.iter_mut() {
         if p.mp_endpoint == caller_ep && p.is_in_use() {
@@ -196,7 +195,7 @@ pub fn do_setegid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     let caller_ep = msg.get_u32(0);
     let new_egid = msg.get_u32(4);
 
-    let procs = get_mprocs_mut();
+    let procs = &mut lock_process_table().slots;
 
     for p in procs.iter_mut() {
         if p.mp_endpoint == caller_ep && p.is_in_use() {
@@ -224,12 +223,12 @@ pub fn do_getpid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     reply.set_m_type(callnr::PM_GETPID);
 
     let caller_ep = msg.get_u32(0);
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
 
     let mut pid = 1u32;
     let mut ppid = 0u32;
 
-    for (idx, p) in procs.iter().enumerate() {
+    for p in procs.iter() {
         if p.mp_endpoint == caller_ep && p.is_in_use() {
             pid = p.mp_pid;
             if p.mp_parent >= 0 {
@@ -254,11 +253,11 @@ pub fn do_getppid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     reply.set_m_type(callnr::PM_GETPPID);
 
     let caller_ep = msg.get_u32(0);
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
 
     let mut ppid = 0u32;
 
-    for (idx, p) in procs.iter().enumerate() {
+    for p in procs.iter() {
         if p.mp_endpoint == caller_ep && p.is_in_use() {
             if p.mp_parent >= 0 {
                 if let Some(parent) = procs.get(p.mp_parent as usize) {
@@ -281,7 +280,7 @@ pub fn do_getpgrp(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     reply.set_m_type(callnr::PM_GETPGRP);
 
     let caller_ep = msg.get_u32(0);
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
 
     let mut pgrp = 1u32;
 
@@ -308,7 +307,7 @@ pub fn do_setpgrp(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     let pid = msg.get_u32(4);   // Target PID (0 means caller)
     let pgrp = msg.get_u32(8);  // Target pgrp (0 means pid)
 
-    let procs = get_mprocs_mut();
+    let procs = &mut lock_process_table().slots;
 
     // Find the target process
     let target_ep = if pid == 0 { caller_ep } else {
@@ -346,7 +345,7 @@ pub fn do_getpgid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     let caller_ep = msg.get_u32(0);
     let pid = msg.get_u32(4);  // Target PID (0 means caller)
 
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
 
     let mut pgrp = 1u32;
 
@@ -382,7 +381,7 @@ pub fn do_setpgid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     let pid = msg.get_u32(4);   // Target PID (0 means caller)
     let pgrp = msg.get_u32(8); // Target pgrp (0 means pid)
 
-    let procs = get_mprocs_mut();
+    let procs = &mut lock_process_table().slots;
 
     // Find the target process
     let mut target_pid = 0u32;
@@ -430,7 +429,7 @@ pub fn do_setsid(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     reply.set_m_type(callnr::PM_SETSID);
 
     let caller_ep = msg.get_u32(0);
-    let procs = get_mprocs_mut();
+    let procs = &mut lock_process_table().slots;
 
     for p in procs.iter_mut() {
         if p.mp_endpoint == caller_ep && p.is_in_use() {
@@ -512,7 +511,7 @@ pub fn do_nice(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     let caller_ep = msg.get_u32(0);
     let increment = msg.get_u32(4) as i32;
 
-    let procs = get_mprocs_mut();
+    let procs = &mut lock_process_table().slots;
 
     for p in procs.iter_mut() {
         if p.mp_endpoint == caller_ep && p.is_in_use() {
@@ -543,7 +542,7 @@ pub fn do_getepinfo(msg: &common::RawMessage) -> (i32, common::RawMessage) {
 
     let caller_ep = msg.get_u32(0);
 
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
 
     let mut pid = 0u32;
     let mut endpoint = 0u32;
@@ -574,7 +573,7 @@ pub fn do_getepinfo_pub(msg: &common::RawMessage) -> (i32, common::RawMessage) {
     let _caller_ep = msg.get_u32(0);
 
     // Similar to GETEPINFO but for public info
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
 
     let mut pid = 0u32;
     let mut endpoint = 0u32;
@@ -604,7 +603,7 @@ pub fn do_getprocnr(msg: &common::RawMessage) -> (i32, common::RawMessage) {
 
     let caller_ep = msg.get_u32(0);
 
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
 
     let mut proc_nr = -1isize;
 
@@ -622,11 +621,11 @@ pub fn do_getprocnr(msg: &common::RawMessage) -> (i32, common::RawMessage) {
 /// Handle PM_GETSYSINFO (0x063).
 ///
 /// Get system information.
-pub fn do_getsysinfo(msg: &common::RawMessage) -> (i32, common::RawMessage) {
+pub fn do_getsysinfo() -> (i32, common::RawMessage) {
     let mut reply = common::RawMessage::zeroed();
     reply.set_m_type(callnr::PM_GETSYSINFO);
 
-    let procs = get_mprocs_mut();
+    let procs = & lock_process_table().slots;
     let proc_count = procs.iter().filter(|p| p.is_in_use()).count() as u32;
 
     reply.set_u32(4, 0);
@@ -638,7 +637,7 @@ pub fn do_getsysinfo(msg: &common::RawMessage) -> (i32, common::RawMessage) {
 /// Handle PM_MKNOD (0x005).
 ///
 /// Create special device node.
-pub fn do_mknod(msg: &common::RawMessage) -> (i32, common::RawMessage) {
+pub fn do_mknod() -> (i32, common::RawMessage) {
     let mut reply = common::RawMessage::zeroed();
     reply.set_m_type(callnr::PM_MKNOD);
 

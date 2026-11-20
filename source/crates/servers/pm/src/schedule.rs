@@ -6,7 +6,7 @@
 //! - Nice value to priority conversion
 //! - Scheduling notifications
 
-use crate::proc::{MProc, ProcFlags, get_mprocs_mut, find_by_endpoint_mut};
+use crate::proc::{MProc, ProcFlags};
 use common::message::callnr;
 
 /// Scheduler endpoint
