@@ -6,8 +6,6 @@
 
 use spin::{Lazy, Mutex};
 use common::error::Error;
-use crate::vnode;
-use crate::filedes;
 use crate::comm::errors as errors;
 
 /// Maximum number of sockets per process
@@ -79,33 +77,33 @@ impl AddressFamily {
 /// Socket protocol
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SocketProtocol {
-    IPPROTO_IP,    // 0
-    IPPROTO_ICMP,  // 1
-    IPPROTO_TCP,   // 6
-    IPPROTO_UDP,   // 17
-    IPPROTO_ICMPV6, // 58
+    Ip,
+    Icmp,
+    Tcp,
+    Udp,
+    IcmpV6,
     Other(u32),
 }
 
 impl SocketProtocol {
     pub fn from_raw(proto: u32) -> Self {
         match proto {
-            0 => SocketProtocol::IPPROTO_IP,
-            1 => SocketProtocol::IPPROTO_ICMP,
-            6 => SocketProtocol::IPPROTO_TCP,
-            17 => SocketProtocol::IPPROTO_UDP,
-            58 => SocketProtocol::IPPROTO_ICMPV6,
+            0 => SocketProtocol::Ip,
+            1 => SocketProtocol::Icmp,
+            6 => SocketProtocol::Tcp,
+            17 => SocketProtocol::Udp,
+            58 => SocketProtocol::IcmpV6,
             other => SocketProtocol::Other(other),
         }
     }
 
     pub fn to_raw(&self) -> u32 {
         match self {
-            SocketProtocol::IPPROTO_IP => 0,
-            SocketProtocol::IPPROTO_ICMP => 1,
-            SocketProtocol::IPPROTO_TCP => 6,
-            SocketProtocol::IPPROTO_UDP => 17,
-            SocketProtocol::IPPROTO_ICMPV6 => 58,
+            SocketProtocol::Ip => 0,
+            SocketProtocol::Icmp => 1,
+            SocketProtocol::Tcp => 6,
+            SocketProtocol::Udp => 17,
+            SocketProtocol::IcmpV6 => 58,
             SocketProtocol::Other(p) => *p,
         }
     }
@@ -190,7 +188,7 @@ impl SockaddrIn {
         // Port
         result[pos] = b':'; pos += 1;
         let port = u16::from_be(self.sin_port);
-        pos += itoa(port as u32, &mut result[pos..]);
+        itoa(port as u32, &mut result[pos..]);
         
         result
     }
@@ -223,7 +221,7 @@ pub enum Sockaddr {
 
 /// Socket options
 pub mod sockopts {
-    use super::*;
+
     
     // Socket level options (SOL_SOCKET)
     pub const SO_REUSEADDR: u32 = 0x0004;
@@ -302,7 +300,7 @@ impl Default for SocketEndpoint {
     fn default() -> Self {
         Self {
             socket_type: SocketType::Stream,
-            protocol: SocketProtocol::IPPROTO_TCP,
+            protocol: SocketProtocol::Tcp,
             domain: AddressFamily::INET,
             state: SocketState::Unconnected,
             local_addr: SockaddrIn::default(),
@@ -321,7 +319,7 @@ impl SocketEndpoint {
     pub fn new_stream(domain: AddressFamily) -> Self {
         Self {
             socket_type: SocketType::Stream,
-            protocol: SocketProtocol::IPPROTO_TCP,
+            protocol: SocketProtocol::Tcp,
             domain,
             state: SocketState::Unconnected,
             options: SocketOptions {
@@ -336,7 +334,7 @@ impl SocketEndpoint {
     pub fn new_datagram(domain: AddressFamily) -> Self {
         Self {
             socket_type: SocketType::Datagram,
-            protocol: SocketProtocol::IPPROTO_UDP,
+            protocol: SocketProtocol::Udp,
             domain,
             state: SocketState::Unconnected,
             options: SocketOptions {
@@ -414,7 +412,7 @@ static PROC_SOCKETS: Mutex<[[Option<usize>; MAX_SOCKETS]; 256]> =
     Mutex::new([[const { None }; MAX_SOCKETS]; 256]);
 
 // Helper function for integer to ASCII
-fn itoa(mut value: u32, buf: &mut [u8]) -> usize {
+fn itoa(value: u32, buf: &mut [u8]) -> usize {
     if value == 0 {
         if !buf.is_empty() {
             buf[0] = b'0';
@@ -1036,7 +1034,7 @@ pub fn do_socket(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error>
 }
 
 /// Handle bind() system call
-pub fn do_bind(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+pub fn do_bind(msg: &RawMessage) -> Result<i32, Error> {
     let socket_idx = msg.get_u32(4) as usize;
     let _addr_ptr = msg.get_u32(8) as usize;
     let _addrlen = msg.get_u32(12) as usize;
@@ -1052,7 +1050,7 @@ pub fn do_bind(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
 }
 
 /// Handle listen() system call
-pub fn do_listen(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+pub fn do_listen(msg: &RawMessage) -> Result<i32, Error> {
     let socket_idx = msg.get_u32(4) as usize;
     let backlog = msg.get_u32(8) as i32;
 
@@ -1084,7 +1082,7 @@ pub fn do_accept(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error>
 }
 
 /// Handle connect() system call
-pub fn do_connect(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+pub fn do_connect(msg: &RawMessage) -> Result<i32, Error> {
     let socket_idx = msg.get_u32(4) as usize;
     let _addr_ptr = msg.get_u32(8) as usize;
     let _addrlen = msg.get_u32(12) as usize;
@@ -1105,7 +1103,6 @@ pub fn do_socketpair(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Er
     let _domain = msg.get_u32(4);
     let stype = msg.get_u32(8);
     let _protocol = msg.get_u32(12);
-    let sv_ptr = msg.get_u32(16) as usize;
 
     common::info!("vfs: do_socketpair type={}", stype);
 
@@ -1113,7 +1110,6 @@ pub fn do_socketpair(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Er
     match socket(2, stype, 0, 0) {
         Ok(socket1) => match socket(2, stype, 0, 0) {
             Ok(socket2) => {
-                // Store socket pair at sv_ptr
                 reply.set_u32(4, socket1 as u32);
                 reply.set_u32(8, socket2 as u32);
                 Ok(0)
@@ -1127,65 +1123,8 @@ pub fn do_socketpair(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Er
     }
 }
 
-/// Handle sendto() system call
-pub fn do_sendto(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let socket_idx = msg.get_u32(4) as usize;
-    let _buf_ptr = msg.get_u32(8) as usize;
-    let len = msg.get_u32(12) as usize;
-    let flags = msg.get_u32(16);
-    let _addr_ptr = msg.get_u32(20) as usize;
-    let _addrlen = msg.get_u32(24) as usize;
-
-    common::info!("vfs: do_sendto socket={} len={} flags={:#x}", socket_idx, len, flags);
-
-    // Simplified: return success (no actual data sent)
-    reply.set_u32(4, len as u32);
-    Ok(0)
-}
-
-/// Handle recvfrom() system call
-pub fn do_recvfrom(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let socket_idx = msg.get_u32(4) as usize;
-    let _buf_ptr = msg.get_u32(8) as usize;
-    let len = msg.get_u32(12) as usize;
-    let flags = msg.get_u32(16);
-    let _addr_ptr = msg.get_u32(20) as usize;
-    let _addrlen_ptr = msg.get_u32(24) as usize;
-
-    common::info!("vfs: do_recvfrom socket={} len={} flags={:#x}", socket_idx, len, flags);
-
-    // Simplified: return no data (would block)
-    reply.set_u32(4, 0);
-    Ok(0)
-}
-
-/// Handle sendmsg() system call
-pub fn do_sendmsg(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let socket_idx = msg.get_u32(4) as usize;
-    let _msg_ptr = msg.get_u32(8) as usize;
-    let flags = msg.get_u32(12);
-
-    common::info!("vfs: do_sendmsg socket={} flags={:#x}", socket_idx, flags);
-
-    // Simplified: return success
-    Ok(0)
-}
-
-/// Handle recvmsg() system call
-pub fn do_recvmsg(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let socket_idx = msg.get_u32(4) as usize;
-    let _msg_ptr = msg.get_u32(8) as usize;
-    let flags = msg.get_u32(12);
-
-    common::info!("vfs: do_recvmsg socket={} flags={:#x}", socket_idx, flags);
-
-    // Simplified: return no data
-    reply.set_u32(4, 0);
-    Ok(0)
-}
-
 /// Handle shutdown() system call
-pub fn do_shutdown(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+pub fn do_shutdown(msg: &RawMessage) -> Result<i32, Error> {
     let socket_idx = msg.get_u32(4) as usize;
     let how = msg.get_u32(8) as i32;
 
@@ -1197,35 +1136,6 @@ pub fn do_shutdown(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Erro
     }
 }
 
-/// Handle setsockopt() system call
-pub fn do_setsockopt(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let socket_idx = msg.get_u32(4) as usize;
-    let level = msg.get_u32(8);
-    let optname = msg.get_u32(12);
-    let optval_ptr = msg.get_u32(16) as usize;
-    let optlen = msg.get_u32(20) as usize;
-
-    common::info!("vfs: do_setsockopt socket={} level={} optname={}", socket_idx, level, optname);
-
-    // Simplified: just acknowledge
-    Ok(0)
-}
-
-/// Handle getsockopt() system call
-pub fn do_getsockopt(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let socket_idx = msg.get_u32(4) as usize;
-    let level = msg.get_u32(8);
-    let optname = msg.get_u32(12);
-    let _optval_ptr = msg.get_u32(16) as usize;
-    let optlen_ptr = msg.get_u32(20) as usize;
-
-    common::info!("vfs: do_getsockopt socket={} level={} optname={}", socket_idx, level, optname);
-
-    // Simplified: return no data
-    reply.set_u32(4, 0);
-    Ok(0)
-}
-
 /// Handle getsockname() system call
 pub fn do_getsockname(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
     let socket_idx = msg.get_u32(4) as usize;
@@ -1235,7 +1145,7 @@ pub fn do_getsockname(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, E
     common::info!("vfs: do_getsockname socket={}", socket_idx);
 
     match getsockname(socket_idx) {
-        Ok(addr) => {
+        Ok(_) => {
             reply.set_u32(4, 0);
             Ok(0)
         }

@@ -77,8 +77,6 @@ impl SefServer {
 
     /// Handle a signal
     pub fn handle_signal(&self, signo: u32) {
-        let state = *self.state.lock();
-        
         match signo {
             // Termination signal
             15 => {
@@ -173,37 +171,4 @@ pub fn process_message(msg_type: u32) -> bool {
         }
         _ => false,
     }
-}
-
-/// Run the main server loop
-pub fn run_server() {
-    common::info!("vfs: starting main server loop");
-
-    // Initialize
-    if let Err(e) = SEF_SERVER.init() {
-        common::error!("vfs: failed to initialize: {:?}", e);
-        return;
-    }
-
-    // Main loop
-    loop {
-        if SEF_SERVER.should_shutdown() {
-            common::info!("vfs: shutting down");
-            break;
-        }
-
-        // In a full implementation, this would:
-        // 1. Receive a message using IPC
-        // 2. Dispatch to appropriate handler
-        // 3. Send reply
-        
-        // For now, just yield to prevent busy spinning
-        #[cfg(feature = "std")]
-        {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-
-    SEF_SERVER.exit();
-    common::info!("vfs: server loop ended");
 }

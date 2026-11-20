@@ -3,44 +3,8 @@
 use common::error::Error;
 use common::RawMessage;
 use crate::filedes;
-use crate::vnode;
-use crate::path;
 
 pub fn init() {}
-
-/// do_open - Open a file
-pub fn do_open(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    let path_ptr = msg.get_u32(4) as usize;
-    let flags = msg.get_u32(8);
-    let mode = msg.get_u32(12);
-    let proc_idx = 0usize;
-
-    // TODO: Read path from user memory via copy_from_user
-    // For now, try path lookup
-    let path_bytes = unsafe {
-        let mut buf = [0u8; 256];
-        // Placeholder - in real implementation, use copy_from_user
-        buf
-    };
-
-    // Try path lookup
-    let v_idx = if let Some(idx) = path::lookup(u16::MAX, &path_bytes, proc_idx) {
-        idx
-    } else {
-        vnode::lookup(0, 0).unwrap_or(u16::MAX)
-    };
-
-    let (fd, _) = filedes::open(proc_idx, v_idx as u32, flags)
-        .ok_or(Error::NoMem)?;
-
-    reply.set_u32(4, fd as u32);
-    reply.set_u32(8, 0);
-    Ok(0)
-}
-
-pub fn do_creat(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    do_open(msg, reply)
-}
 
 pub fn do_close(msg: &RawMessage, _reply: &mut RawMessage) -> Result<i32, Error> {
     let fd = msg.get_u32(4) as usize;
@@ -52,51 +16,14 @@ pub fn do_close(msg: &RawMessage, _reply: &mut RawMessage) -> Result<i32, Error>
     }
 }
 
-pub fn do_chdir(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    // msg[0-63] = path (null-terminated bytes)
-    let mut path = [0u8; 64];
-    let path_len = 64.min(64); // simplified
-    
-    // For now, just set the cwd to root "/"
-    let proc_idx = 0usize;
-    filedes::set_cwd(proc_idx, 0, b"/");
-    
-    reply.set_u32(4, 0); // success
-    Ok(0)
-}
-
 /// Duplicate a file descriptor.
 /// msg[4] = old_fd
 /// Returns new fd.
 pub fn do_dup(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
     let old_fd = msg.get_u32(4) as usize;
-    let proc_idx = 0usize;
-
-    // Find a free fd
-    let new_fd = {
-        let table = filedes::FD_TABLES.lock();
-        for (fd, slot) in table[proc_idx].iter().enumerate() {
-            if *slot == u16::MAX {
-                // Found a free slot, check if old_fd is valid
-                if table[proc_idx][old_fd] != u16::MAX {
-                    drop(table);
-                    if filedes::dup(proc_idx, old_fd, fd) {
-                        reply.set_u32(4, fd as u32);
-                        return Ok(0);
-                    }
-                }
-                break;
-            }
-        }
-        u32::MAX // No free fd
-    };
-
-    if new_fd == u32::MAX {
-        Err(Error::NoMem)
-    } else {
-        reply.set_u32(4, new_fd as u32);
-        Ok(0)
-    }
+    let new_fd = filedes::dup_from(0, old_fd, 0)?;
+    reply.set_u32(4, new_fd as u32);
+    Ok(0)
 }
 
 /// Duplicate a file descriptor to a specific fd.
@@ -107,26 +34,7 @@ pub fn do_dup2(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
     let _flags = msg.get_u32(12);
     let proc_idx = 0usize;
 
-    // Validate old_fd
-    let of_idx = {
-        let table = filedes::FD_TABLES.lock();
-        if proc_idx >= filedes::NR_PROCS || old_fd >= filedes::OPEN_MAX {
-            return Err(Error::BadF);
-        }
-        table[proc_idx][old_fd]
-    };
-
-    if of_idx == u16::MAX {
-        return Err(Error::BadF);
-    }
-
-    // Close new_fd if it's already open
-    if new_fd < filedes::OPEN_MAX {
-        filedes::close(proc_idx, new_fd);
-    }
-
-    // Dup old_fd to new_fd
-    if filedes::dup(proc_idx, old_fd, new_fd) {
+    if filedes::dup2(proc_idx, old_fd, new_fd) {
         reply.set_u32(4, new_fd as u32);
         Ok(0)
     } else {
@@ -153,26 +61,7 @@ pub fn do_fcntl(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
 
     match cmd {
         // F_DUPFD - duplicate fd
-        0 => {
-            let new_fd = {
-                let table = filedes::FD_TABLES.lock();
-                for (i, slot) in table[proc_idx].iter().enumerate() {
-                    if *slot == u16::MAX && i >= (arg as usize) {
-                        drop(table);
-                        if filedes::dup(proc_idx, fd, i) {
-                            return Ok(i as i32);
-                        }
-                        break;
-                    }
-                }
-                u32::MAX
-            };
-            if new_fd == u32::MAX {
-                Err(Error::NoMem)
-            } else {
-                Ok(new_fd as i32)
-            }
-        }
+        0 => filedes::dup_from(proc_idx, fd, arg as usize).map(|new_fd| new_fd as i32),
         // F_GETFD - get file descriptor flags
         1 => {
             reply.set_u32(4, 0); // FD_CLOEXEC is 0 for now

@@ -173,14 +173,10 @@ impl VMount {
 
     /// Check if this mount point is valid for a given path
     pub fn is_mountpoint_for(&self, path: &[u8]) -> bool {
-        let mp = &self.vmnt_mountpt[..];
-        let mp_len = mp.iter().position(|&b| b == 0).unwrap_or(mp.len());
-        
-        if path.len() >= mp_len {
-            path[..mp_len] == mp[..mp_len]
-        } else {
-            false
-        }
+        let mount_point = self.mount_point_str();
+        !mount_point.is_empty() && path.strip_prefix(mount_point).is_some_and(|suffix| {
+            suffix.is_empty() || mount_point.ends_with(b"/") || suffix.starts_with(b"/")
+        })
     }
 
     /// Get the mount point path as a string
@@ -371,7 +367,7 @@ impl VMountTable {
             if let Some(ref mount) = entry {
                 if mount.vmnt_active {
                     let mp = mount.mount_point_str();
-                    if path.starts_with(mp) && mp.len() > best_len {
+                    if mount.is_mountpoint_for(path) && mp.len() > best_len {
                         best_match = Some(i);
                         best_len = mp.len();
                     }
@@ -380,21 +376,6 @@ impl VMountTable {
         }
         
         best_match
-    }
-
-    /// Find the mount containing a given inode
-    pub fn find_by_inode(&self, inode: u32) -> Option<usize> {
-        // This would typically require looking up the inode to find its device
-        // For now, just return the first mount
-        let entries = self.entries.lock();
-        for (i, entry) in entries.iter().enumerate() {
-            if let Some(ref mount) = entry {
-                if mount.vmnt_active {
-                    return Some(i);
-                }
-            }
-        }
-        None
     }
 
     /// Get the root mount (usually the first mount)

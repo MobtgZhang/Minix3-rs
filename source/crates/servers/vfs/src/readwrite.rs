@@ -8,7 +8,6 @@ use common::error::Error;
 use common::RawMessage;
 use crate::filedes;
 use crate::vnode;
-use crate::mount;
 use crate::comm;
 use crate::request;
 
@@ -39,31 +38,6 @@ impl IoResult {
             IoResult::Eof => 0,
         }
     }
-}
-
-/// Update file offset after read/write
-fn update_offset(proc_idx: usize, fd: usize, bytes: usize) -> bool {
-    let of_idx = filedes::FD_TABLES.lock()[proc_idx][fd];
-    if of_idx == u16::MAX {
-        return false;
-    }
-    let mut of = filedes::OF_TABLE.lock();
-    if let Some(ref mut f) = of[of_idx as usize] {
-        f.offset = f.offset.wrapping_add(bytes as u64);
-    }
-    true
-}
-
-/// Check if fd is readable (for regular files, always true)
-fn is_readable(proc_idx: usize, fd: usize) -> bool {
-    let of_idx = filedes::FD_TABLES.lock()[proc_idx][fd];
-    of_idx != u16::MAX
-}
-
-/// Check if fd is writable (for regular files, always true)
-fn is_writable(proc_idx: usize, fd: usize) -> bool {
-    let of_idx = filedes::FD_TABLES.lock()[proc_idx][fd];
-    of_idx != u16::MAX
 }
 
 /// Check file type from vnode mode
@@ -228,11 +202,6 @@ pub fn do_write(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
     if let Err(e) = validate_io_params(buf_ptr, count) {
         common::warn!("vfs: do_write invalid params fd={} buf={} count={}", fd, buf_ptr, count);
         return Err(e);
-    }
-
-    // Check if fd is writable
-    if !is_writable(proc_idx, fd) {
-        return Err(Error::BadF);
     }
 
     let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;

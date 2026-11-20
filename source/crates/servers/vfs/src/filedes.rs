@@ -2,8 +2,9 @@
 //!
 //! This module implements the file descriptor table and open file table.
 
-use spin::Mutex;
 use crate::vnode;
+use common::Error;
+use spin::Mutex;
 
 /// Number of processes supported
 pub const NR_PROCS: usize = 256;
@@ -84,11 +85,11 @@ impl Default for ProcessCwd {
 }
 
 /// Global open-file table
-pub static OF_TABLE: Mutex<[Option<OpenFile>; MAX_OPEN_FILES]> =
+static OF_TABLE: Mutex<[Option<OpenFile>; MAX_OPEN_FILES]> =
     Mutex::new([const { None }; MAX_OPEN_FILES]);
 
 /// Per-process fd tables. fd = `u16::MAX` means "free".
-pub static FD_TABLES: Mutex<[[u16; OPEN_MAX]; NR_PROCS]> =
+static FD_TABLES: Mutex<[[u16; OPEN_MAX]; NR_PROCS]> =
     Mutex::new([[u16::MAX; OPEN_MAX]; NR_PROCS]);
 
 /// Per-process working directories
@@ -124,19 +125,14 @@ fn alloc_of_slot() -> Option<u16> {
     None
 }
 
-/// Free an open file table slot
-fn free_of_slot(idx: u16) {
-    let mut of = OF_TABLE.lock();
-    of[idx as usize] = None;
-}
-
-/// Get a reference to an open file slot
-fn get_of_slot(idx: u16) -> Option<OpenFile> {
-    let table = OF_TABLE.lock();
-    match &table[idx as usize] {
-        Some(f) => Some(f.clone()),
-        None => None,
+fn release_open_file(table: &mut [Option<OpenFile>], index: u16) -> Option<u16> {
+    let slot = table.get_mut(usize::from(index))?;
+    let file = slot.as_mut()?;
+    file.refcount -= 1;
+    if file.refcount == 0 {
+        return slot.take().map(|file| file.vnode_idx as u16);
     }
+    None
 }
 
 // ============================================================================
@@ -150,44 +146,24 @@ pub fn open(proc: usize, vnode_idx: u32, mode: u32) -> Option<(usize, u16)> {
 
 /// Open a file with flags
 pub fn open_with_flags(proc: usize, vnode_idx: u32, mode: u32, flags: u32) -> Option<(usize, u16)> {
-    if proc >= NR_PROCS {
-        return None;
-    }
-    
-    let of_idx = alloc_of_slot()?;
-    
-    {
-        let mut of = OF_TABLE.lock();
-        if let Some(ref mut f) = of[of_idx as usize] {
-            f.vnode_idx = vnode_idx;
-            f.offset = 0;
-            f.mode = mode & 0o3;
-            f.flags = flags;
-            f.refcount = 1;
-        }
-    }
-    
-    let fd = alloc_fd(proc, 0)?;
+    let mut of = OF_TABLE.lock();
     let mut fd_table = FD_TABLES.lock();
-    fd_table[proc][fd] = of_idx;
-    
+    let entries = fd_table.get_mut(proc)?;
+    let fd = entries.iter().position(|&idx| idx == u16::MAX)?;
+    let of_idx = of.iter().position(Option::is_none)? as u16;
+    of[usize::from(of_idx)] = Some(OpenFile {
+        vnode_idx,
+        offset: 0,
+        mode: mode & 0o3,
+        flags,
+        refcount: 1,
+    });
+    entries[fd] = of_idx;
+    drop(fd_table);
+    drop(of);
+
     common::debug!("vfs: open proc={} vnode={} fd={} of_idx={}", proc, vnode_idx, fd, of_idx);
     Some((fd, of_idx))
-}
-
-/// Allocate a file descriptor starting from a given index
-pub fn alloc_fd(proc: usize, start: usize) -> Option<usize> {
-    if proc >= NR_PROCS {
-        return None;
-    }
-    
-    let fd_table = FD_TABLES.lock();
-    for i in start..OPEN_MAX {
-        if fd_table[proc][i] == u16::MAX {
-            return Some(i);
-        }
-    }
-    None
 }
 
 /// Close an fd
@@ -196,66 +172,46 @@ pub fn close(proc: usize, fd: usize) -> bool {
         return false;
     }
     
-    let of_idx = {
-        let mut table = FD_TABLES.lock();
-        let idx = table[proc][fd];
-        table[proc][fd] = u16::MAX;
-        idx
-    };
-    
-    if of_idx == u16::MAX {
-        return false;
-    }
-    
-    let should_free = {
+    let released = {
         let mut of = OF_TABLE.lock();
-        if let Some(ref mut f) = of[of_idx as usize] {
-            f.refcount = f.refcount.saturating_sub(1);
-            common::debug!("vfs: close fd={} of_idx={} refcount={}", fd, of_idx, f.refcount);
-                if f.refcount == 0 {
-                vnode::release(f.vnode_idx as u16);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
+        let mut table = FD_TABLES.lock();
+        let idx = core::mem::replace(&mut table[proc][fd], u16::MAX);
+        if idx == u16::MAX {
+            return false;
         }
+        release_open_file(of.as_mut_slice(), idx)
     };
-    
-    if should_free {
-        OF_TABLE.lock()[of_idx as usize] = None;
+
+    if let Some(index) = released {
+        vnode::release(index);
     }
-    
     true
 }
 
 /// Close file descriptor and return error if not open
 pub fn close_filp(proc: usize, fd: usize) -> Result<(), i32> {
-    if !is_fd_open(proc, fd) {
-        return Err(-1);
+    if close(proc, fd) {
+        Ok(())
+    } else {
+        Err(-1)
     }
-    
-    close(proc, fd);
-    Ok(())
 }
 
 /// Look up the open file for a process fd
 pub fn get(proc: usize, fd: usize) -> Option<OpenFile> {
-    if proc >= NR_PROCS || fd >= OPEN_MAX {
-        return None;
-    }
-    let fd_table = FD_TABLES.lock();
-    let of_idx = fd_table[proc][fd];
-    drop(fd_table);
-    if of_idx == u16::MAX {
-        return None;
-    }
     let table = OF_TABLE.lock();
-    match &table[of_idx as usize] {
-        Some(f) => Some(f.clone()),
-        None => None,
-    }
+    let fd_table = FD_TABLES.lock();
+    let index = *fd_table.get(proc)?.get(fd)?;
+    table.get(usize::from(index))?.clone()
+}
+
+pub fn has_open_files(fs_ep: u32) -> bool {
+    OF_TABLE.lock().iter().flatten().any(|file| {
+        u16::try_from(file.vnode_idx)
+            .ok()
+            .and_then(vnode::get)
+            .is_some_and(|node| node.fs_ep == fs_ep)
+    })
 }
 
 /// Check if fd is open
@@ -277,19 +233,7 @@ pub fn get_vnode_idx(proc: usize, fd: usize) -> Option<u32> {
 
 /// Update the file offset
 pub fn set_offset(proc: usize, fd: usize, offset: u64) -> bool {
-    if proc >= NR_PROCS || fd >= OPEN_MAX {
-        return false;
-    }
-    let of_idx = FD_TABLES.lock()[proc][fd];
-    if of_idx == u16::MAX {
-        return false;
-    }
-    let mut of = OF_TABLE.lock();
-    if let Some(ref mut f) = of[of_idx as usize] {
-        f.offset = offset;
-        return true;
-    }
-    false
+    with_open_file_mut(proc, fd, |file| file.offset = offset).is_some()
 }
 
 /// Get the file offset
@@ -299,52 +243,44 @@ pub fn get_offset(proc: usize, fd: usize) -> Option<u64> {
 
 /// Advance the file offset by a given amount
 pub fn advance_offset(proc: usize, fd: usize, count: u64) -> Option<u64> {
-    if proc >= NR_PROCS || fd >= OPEN_MAX {
-        return None;
-    }
-    let of_idx = FD_TABLES.lock()[proc][fd];
-    if of_idx == u16::MAX {
-        return None;
-    }
+    with_open_file_mut(proc, fd, |file| {
+        file.offset = file.offset.wrapping_add(count);
+        file.offset
+    })
+}
+
+fn with_open_file_mut<T>(proc: usize, fd: usize, update: impl FnOnce(&mut OpenFile) -> T) -> Option<T> {
     let mut of = OF_TABLE.lock();
-    if let Some(ref mut f) = of[of_idx as usize] {
-        let new_offset = f.offset.wrapping_add(count);
-        f.offset = new_offset;
-        return Some(new_offset);
-    }
-    None
+    let fd_table = FD_TABLES.lock();
+    let index = *fd_table.get(proc)?.get(fd)?;
+    of.get_mut(usize::from(index))?.as_mut().map(update)
 }
 
 // ============================================================================
 // Duplicate File Descriptor Operations
 // ============================================================================
 
-/// Duplicate an fd onto a new fd slot
-pub fn dup(proc: usize, old_fd: usize, new_fd: usize) -> bool {
-    if proc >= NR_PROCS || old_fd >= OPEN_MAX || new_fd >= OPEN_MAX {
-        return false;
+/// Duplicate an fd to the first free descriptor at or above `start`.
+pub fn dup_from(proc: usize, old_fd: usize, start: usize) -> Result<usize, Error> {
+    let mut of = OF_TABLE.lock();
+    let mut tables = FD_TABLES.lock();
+    let entries = tables.get_mut(proc).ok_or(Error::BadF)?;
+    let index = *entries.get(old_fd).ok_or(Error::BadF)?;
+    let file = of
+        .get_mut(usize::from(index))
+        .and_then(Option::as_mut)
+        .ok_or(Error::BadF)?;
+    if start >= OPEN_MAX {
+        return Err(Error::Inval);
     }
-    
-    let of_idx = {
-        let table = FD_TABLES.lock();
-        let idx = table[proc][old_fd];
-        if idx == u16::MAX {
-            return false;
-        }
-        idx
-    };
-    
-    {
-        let mut of = OF_TABLE.lock();
-        if let Some(ref mut f) = of[of_idx as usize] {
-            f.refcount = f.refcount.saturating_add(1);
-        }
-    }
-    
-    let mut table = FD_TABLES.lock();
-    table[proc][new_fd] = of_idx;
-    common::debug!("vfs: dup proc={} old_fd={} new_fd={} of_idx={}", proc, old_fd, new_fd, of_idx);
-    true
+    let fd = start
+        + entries[start..]
+            .iter()
+            .position(|&idx| idx == u16::MAX)
+            .ok_or(Error::MFile)?;
+    file.refcount += 1;
+    entries[fd] = index;
+    Ok(fd)
 }
 
 /// Duplicate fd to a specific position (like dup2)
@@ -353,15 +289,25 @@ pub fn dup2(proc: usize, old_fd: usize, new_fd: usize) -> bool {
         return false;
     }
     
-    if FD_TABLES.lock()[proc][old_fd] == u16::MAX {
-        return false;
+    let released = {
+        let mut of = OF_TABLE.lock();
+        let mut tables = FD_TABLES.lock();
+        let entries = &mut tables[proc];
+        let index = entries[old_fd];
+        let Some(file) = of.get_mut(usize::from(index)).and_then(Option::as_mut) else {
+            return false;
+        };
+        if entries[new_fd] == index {
+            return true;
+        }
+        file.refcount += 1;
+        let previous = core::mem::replace(&mut entries[new_fd], index);
+        release_open_file(of.as_mut_slice(), previous)
+    };
+    if let Some(index) = released {
+        vnode::release(index);
     }
-    
-    if new_fd != old_fd {
-        close(proc, new_fd);
-    }
-    
-    dup(proc, old_fd, new_fd)
+    true
 }
 
 /// Duplicate fd with flags (dup3)
@@ -573,12 +519,12 @@ pub fn open_socket(proc: usize, socket_idx: usize) -> Option<usize> {
     }
 
     // Find free fd
-    let fd = {
+    {
         let fd_table = FD_TABLES.lock();
         for (i, slot) in fd_table[proc].iter().enumerate() {
             if *slot == u16::MAX {
                 // Check if socket slot is also free
-                let mut proc_socks = PROC_SOCKETS.lock();
+                let proc_socks = PROC_SOCKETS.lock();
                 if proc_socks[proc][i].is_none() {
                     drop(fd_table);
                     // Allocate of_slot and fd
@@ -592,10 +538,8 @@ pub fn open_socket(proc: usize, socket_idx: usize) -> Option<usize> {
                 }
             }
         }
-        return None;
-    };
-
-    fd
+    }
+    None
 }
 
 /// Close a socket fd

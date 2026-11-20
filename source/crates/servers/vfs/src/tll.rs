@@ -6,8 +6,8 @@
 //! - Write locks: exclusive access for modifications
 //! - Lock inheritance: locks can be passed between threads
 
-use spin::{Lazy, Mutex};
-use core::sync::atomic::{AtomicUsize, AtomicU32, Ordering};
+use spin::Mutex;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use alloc::vec::Vec;
 
 /// Maximum number of TLL-protected objects
@@ -24,93 +24,71 @@ pub enum TllState {
     Write,
 }
 
+#[derive(Debug)]
+struct LockState {
+    readers: usize,
+    writer: Option<u32>,
+}
+
 /// TLL lock structure
 #[derive(Debug)]
 pub struct TLL {
-    /// Base spinlock for the TLL structure
-    base: spin::Mutex<()>,
-    /// Number of readers holding the lock
-    readers: AtomicUsize,
-    /// ID of the writer (thread/process)
-    writer_id: AtomicU32,
-    /// Current state
-    state: core::sync::atomic::AtomicU8,
-    /// Wait queue for blocked threads
-    waiters: Mutex<TllWaitQueue>,
+    state: Mutex<LockState>,
 }
 
 impl TLL {
     /// Create a new TLL
     pub const fn new() -> Self {
         Self {
-            base: spin::Mutex::new(()),
-            readers: AtomicUsize::new(0),
-            writer_id: AtomicU32::new(0),
-            state: core::sync::atomic::AtomicU8::new(0),
-            waiters: Mutex::new(TllWaitQueue::new()),
+            state: Mutex::new(LockState { readers: 0, writer: None }),
         }
     }
 
     /// Initialize the TLL
     pub fn init(&self) {
-        self.readers.store(0, Ordering::SeqCst);
-        self.writer_id.store(0, Ordering::SeqCst);
-        self.state.store(0, Ordering::SeqCst);
+        *self.state.lock() = LockState { readers: 0, writer: None };
         common::debug!("vfs: TLL initialized");
     }
 
     /// Acquire a read lock.
     /// Returns true if the lock was acquired.
     pub fn lock_read(&self, _tid: u32) -> bool {
-        // Spin until we can acquire the lock
         loop {
-            let current = self.state.load(Ordering::SeqCst);
-            
-            // If there's a writer, wait
-            if current & 0x80 != 0 {
-                core::hint::spin_loop();
-                continue;
-            }
-            
-            // Try to increment reader count
-            let new_state = current.wrapping_add(1);
-            if self.state.compare_exchange(current, new_state, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            let mut state = self.state.lock();
+            if state.writer.is_none() {
+                state.readers += 1;
                 return true;
             }
+            drop(state);
+            core::hint::spin_loop();
         }
     }
 
     /// Release a read lock.
     pub fn unlock_read(&self) {
-        self.state.fetch_sub(1, Ordering::SeqCst);
+        let mut state = self.state.lock();
+        state.readers = state.readers.checked_sub(1).expect("read lock is not held");
     }
 
     /// Acquire a write lock.
     /// Returns true if the lock was acquired.
     pub fn lock_write(&self, tid: u32) -> bool {
-        // Spin until we can acquire the lock
         loop {
-            let current = self.state.load(Ordering::SeqCst);
-            
-            // If there are readers or a writer, wait
-            if current & 0x7F != 0 || current & 0x80 != 0 {
-                core::hint::spin_loop();
-                continue;
-            }
-            
-            // Try to set the write bit
-            if self.state.compare_exchange(current, current | 0x80, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                self.writer_id.store(tid, Ordering::SeqCst);
+            let mut state = self.state.lock();
+            if state.readers == 0 && state.writer.is_none() {
+                state.writer = Some(tid);
                 return true;
             }
+            drop(state);
+            core::hint::spin_loop();
         }
     }
 
     /// Release a write lock.
     pub fn unlock_write(&self, tid: u32) {
-        if self.writer_id.load(Ordering::SeqCst) == tid {
-            self.writer_id.store(0, Ordering::SeqCst);
-            self.state.fetch_and(!0x80, Ordering::SeqCst);
+        let mut state = self.state.lock();
+        if state.writer == Some(tid) {
+            state.writer = None;
         }
     }
 
@@ -126,34 +104,35 @@ impl TLL {
 
     /// Downgrade a write lock to a read lock.
     pub fn downgrade_write_to_read(&self) {
-        // Clear write bit, keep reader count at 1
-        self.writer_id.store(0, Ordering::SeqCst);
-        self.state.store(0x01, Ordering::SeqCst);
+        let mut state = self.state.lock();
+        if state.writer.take().is_some() {
+            state.readers = 1;
+        }
     }
 
     /// Check if the lock is held for reading
     pub fn is_read_locked(&self) -> bool {
-        self.readers.load(Ordering::SeqCst) > 0
+        self.reader_count() > 0
     }
 
     /// Check if the lock is held for writing
     pub fn is_write_locked(&self) -> bool {
-        self.writer_id.load(Ordering::SeqCst) != 0
+        self.state.lock().writer.is_some()
     }
 
     /// Check if the lock is held by a specific writer
     pub fn is_write_locked_by(&self, writer_id: u32) -> bool {
-        self.writer_id.load(Ordering::SeqCst) == writer_id
+        self.state.lock().writer == Some(writer_id)
     }
 
     /// Get the number of current readers
     pub fn reader_count(&self) -> usize {
-        self.readers.load(Ordering::SeqCst)
+        self.state.lock().readers
     }
 
     /// Get the current writer ID
     pub fn writer(&self) -> u32 {
-        self.writer_id.load(Ordering::SeqCst)
+        self.state.lock().writer.unwrap_or(0)
     }
 }
 
@@ -238,38 +217,25 @@ pub struct TllStats {
 /// TLL manager for all TLL-protected objects
 pub struct TllManager {
     /// Array of TLL objects
-    locks: Mutex<[Option<TLL>; TLL_MAX_OBJECTS]>,
+    locks: [TLL; TLL_MAX_OBJECTS],
     /// Total contentions
     contentions: AtomicUsize,
 }
 
 impl TllManager {
     /// Create a new TLL manager
-    pub fn new() -> Self {
-        let mut locks = [const { None }; TLL_MAX_OBJECTS];
-        let mut i = 0;
-        while i < TLL_MAX_OBJECTS {
-            locks[i] = Some(TLL::new());
-            i += 1;
-        }
-
+    pub const fn new() -> Self {
         Self {
-            locks: Mutex::new(locks),
+            locks: [const { TLL::new() }; TLL_MAX_OBJECTS],
             contentions: AtomicUsize::new(0),
         }
     }
 
     /// Run `f` on the TLL object at `index`.
     ///
-    /// The per-object operations only touch atomics, so the table lock is
-    /// released as soon as the object has been looked up. Returns `None` when
-    /// `index` is out of range or the slot is empty.
+    /// Returns `None` when `index` is out of range.
     pub fn with<R>(&self, index: usize, f: impl FnOnce(&TLL) -> R) -> Option<R> {
-        if index >= TLL_MAX_OBJECTS {
-            return None;
-        }
-        let locks = self.locks.lock();
-        locks[index].as_ref().map(f)
+        self.locks.get(index).map(f)
     }
 
     /// Acquire a read lock
@@ -305,19 +271,13 @@ impl TllManager {
 
     /// Get statistics
     pub fn get_stats(&self) -> TllStats {
-        let locks = self.locks.lock();
         let mut read_locks = 0;
         let mut write_locks = 0;
 
-        for lock in locks.iter() {
-            if let Some(ref tll) = lock {
-                if tll.is_read_locked() {
-                    read_locks += 1;
-                }
-                if tll.is_write_locked() {
-                    write_locks += 1;
-                }
-            }
+        for lock in &self.locks {
+            let state = lock.state.lock();
+            read_locks += usize::from(state.readers != 0);
+            write_locks += usize::from(state.writer.is_some());
         }
 
         TllStats {
@@ -336,18 +296,12 @@ impl Default for TllManager {
 }
 
 /// Global TLL manager.
-///
-/// Built lazily: the wait queues inside each `TLL` have a destructor, so the
-/// table cannot be constructed in a `const` context.
-static TLL_MANAGER: Lazy<TllManager> = Lazy::new(TllManager::new);
+static TLL_MANAGER: TllManager = TllManager::new();
 
 /// Initialize the TLL subsystem
 pub fn init() {
-    let locks = TLL_MANAGER.locks.lock();
-    for lock in locks.iter() {
-        if let Some(ref tll) = lock {
-            tll.init();
-        }
+    for lock in &TLL_MANAGER.locks {
+        lock.init();
     }
     common::info!("vfs: TLL subsystem initialized (max_locks={})", TLL_MAX_OBJECTS);
 }

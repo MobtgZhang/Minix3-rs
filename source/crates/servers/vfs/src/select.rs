@@ -13,7 +13,6 @@ use alloc::vec::Vec;
 
 const FD_SETSIZE: usize = 64;
 const FD_SET_WORDS: usize = FD_SETSIZE / 64;
-const SELECT_MAX_RESULTS: usize = 64;
 /// Poll cadence assumed for timeout expiry: one poll tick ≙ 10 ms, so a
 /// timeout of N ms expires after N/10 polls of the pending table.
 const POLL_TICK_MS: u64 = 10;
@@ -113,7 +112,6 @@ struct SelectEntry {
     ready_except_fds: FdSet,
     fd_types: [FdType; FD_SETSIZE],
     nreadyfds: usize,
-    error: i32,
     block: bool,
     timeout_ms: i32,
     /// Remaining poll ticks before the timeout expires (usize::MAX = never).
@@ -135,7 +133,6 @@ impl Default for SelectEntry {
             ready_except_fds: FdSet { bits: [0u64; FD_SET_WORDS] },
             fd_types: [FdType::Unknown; FD_SETSIZE],
             nreadyfds: 0,
-            error: 0,
             block: true,
             timeout_ms: INFTIM,
             poll_ticks_left: usize::MAX,
@@ -192,21 +189,6 @@ pub fn init() {
                   FD_SETSIZE, MAXSELECTS);
 }
 
-/// Legacy entry kept for callers without message context.
-///
-/// VFS runs as an isolated process and cannot dereference user memory: fd
-/// sets must arrive embedded in the request message (see
-/// [`copy_fd_set_from_message`] and `do_select`). A non-null pointer here is
-/// therefore unreachable — POSIX reports EFAULT.
-fn copy_fd_set_from_user(ptr: usize, nfds: usize) -> Result<FdSet, Error> {
-    let _ = nfds;
-    if ptr == 0 {
-        return Ok(FdSet::new());
-    }
-    common::debug!("vfs: select fd_set at 0x{:x} unreachable -> EFAULT", ptr);
-    Err(Error::Fault)
-}
-
 /// Copy an fd_set from IPC message payload.
 /// This is used when kernel sends select request with embedded fd_set data.
 pub fn copy_fd_set_from_message(msg: &RawMessage, offset: usize, num_words: usize) -> FdSet {
@@ -258,8 +240,8 @@ fn get_fd_type(proc: usize, fd: usize) -> FdType {
         0o120000 => FdType::RegularFile,
         0o060000 => FdType::BlockDevice,
         0o020000 => FdType::CharDevice,
-        0o010000 => FdType::Socket,
-        0o001000 => FdType::Fifo,
+        0o140000 => FdType::Socket,
+        0o010000 => FdType::Fifo,
         _ => FdType::Unknown,
     }
 }
@@ -480,13 +462,9 @@ pub fn do_select(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error>
         table.entries[slot] = Some(parked);
         common::debug!("vfs: do_select parked in slot {} (timeout {:?} ms)",
                        slot, if timeout_ms == i64::MAX { None } else { Some(timeout_ms) });
-        Ok(0) // no reply yet: handle() must return None for parked selects
+        Ok(-1)
     } else {
-        // Table exhausted: POSIX reports EAGAIN-style failure via EBADF? No —
-        // return 0 so the caller re-polls (graceful degradation).
-        common::warn!("vfs: do_select table full, returning 0");
-        write_select_reply(reply, 0, &entry);
-        Ok(0)
+        Err(Error::Again)
     }
 }
 

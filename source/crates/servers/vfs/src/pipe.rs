@@ -14,9 +14,6 @@ const MAX_PIPES: usize = 512;
 const PIPE_BUF_SIZE: usize = 4096;
 const PIPE_MIN_FREE: usize = 16;
 
-const PIPE_FLAG_SELECT_READ: u8 = 0x01;
-const PIPE_FLAG_SELECT_WRITE: u8 = 0x02;
-
 pub struct Pipe {
     pub in_use: bool,
     pub buf: [u8; PIPE_BUF_SIZE],
@@ -26,9 +23,8 @@ pub struct Pipe {
     pub capacity: usize,
     pub nreaders: usize,
     pub nwriters: usize,
-    pub readers_vnode: u32,
-    pub writers_vnode: u32,
-    pub select_flags: u8,
+    pub readers_vnode: Option<u32>,
+    pub writers_vnode: Option<u32>,
     pub broken: bool,
     pub full: bool,
     pub blocked_readers: u32,
@@ -46,9 +42,8 @@ impl Pipe {
             capacity: PIPE_BUF_SIZE,
             nreaders: 0,
             nwriters: 0,
-            readers_vnode: 0,
-            writers_vnode: 0,
-            select_flags: 0,
+            readers_vnode: None,
+            writers_vnode: None,
             broken: false,
             full: false,
             blocked_readers: 0,
@@ -84,7 +79,6 @@ impl Pipe {
         self.broken = false;
         self.blocked_readers = 0;
         self.blocked_writers = 0;
-        self.select_flags = 0;
     }
 }
 
@@ -163,8 +157,8 @@ pub fn read(pipe_idx: u16, buf: &mut [u8]) -> usize {
     drop(p);
 
     // Buffer space freed up: select(2) waiters on the write end are ready.
-    if n > 0 && writers_vnode != 0 {
-        crate::select::notify_vnode(writers_vnode as u16, crate::select::SelectEvent::Write);
+    if let Some(vnode) = writers_vnode.filter(|_| n > 0) {
+        crate::select::notify_vnode(vnode as u16, crate::select::SelectEvent::Write);
     }
 
     n
@@ -196,8 +190,8 @@ pub fn write(pipe_idx: u16, buf: &[u8]) -> usize {
     drop(p);
 
     // Data arrived: select(2) waiters on the read end are ready.
-    if n > 0 && readers_vnode != 0 {
-        crate::select::notify_vnode(readers_vnode as u16, crate::select::SelectEvent::Read);
+    if let Some(vnode) = readers_vnode.filter(|_| n > 0) {
+        crate::select::notify_vnode(vnode as u16, crate::select::SelectEvent::Read);
     }
 
     n
@@ -263,6 +257,7 @@ pub fn add_reader(pipe_idx: u16) {
         if let Some(ref mut pipe) = p[pipe_idx as usize] {
             if pipe.in_use {
                 pipe.nreaders = pipe.nreaders.saturating_add(1);
+                pipe.broken = false;
             }
         }
     }
@@ -270,12 +265,19 @@ pub fn add_reader(pipe_idx: u16) {
 
 pub fn remove_reader(pipe_idx: u16) {
     let mut p = PIPES.lock();
-    if (pipe_idx as usize) < MAX_PIPES {
-        if let Some(ref mut pipe) = p[pipe_idx as usize] {
-            if pipe.in_use {
-                pipe.nreaders = pipe.nreaders.saturating_sub(1);
-            }
-        }
+    let Some(Some(pipe)) = p.get_mut(pipe_idx as usize) else { return };
+    if !pipe.in_use || pipe.nreaders == 0 {
+        return;
+    }
+    pipe.nreaders -= 1;
+    let last_reader = pipe.nreaders == 0;
+    if last_reader {
+        pipe.broken = true;
+    }
+    let writer = pipe.writers_vnode;
+    drop(p);
+    if let Some(vnode) = writer.filter(|_| last_reader) {
+        crate::select::notify_vnode(vnode as u16, crate::select::SelectEvent::Write);
     }
 }
 
@@ -292,42 +294,15 @@ pub fn add_writer(pipe_idx: u16) {
 
 pub fn remove_writer(pipe_idx: u16) {
     let mut p = PIPES.lock();
-    if (pipe_idx as usize) < MAX_PIPES {
-        if let Some(ref mut pipe) = p[pipe_idx as usize] {
-            if pipe.in_use {
-                pipe.nwriters = pipe.nwriters.saturating_sub(1);
-                if pipe.nwriters == 0 {
-                    pipe.broken = true;
-                }
-            }
-        }
+    let Some(Some(pipe)) = p.get_mut(pipe_idx as usize) else { return };
+    if !pipe.in_use || pipe.nwriters == 0 {
+        return;
     }
-}
-
-pub fn set_select_flag(pipe_idx: u16, flag: u8) {
-    let mut p = PIPES.lock();
-    if (pipe_idx as usize) < MAX_PIPES {
-        if let Some(ref mut pipe) = p[pipe_idx as usize] {
-            pipe.select_flags |= flag;
-        }
-    }
-}
-
-pub fn clear_select_flag(pipe_idx: u16, flag: u8) {
-    let mut p = PIPES.lock();
-    if (pipe_idx as usize) < MAX_PIPES {
-        if let Some(ref mut pipe) = p[pipe_idx as usize] {
-            pipe.select_flags &= !flag;
-        }
-    }
-}
-
-pub fn get_select_flags(pipe_idx: u16) -> u8 {
-    let p = PIPES.lock();
-    if (pipe_idx as usize) >= MAX_PIPES { return 0; }
-    match &p[pipe_idx as usize] {
-        Some(pipe) if pipe.in_use => pipe.select_flags,
-        _ => 0,
+    pipe.nwriters -= 1;
+    let reader = pipe.readers_vnode.filter(|_| pipe.nwriters == 0);
+    drop(p);
+    if let Some(vnode) = reader {
+        crate::select::notify_vnode(vnode as u16, crate::select::SelectEvent::Read);
     }
 }
 
@@ -353,7 +328,7 @@ pub fn get_vnodes(pipe_idx: u16) -> Option<(u32, u32)> {
     let p = PIPES.lock();
     if (pipe_idx as usize) >= MAX_PIPES { return None; }
     match &p[pipe_idx as usize] {
-        Some(pipe) if pipe.in_use => Some((pipe.readers_vnode, pipe.writers_vnode)),
+        Some(pipe) if pipe.in_use => pipe.readers_vnode.zip(pipe.writers_vnode),
         _ => None,
     }
 }
@@ -362,8 +337,8 @@ pub fn set_vnodes(pipe_idx: u16, readers: u32, writers: u32) {
     let mut p = PIPES.lock();
     if (pipe_idx as usize) < MAX_PIPES {
         if let Some(ref mut pipe) = p[pipe_idx as usize] {
-            pipe.readers_vnode = readers;
-            pipe.writers_vnode = writers;
+            pipe.readers_vnode = Some(readers);
+            pipe.writers_vnode = Some(writers);
         }
     }
 }
@@ -372,7 +347,7 @@ pub fn get_pipe_by_vnode(vnode_idx: u32) -> Option<u16> {
     let p = PIPES.lock();
     for (i, slot) in p.iter().enumerate() {
         if let Some(ref pipe) = slot {
-            if pipe.in_use && (pipe.readers_vnode == vnode_idx || pipe.writers_vnode == vnode_idx) {
+            if pipe.in_use && (pipe.readers_vnode == Some(vnode_idx) || pipe.writers_vnode == Some(vnode_idx)) {
                 return Some(i as u16);
             }
         }
@@ -391,11 +366,17 @@ pub fn do_pipe(_msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
         }
     };
 
-    let read_vnode = vnode::lookup(0xFFFF, pipe_idx as u32 + 0x10000);
-    let write_vnode = vnode::lookup(0xFFFF, pipe_idx as u32 + 0x20000);
-    
-    let read_vnode_idx = read_vnode.unwrap_or(0) as u32;
-    let write_vnode_idx = write_vnode.unwrap_or(0) as u32;
+    let Some(read_vnode) = vnode::lookup(0xFFFF, pipe_idx as u32 + 0x10000) else {
+        free(pipe_idx);
+        return Err(Error::NoMem);
+    };
+    let Some(write_vnode) = vnode::lookup(0xFFFF, pipe_idx as u32 + 0x20000) else {
+        vnode::release(read_vnode);
+        free(pipe_idx);
+        return Err(Error::NoMem);
+    };
+    let read_vnode_idx = u32::from(read_vnode);
+    let write_vnode_idx = u32::from(write_vnode);
 
     set_vnodes(pipe_idx, read_vnode_idx, write_vnode_idx);
     add_reader(pipe_idx);
@@ -404,18 +385,18 @@ pub fn do_pipe(_msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> 
     let (read_fd, _read_of_idx) = match filedes::open(proc_idx, read_vnode_idx, 0) {
         Some((fd, of_idx)) => (fd, of_idx),
         None => {
-            remove_reader(pipe_idx);
+            vnode::release(read_vnode);
+            vnode::release(write_vnode);
             free(pipe_idx);
             return Err(Error::NoMem);
         }
     };
 
-    let (write_fd, _write_of_idx) = match filedes::open(proc_idx, write_vnode_idx, 0) {
+    let (write_fd, _write_of_idx) = match filedes::open(proc_idx, write_vnode_idx, 1) {
         Some((fd, of_idx)) => (fd, of_idx),
         None => {
             filedes::close(proc_idx, read_fd);
-            remove_reader(pipe_idx);
-            remove_writer(pipe_idx);
+            vnode::release(write_vnode);
             free(pipe_idx);
             return Err(Error::NoMem);
         }
@@ -434,9 +415,6 @@ pub fn close_read_end(pipe_idx: u16) {
 
 pub fn close_write_end(pipe_idx: u16) {
     remove_writer(pipe_idx);
-    if get_writer_count(pipe_idx) == 0 {
-        clear_select_flag(pipe_idx, PIPE_FLAG_SELECT_READ);
-    }
 }
 
 #[derive(Debug, Default)]
@@ -544,6 +522,7 @@ pub fn wakeup_pipe_waiters(pipe_idx: u16) {
     } else {
         return;
     };
+    let Some(vnode_to_wake) = vnode_to_wake else { return };
 
     drop(p);
 
@@ -590,11 +569,11 @@ pub fn pipe_read_with_suspend(vnode: u32, pid: u32, buf: &mut [u8], nonblock: bo
     };
 
     if pipe.len == 0 {
-        if nonblock {
-            return Err(Error::Again);
-        }
         if pipe.all_writers_closed() {
             return Ok(0);
+        }
+        if nonblock {
+            return Err(Error::Again);
         }
         drop(p);
         suspend_for_pipe(vnode, pid, PipeOp::Read, buf.len());

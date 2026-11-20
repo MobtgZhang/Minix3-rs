@@ -13,7 +13,6 @@ use crate::request;
 
 const PATH_MAX: usize = 256;
 const MAX_SYMLINK_RECURSE: usize = 40;  // POSIX_SYMLOOP_MAX
-const MAX_CANONICAL_PATH: usize = 4096;
 
 /// Path resolution flags
 pub const PATH_NO_DOTDOT: u32 = 0x0001;
@@ -194,7 +193,7 @@ pub fn normalize_path(path: &[u8], cwd: Option<&[u8]>) -> Result<Vec<u8>, Error>
         // Handle ".."
         if component == b".." {
             // Find last component to remove
-            let mut last_slash = result.iter().rposition(|&c| c == b'/');
+            let last_slash = result.iter().rposition(|&c| c == b'/');
             if let Some(pos) = last_slash {
                 if pos > 0 {
                     result.truncate(pos);

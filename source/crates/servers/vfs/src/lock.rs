@@ -151,10 +151,10 @@ impl VnodeLockList {
         true
     }
 
-    /// Remove a lock by PID and type
+    /// Remove a lock with the given owner, type and exact range.
     pub fn remove(&mut self, pid: u32, lock_type: LockType, start: u64, end: u64) -> bool {
         if let Some(pos) = self.locks.iter().position(|l| {
-            l.pid == pid && l.lock_type == lock_type && l.start == start
+            l.pid == pid && l.lock_type == lock_type && l.start == start && l.end == end
         }) {
             self.locks.swap_remove(pos);
             true

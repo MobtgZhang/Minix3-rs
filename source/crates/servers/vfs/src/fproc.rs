@@ -5,7 +5,6 @@
 //! Minix3's VFS server.
 
 use spin::Mutex;
-use common::error::Error;
 
 /// Maximum number of processes supported
 pub const NR_PROCS: usize = 64;

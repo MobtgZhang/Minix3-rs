@@ -15,7 +15,6 @@ use crate::filedes;
 use crate::path;
 use crate::request;
 use crate::vnode;
-use crate::mount;
 
 /// Directory entry structure (Linux-compatible format)
 #[repr(C)]
@@ -63,20 +62,6 @@ pub const DT_BLK: u8 = 6;
 pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;
 pub const DT_SOCK: u8 = 12;
-
-/// Convert mode to dirent d_type
-fn mode_to_dtype(mode: u32) -> u8 {
-    match mode & 0o170000 {
-        0o040000 => DT_DIR,
-        0o100000 => DT_REG,
-        0o120000 => DT_LNK,
-        0o060000 => DT_BLK,
-        0o020000 => DT_CHR,
-        0o010000 => DT_FIFO,
-        0o140000 => DT_SOCK,
-        _ => DT_UNKNOWN,
-    }
-}
 
 /// Stat structure (Linux-compatible)
 /// This structure is 128 bytes on 64-bit systems
@@ -347,23 +332,13 @@ pub fn do_getdents(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Erro
     // 3. Forward REQ_GETDENTS to FS server
     // 4. Copy directory entries to user buffer
 
-    // For now, check if it's a directory from vnode
-    let is_dir = if let Some(vnode) = vnode::get(vnode_idx) {
-        (vnode.mode & 0o170000) == 0o040000
-    } else {
-        false
-    };
-
-    if !is_dir {
-        // Not a directory - return 0 entries
-        reply.set_u32(4, 0);  // number of bytes written
-        reply.set_u32(8, 0);  // remaining bytes
-        return Ok(0);
+    let vp = vnode::get(vnode_idx).ok_or(Error::BadF)?;
+    if request::mode_to_d_type(vp.mode) != DT_DIR {
+        return Err(Error::NotDir);
     }
 
     // Forward REQ_GETDENTS to the FS server; entries come back in the
     // message payload and are embedded in the reply for the kernel proxy.
-    let vp = vnode::get(vnode_idx).ok_or(Error::NoEnt)?;
     if vp.fs_ep == 0 {
         common::warn!("vfs: do_getdents fd={} no FS endpoint bound", fd);
         return Err(Error::Io);

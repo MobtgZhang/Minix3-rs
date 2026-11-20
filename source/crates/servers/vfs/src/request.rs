@@ -16,10 +16,7 @@ pub const REQ_DATA_MAX: usize = common::consts::MSG_SIZE - 24;
 mod fserrno {
     pub const EIO: i32 = 5;
     pub const EBADF: i32 = 9;
-    pub const ENOMEM: i32 = 12;
-    pub const ENOTDIR: i32 = 20;
     pub const EINVAL: i32 = 22;
-    pub const ERANGE: i32 = 34;
 }
 
 /// Request types for VFS-FS communication
@@ -145,8 +142,8 @@ pub fn mode_to_d_type(mode: u32) -> u8 {
         0o120000 => DT_LNK,
         0o060000 => DT_BLK,
         0o020000 => DT_CHR,
-        0o010000 => DT_SOCK,
-        0o001000 => DT_FIFO,
+        0o010000 => DT_FIFO,
+        0o140000 => DT_SOCK,
         _ => DT_UNKNOWN,
     }
 }

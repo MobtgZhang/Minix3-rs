@@ -29,6 +29,20 @@ pub const MAX_XATTR_NAME: usize = 128;
 /// Maximum value length for xattr
 pub const MAX_XATTR_VALUE: usize = 65536;
 
+const UNVERIFIED_UID: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    pub fs_ep: u32,
+    pub inode: u32,
+}
+
+impl From<vnode::Vnode> for FileId {
+    fn from(vnode: vnode::Vnode) -> Self {
+        Self { fs_ep: vnode.fs_ep, inode: vnode.inode }
+    }
+}
+
 /// Xattr namespaces
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum XattrNamespace {
@@ -65,21 +79,20 @@ impl XattrNamespace {
     }
 
     pub fn requires_privilege(&self) -> bool {
-        matches!(self, XattrNamespace::Security | XattrNamespace::Trusted)
+        matches!(self, Self::Security | Self::System | Self::Trusted)
     }
 }
 
 /// Xattr entry
 #[derive(Debug, Clone)]
 pub struct XattrEntry {
-    pub inode: u32,
     pub name: [u8; MAX_XATTR_NAME],
     pub name_len: usize,
     pub value: Vec<u8>,
 }
 
 impl XattrEntry {
-    pub fn new(inode: u32, name: &[u8], value: &[u8]) -> Option<Self> {
+    pub fn new(name: &[u8], value: &[u8]) -> Option<Self> {
         if name.len() >= MAX_XATTR_NAME {
             return None;
         }
@@ -94,7 +107,6 @@ impl XattrEntry {
         let _ = v.extend_from_slice(value);
 
         Some(Self {
-            inode,
             name: n,
             name_len: name.len(),
             value: v,
@@ -134,8 +146,8 @@ impl XattrBucket {
     }
 }
 
-/// Global xattr table (indexed by inode)
-static XATTR_TABLE: Mutex<FixedMap<u32, XattrBucket, MAX_XATTRS>> =
+/// Global xattr table (indexed by filesystem endpoint and inode)
+static XATTR_TABLE: Mutex<FixedMap<FileId, XattrBucket, MAX_XATTRS>> =
     Mutex::new(FixedMap::new());
 
 /// Xattr flags for listxattr
@@ -152,6 +164,22 @@ pub fn init() {
                   MAX_XATTRS, MAX_XATTRS_PER_INODE);
 }
 
+fn xattr_key(name: &[u8]) -> Result<[u8; MAX_XATTR_NAME], i32> {
+    if name.len() >= MAX_XATTR_NAME {
+        return Err(errors::ERANGE);
+    }
+    if name.is_empty() || name.contains(&0) {
+        return Err(errors::EINVAL);
+    }
+    let mut key = [0; MAX_XATTR_NAME];
+    key[..name.len()].copy_from_slice(name);
+    Ok(key)
+}
+
+fn check_access(name: &[u8], uid: u32) -> Result<(), i32> {
+    if handlers::is_allowed(name, uid) { Ok(()) } else { Err(errors::EPERM) }
+}
+
 // ============================================================================
 // Xattr Operations
 // ============================================================================
@@ -159,7 +187,7 @@ pub fn init() {
 /// Set an extended attribute
 ///
 /// # Arguments
-/// * `inode` - Inode number
+/// * `inode` - Filesystem endpoint and inode number
 /// * `name` - Attribute name
 /// * `value` - Attribute value
 /// * `flags` - XattrFlags::Create or XattrFlags::Replace
@@ -169,27 +197,16 @@ pub fn init() {
 /// * `Ok(())` - Success
 /// * `Err(errno)` - Error code
 pub fn set(
-    inode: u32,
+    inode: FileId,
     name: &[u8],
     value: &[u8],
     flags: XattrFlags,
-    _uid: u32,
+    uid: u32,
 ) -> Result<(), i32> {
-    if name.len() >= MAX_XATTR_NAME {
-        return Err(errors::ERANGE);
-    }
+    let key = xattr_key(name)?;
+    check_access(name, uid)?;
     if value.len() > MAX_XATTR_VALUE {
         return Err(errors::ERANGE);
-    }
-
-    let ns = XattrNamespace::from_name(name);
-
-    // Check namespace permissions
-    // trusted.* requires CAP_SYS_ADMIN
-    // security.* has special handling
-    if ns.requires_privilege() {
-        // In a real implementation, check capabilities here
-        common::debug!("vfs: xattr set requires privilege for namespace {:?}", ns);
     }
 
     let mut table = XATTR_TABLE.lock();
@@ -197,6 +214,7 @@ pub fn set(
     // Get or create bucket for this inode
     let bucket = match table.get_mut(&inode) {
         Some(b) => b,
+        None if flags == XattrFlags::Replace => return Err(errors::ENOATTR),
         None => {
             if table.insert(inode, XattrBucket::new()).is_err() {
                 return Err(errors::ENOSPC);
@@ -206,7 +224,7 @@ pub fn set(
     };
 
     // Check if attribute exists
-    let exists = bucket.entries.contains_key(name);
+    let exists = bucket.entries.contains_key(&key);
 
     match (flags, exists) {
         (XattrFlags::Create, true) => return Err(errors::EEXIST),
@@ -215,15 +233,13 @@ pub fn set(
     }
 
     // Create entry
-    let entry = XattrEntry::new(inode, name, value)
+    let entry = XattrEntry::new(name, value)
         .ok_or(errors::ENOSPC)?;
 
     // Insert or replace (heapless map keys are fixed-size arrays)
-    let mut key = [0u8; MAX_XATTR_NAME];
-    key[..name.len()].copy_from_slice(name);
     match bucket.entries.insert(key, entry) {
         Ok(_) => {
-            common::debug!("vfs: xattr set inode={} name={:?}", inode, core::str::from_utf8(name).unwrap_or("(binary)"));
+            common::debug!("vfs: xattr set file={:?} name={:?}", inode, core::str::from_utf8(name).unwrap_or("(binary)"));
             Ok(())
         }
         Err(_) => Err(errors::ENOSPC),
@@ -233,21 +249,21 @@ pub fn set(
 /// Get an extended attribute
 ///
 /// # Arguments
-/// * `inode` - Inode number
+/// * `inode` - Filesystem endpoint and inode number
 /// * `name` - Attribute name
 /// * `uid` - User ID for permission checking
 ///
 /// # Returns
 /// * `Ok(value)` - Attribute value
 /// * `Err(errno)` - Error code
-pub fn get(inode: u32, name: &[u8], _uid: u32) -> Result<Vec<u8>, i32> {
+pub fn get(inode: FileId, name: &[u8], uid: u32) -> Result<Vec<u8>, i32> {
+    let key = xattr_key(name)?;
+    check_access(name, uid)?;
     let table = XATTR_TABLE.lock();
 
     if let Some(bucket) = table.get(&inode) {
-        if let Some(entry) = bucket.entries.get(name) {
-            let mut result = Vec::new();
-            let _ = result.extend_from_slice(entry.get_value());
-            return Ok(result);
+        if let Some(entry) = bucket.entries.get(&key) {
+            return Ok(entry.value.clone());
         }
     }
 
@@ -257,21 +273,21 @@ pub fn get(inode: u32, name: &[u8], _uid: u32) -> Result<Vec<u8>, i32> {
 /// List extended attributes for an inode
 ///
 /// # Arguments
-/// * `inode` - Inode number
+/// * `inode` - Filesystem endpoint and inode number
 /// * `uid` - User ID for permission checking
 ///
 /// # Returns
 /// * `Ok(names)` - List of attribute names
 /// * `Err(errno)` - Error code
-pub fn list(inode: u32, _uid: u32) -> Result<Vec<Vec<u8>>, i32> {
+pub fn list(inode: FileId, uid: u32) -> Result<Vec<Vec<u8>>, i32> {
     let table = XATTR_TABLE.lock();
     let mut result = Vec::new();
 
     if let Some(bucket) = table.get(&inode) {
-        for name in bucket.entries.keys() {
-            let mut n = Vec::new();
-            let _ = n.extend_from_slice(name);
-            let _ = result.push(n);
+        for entry in bucket.entries.values() {
+            if handlers::is_allowed(entry.get_name(), uid) {
+                result.push(entry.get_name().to_vec());
+            }
         }
     }
 
@@ -281,26 +297,24 @@ pub fn list(inode: u32, _uid: u32) -> Result<Vec<Vec<u8>>, i32> {
 /// Remove an extended attribute
 ///
 /// # Arguments
-/// * `inode` - Inode number
+/// * `inode` - Filesystem endpoint and inode number
 /// * `name` - Attribute name
 /// * `uid` - User ID for permission checking
 ///
 /// # Returns
 /// * `Ok(())` - Success
 /// * `Err(errno)` - Error code
-pub fn remove(inode: u32, name: &[u8], _uid: u32) -> Result<(), i32> {
-    let ns = XattrNamespace::from_name(name);
-
-    // Check namespace permissions
-    if ns.requires_privilege() {
-        common::debug!("vfs: xattr remove requires privilege for namespace {:?}", ns);
-    }
-
+pub fn remove(inode: FileId, name: &[u8], uid: u32) -> Result<(), i32> {
+    let key = xattr_key(name)?;
+    check_access(name, uid)?;
     let mut table = XATTR_TABLE.lock();
 
     if let Some(bucket) = table.get_mut(&inode) {
-        if bucket.entries.remove(name).is_some() {
-            common::debug!("vfs: xattr removed inode={} name={:?}", inode, core::str::from_utf8(name).unwrap_or("(binary)"));
+        if bucket.entries.remove(&key).is_some() {
+            if bucket.entries.len() == 0 {
+                table.remove(&inode);
+            }
+            common::debug!("vfs: xattr removed file={:?} name={:?}", inode, core::str::from_utf8(name).unwrap_or("(binary)"));
             return Ok(());
         }
     }
@@ -309,22 +323,24 @@ pub fn remove(inode: u32, name: &[u8], _uid: u32) -> Result<(), i32> {
 }
 
 /// Check if an attribute exists
-pub fn exists(inode: u32, name: &[u8]) -> bool {
+pub fn exists(inode: FileId, name: &[u8]) -> bool {
+    let Ok(key) = xattr_key(name) else { return false };
     let table = XATTR_TABLE.lock();
 
     if let Some(bucket) = table.get(&inode) {
-        bucket.entries.contains_key(name)
+        bucket.entries.contains_key(&key)
     } else {
         false
     }
 }
 
 /// Get attribute value size without copying
-pub fn get_size(inode: u32, name: &[u8]) -> Result<usize, i32> {
+pub fn get_size(inode: FileId, name: &[u8]) -> Result<usize, i32> {
+    let key = xattr_key(name)?;
     let table = XATTR_TABLE.lock();
 
     if let Some(bucket) = table.get(&inode) {
-        if let Some(entry) = bucket.entries.get(name) {
+        if let Some(entry) = bucket.entries.get(&key) {
             return Ok(entry.value.len());
         }
     }
@@ -333,14 +349,13 @@ pub fn get_size(inode: u32, name: &[u8]) -> Result<usize, i32> {
 }
 
 /// Get total size needed for listing all xattrs (for listxattr buffer sizing)
-pub fn list_size(inode: u32) -> usize {
+pub fn list_size(inode: FileId) -> usize {
     let table = XATTR_TABLE.lock();
 
     if let Some(bucket) = table.get(&inode) {
         let mut size = 0;
-        for name in bucket.entries.keys() {
-            let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-            size += name_len + 1; // +1 for null terminator
+        for entry in bucket.entries.values() {
+            size += entry.name_len + 1;
         }
         return size;
     }
@@ -356,18 +371,14 @@ pub fn list_size(inode: u32) -> usize {
 pub mod handlers {
     use super::*;
 
-    /// Get SELinux context
-    pub fn get_selinux_context(inode: u32) -> Option<Vec<u8>> {
-        let mut result = Vec::new();
-        let _ = result.extend_from_slice(b"unconfined_u:object_r:user_tmp_t:s0");
-        Some(result)
+    /// Read the stored label, not a computed SELinux security context.
+    pub fn get_selinux_context(inode: FileId) -> Option<Vec<u8>> {
+        get(inode, security::SELINUX_CONTEXTS, 0).ok()
     }
 
     /// Set SELinux context (requires CAP_MAC_ADMIN)
-    pub fn set_selinux_context(_inode: u32, _context: &[u8]) -> Result<(), i32> {
-        // In a real implementation, validate and set SELinux context
-        common::debug!("vfs: set_selinux_context not fully implemented");
-        Ok(())
+    pub fn set_selinux_context(_inode: FileId, _context: &[u8]) -> Result<(), i32> {
+        Err(errors::ENOSYS)
     }
 
     /// Get socket protocol name ("system.sockprotoname.*", Linux interface).
@@ -375,42 +386,18 @@ pub mod handlers {
     /// The socket table does not track inode numbers, so there is no mapping
     /// to consult: per POSIX xattr semantics this reports ENODATA (None)
     /// rather than a fabricated protocol name.
-    pub fn get_sockprotoname(_inode: u32) -> Option<Vec<u8>> {
+    pub fn get_sockprotoname(_inode: FileId) -> Option<Vec<u8>> {
         None
     }
 
     /// Get file capability (security.capability)
-    pub fn get_capability(_inode: u32) -> Option<Vec<u8>> {
-        // In a real implementation, look up file capabilities
-        None
+    pub fn get_capability(inode: FileId) -> Option<Vec<u8>> {
+        get(inode, b"security.capability", 0).ok()
     }
 
-    /// Check if xattr is allowed by security policy
-    pub fn is_allowed(name: &[u8], uid: u32, is_privileged: bool) -> bool {
-        let ns = XattrNamespace::from_name(name);
-
-        match ns {
-            XattrNamespace::User => {
-                // user.* - anyone can read, only owner or privileged can write
-                true
-            }
-            XattrNamespace::Security => {
-                // security.* - requires privilege
-                is_privileged
-            }
-            XattrNamespace::System => {
-                // system.* - partially restricted
-                is_privileged
-            }
-            XattrNamespace::Trusted => {
-                // trusted.* - requires CAP_SYS_ADMIN
-                is_privileged
-            }
-            XattrNamespace::Unknown => {
-                // Unknown namespaces are generally allowed but may be filtered
-                true
-            }
-        }
+    /// Restricted namespace access requires a trusted root identity.
+    pub fn is_allowed(name: &[u8], uid: u32) -> bool {
+        uid == 0 || !XattrNamespace::from_name(name).requires_privilege()
     }
 }
 
@@ -438,26 +425,24 @@ pub mod security {
     pub const EVMSIG: &[u8] = b"security.evm";
 
     /// Get security.selinux context
-    pub fn get_selinux(inode: u32) -> Option<Vec<u8>> {
+    pub fn get_selinux(inode: FileId) -> Option<Vec<u8>> {
         handlers::get_selinux_context(inode)
     }
 
     /// Set security.selinux context
-    pub fn set_selinux(inode: u32, context: &[u8]) -> Result<(), i32> {
+    pub fn set_selinux(inode: FileId, context: &[u8]) -> Result<(), i32> {
         handlers::set_selinux_context(inode, context)
     }
 
     /// Get all security.* xattrs for an inode
-    pub fn list_security(inode: u32) -> Vec<Vec<u8>> {
+    pub fn list_security(inode: FileId) -> Vec<Vec<u8>> {
         let table = XATTR_TABLE.lock();
         let mut result = Vec::new();
 
         if let Some(bucket) = table.get(&inode) {
-            for name in bucket.entries.keys() {
-                if name.starts_with(b"security.") {
-                    let mut n = Vec::new();
-                    let _ = n.extend_from_slice(name);
-                    let _ = result.push(n);
+            for entry in bucket.entries.values() {
+                if entry.get_namespace() == XattrNamespace::Security {
+                    result.push(entry.get_name().to_vec());
                 }
             }
         }
@@ -487,21 +472,19 @@ pub mod system {
     pub const TRUSTED_KEY: &[u8] = b"trusted.key";
 
     /// Get socket protocol name
-    pub fn get_sockprotoname(inode: u32) -> Option<Vec<u8>> {
+    pub fn get_sockprotoname(inode: FileId) -> Option<Vec<u8>> {
         handlers::get_sockprotoname(inode)
     }
 
     /// Get all system.* xattrs for an inode
-    pub fn list_system(inode: u32) -> Vec<Vec<u8>> {
+    pub fn list_system(inode: FileId) -> Vec<Vec<u8>> {
         let table = XATTR_TABLE.lock();
         let mut result = Vec::new();
 
         if let Some(bucket) = table.get(&inode) {
-            for name in bucket.entries.keys() {
-                if name.starts_with(b"system.") {
-                    let mut n = Vec::new();
-                    let _ = n.extend_from_slice(name);
-                    let _ = result.push(n);
+            for entry in bucket.entries.values() {
+                if entry.get_namespace() == XattrNamespace::System {
+                    result.push(entry.get_name().to_vec());
                 }
             }
         }
@@ -563,11 +546,13 @@ pub fn do_getxattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Erro
     let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;
     let vnode = vnode::get(of.vnode_idx as u16).ok_or(Error::NoEnt)?;
 
-    match get(vnode.inode, name, 0) {
+    match get(vnode.into(), name, UNVERIFIED_UID) {
         Ok(value) => {
-            let copy_len = value.len().min(size);
-            if copy_len > 0 {
-                comm::copy_to_user(&value[..copy_len], value_ptr, copy_len)?;
+            if size > 0 {
+                if size < value.len() {
+                    return Err(Error::Range);
+                }
+                comm::copy_to_user(&value, value_ptr, value.len())?;
             }
             // Return the total attribute size (like the POSIX getxattr)
             reply.set_u32(4, value.len() as u32);
@@ -579,7 +564,7 @@ pub fn do_getxattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Erro
 }
 
 /// Handle setxattr() system call
-pub fn do_setxattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+pub fn do_setxattr(msg: &RawMessage) -> Result<i32, Error> {
     let fd = msg.get_u32(4) as usize;
     let name_ptr = msg.get_u32(8) as usize;
     let value_ptr = msg.get_u32(12) as usize;
@@ -619,7 +604,7 @@ pub fn do_setxattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Erro
         _ => return Err(Error::Inval),
     };
 
-    match set(vnode.inode, name, &value_buf, xflags, 0) {
+    match set(vnode.into(), name, &value_buf, xflags, UNVERIFIED_UID) {
         Ok(()) => Ok(0),
         Err(errors::EEXIST) => Err(Error::Exist),
         Err(errors::ENOATTR) => Err(Error::NoData),
@@ -637,15 +622,17 @@ pub fn do_listxattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Err
     let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;
     let vnode = vnode::get(of.vnode_idx as u16).ok_or(Error::NoEnt)?;
 
-    let names = list(vnode.inode, 0).map_err(Error::from_errno)?;
+    let names = list(vnode.into(), UNVERIFIED_UID).map_err(Error::from_errno)?;
     let mut flat: Vec<u8> = Vec::new();
     for name in names.iter() {
         let _ = flat.extend_from_slice(name);
         let _ = flat.push(b'\0');
     }
-    let copy_len = flat.len().min(size);
-    if copy_len > 0 {
-        comm::copy_to_user(&flat[..copy_len], list_ptr, copy_len)?;
+    if size > 0 {
+        if size < flat.len() {
+            return Err(Error::Range);
+        }
+        comm::copy_to_user(&flat, list_ptr, flat.len())?;
     }
     // Return the total buffer size needed
     reply.set_u32(4, flat.len() as u32);
@@ -653,7 +640,7 @@ pub fn do_listxattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Err
 }
 
 /// Handle removexattr() system call
-pub fn do_removexattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
+pub fn do_removexattr(msg: &RawMessage) -> Result<i32, Error> {
     let fd = msg.get_u32(4) as usize;
     let name_ptr = msg.get_u32(8) as usize;
     let proc_idx = 0usize;
@@ -669,7 +656,7 @@ pub fn do_removexattr(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, E
     let of = filedes::get(proc_idx, fd).ok_or(Error::BadF)?;
     let vnode = vnode::get(of.vnode_idx as u16).ok_or(Error::NoEnt)?;
 
-    match remove(vnode.inode, name, 0) {
+    match remove(vnode.into(), name, UNVERIFIED_UID) {
         Ok(()) => Ok(0),
         Err(errors::ENOATTR) => Err(Error::NoData),
         Err(e) => Err(Error::from_errno(e)),

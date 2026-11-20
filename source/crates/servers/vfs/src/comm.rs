@@ -11,7 +11,6 @@ use common::error::Error;
 use self::errors::{EACCES, EBUSY, EEXIST, ENFILE, ENOSPC, EPERM};
 
 const TRNS_MAX: usize = 64;
-const REPLY_BUF_SIZE: usize = 256;
 
 /// Transaction status
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,15 +152,6 @@ fn alloc_trans() -> Option<usize> {
         }
     }
     None
-}
-
-fn free_trans(slot: usize) {
-    if slot >= TRNS_MAX {
-        return;
-    }
-    let mut table = TRANS_TABLE.lock();
-    table[slot].active = false;
-    table[slot].status = TransStatus::Free;
 }
 
 fn alloc_trn_id() -> u32 {
@@ -793,15 +783,8 @@ pub fn copy_to_user(src: &[u8], dst_addr: usize, len: usize) -> Result<usize, Er
         return Ok(0);
     }
 
-    // In a full implementation, this would:
-    // 1. Parse the dst_addr to get the endpoint and offset
-    // 2. Use safecopy IPC to transfer the data
-    // 3. Return the actual number of bytes copied
-
-    common::debug!("vfs: copy_to_user dst=0x{:x} len={}", dst_addr, copy_len);
-
-    // Return the number of bytes that would be copied
-    Ok(copy_len)
+    common::debug!("vfs: copy_to_user dst=0x{:x} len={} -> EFAULT (no grant)", dst_addr, copy_len);
+    Err(Error::Fault)
 }
 
 /// Copy a null-terminated path string from user space.
@@ -1046,7 +1029,7 @@ pub mod errors {
 
     /// Check if error indicates a blocking operation
     pub fn is_blocking(err: i32) -> bool {
-        matches!(err, EAGAIN | EWOULDBLOCK)
+        err == EAGAIN
     }
 
     /// Check if error indicates a permission issue

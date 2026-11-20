@@ -6,6 +6,7 @@
 
 use crate::vnode;
 use crate::comm::errors;
+use crate::FixedMap;
 use alloc::vec::Vec;
 
 /// Maximum symbolic link depth to prevent infinite loops
@@ -80,18 +81,16 @@ pub fn init() {
 // Symbolic Link Operations
 // ============================================================================
 
-/// Create a symbolic link
+/// Cache a symbolic link target for an existing inode
 ///
 /// # Arguments
 /// * `inode` - Inode number for the symlink
 /// * `target` - Target path the symlink should point to
-/// * `uid` - Owner UID
-/// * `gid` - Owner GID
 ///
 /// # Returns
 /// * `Ok(())` - Success
 /// * `Err(errno)` - Error code
-pub fn create(inode: u32, target: &[u8], uid: u32, gid: u32) -> Result<(), i32> {
+pub fn create(inode: u32, target: &[u8]) -> Result<(), i32> {
     if target.len() >= MAX_SYMLINK_TARGET {
         return Err(errors::ENAMETOOLONG);
     }
@@ -222,7 +221,6 @@ pub fn resolve_path(
     
     let mut current_inode: u32 = 0;
     let mut depth = 0;
-    let mut symlink_followed = false;
     
     // Get starting point from mount table
     if let Some((fs_ep, root_ino, _)) = mount::lookup_mount(path) {
@@ -267,7 +265,6 @@ pub fn resolve_path(
                 
                 // Read the symlink target
                 let target = readlink(next_inode)?;
-                symlink_followed = true;
                 
                 // Continue resolution with the target
                 // This is a simplified version - real implementation would
@@ -432,85 +429,4 @@ pub fn get_stats() -> SymlinkStats {
     }
     
     stats
-}
-
-// ============================================================================
-// VFS Message Handler Interface (do_* functions)
-// ============================================================================
-
-use common::error::Error;
-use common::RawMessage;
-use crate::FixedMap;
-
-/// Handle symlink() system call
-pub fn do_symlink(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    // msg[4] = target_ptr (user space)
-    // msg[8] = linkpath_ptr (user space)
-    // In a full implementation, we would:
-    // 1. Copy target from user space
-    // 2. Look up parent directory of linkpath
-    // 3. Create new inode with symlink type
-    // 4. Store target path in inode
-    // 5. Create directory entry
-
-    common::info!("vfs: do_symlink called - not fully implemented");
-
-    // Return ENOSYS to indicate this needs FS support
-    reply.set_u32(4, Error::NoSys.errno() as u32);
-    Err(Error::NoSys)
-}
-
-/// Handle readlink() system call
-pub fn do_readlink(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    // msg[4] = path_ptr (user space)
-    // msg[8] = buf_ptr (user space)
-    // msg[12] = bufsiz
-
-    let _path_ptr = msg.get_u32(4) as usize;
-    let buf_ptr = msg.get_u32(8) as usize;
-    let bufsiz = msg.get_u32(12) as usize;
-
-    common::info!("vfs: do_readlink path=0x{:x} buf=0x{:x} size={}",
-                  _path_ptr, buf_ptr, bufsiz);
-
-    // In a full implementation:
-    // 1. Look up path to get the symlink inode
-    // 2. Read target path from inode
-    // 3. Copy to user buffer at buf_ptr
-
-    // For now, return 0 (no data)
-    reply.set_u32(4, 0);
-    Ok(0)
-}
-
-/// Handle symlinkat() system call
-pub fn do_symlinkat(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    // msg[4] = target_ptr (user space)
-    // msg[8] = newdirfd (directory fd)
-    // msg[12] = linkpath_ptr (user space)
-
-    common::info!("vfs: do_symlinkat called - not fully implemented");
-
-    reply.set_u32(4, Error::NoSys.errno() as u32);
-    Err(Error::NoSys)
-}
-
-/// Handle readlinkat() system call
-pub fn do_readlinkat(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error> {
-    // msg[4] = dfd (directory fd)
-    // msg[8] = path_ptr (user space)
-    // msg[12] = buf_ptr (user space)
-    // msg[16] = bufsiz
-
-    let _dfd = msg.get_u32(4) as usize;
-    let _path_ptr = msg.get_u32(8) as usize;
-    let buf_ptr = msg.get_u32(12) as usize;
-    let bufsiz = msg.get_u32(16) as usize;
-
-    common::info!("vfs: do_readlinkat dfd={} buf=0x{:x} size={}",
-                  _dfd, buf_ptr, bufsiz);
-
-    // Same as readlink for now
-    reply.set_u32(4, 0);
-    Ok(0)
 }

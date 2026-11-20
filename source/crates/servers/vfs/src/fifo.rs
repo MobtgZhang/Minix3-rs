@@ -5,9 +5,7 @@
 //! processes to access it.
 
 use spin::{Lazy, Mutex};
-use crate::vnode;
 use crate::pipe;
-use crate::filedes;
 use crate::comm::errors as errors;
 
 /// Maximum number of FIFOs

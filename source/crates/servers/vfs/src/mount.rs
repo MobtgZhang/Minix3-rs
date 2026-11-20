@@ -6,9 +6,8 @@
 use spin::Mutex;
 use common::error::Error;
 use common::RawMessage;
-use crate::vnode;
 use crate::comm;
-use crate::comm::errors;
+use crate::filedes;
 use crate::request;
 use alloc::vec::Vec;
 
@@ -324,13 +323,6 @@ pub fn get_fs_by_dev(dev: u32) -> Option<u32> {
     None
 }
 
-/// Check if any files are open on a filesystem
-pub fn has_open_files(fs_ep: u32) -> bool {
-    // In a full implementation, check if any vnodes are in use from this FS
-    // For now, return false
-    false
-}
-
 /// Get mount flags as string
 pub fn mount_flags_str(flags: u32) -> &'static str {
     if flags & common::message::mount_flags::MS_RDONLY != 0 {
@@ -579,8 +571,7 @@ pub fn do_umount(msg: &RawMessage, reply: &mut RawMessage) -> Result<i32, Error>
         return Err(Error::Perm);
     }
 
-    // 4. Check if filesystem is busy (open files, current dir, etc.)
-    if has_open_files(fs_ep) {
+    if filedes::has_open_files(fs_ep) {
         common::warn!("vfs: cannot unmount - filesystem busy");
         return Err(Error::Busy);
     }

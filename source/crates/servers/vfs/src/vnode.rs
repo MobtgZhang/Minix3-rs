@@ -69,11 +69,6 @@ impl Default for Vnode {
     }
 }
 
-/// Vnode hash bucket
-struct VnodeBucket {
-    head: i16,
-}
-
 static VNODE_HASH: Mutex<[i16; VNODE_HASH_SIZE]> = 
     Mutex::new([-1i16; VNODE_HASH_SIZE]);
 
@@ -156,10 +151,7 @@ pub fn find_vnode(fs_ep: u32, inode: u32) -> Option<u16> {
 
 pub fn get(idx: u16) -> Option<Vnode> {
     let table = VNODE_TABLE.lock();
-    match &table[idx as usize] {
-        Some(v) => Some(v.clone()),
-        None => None,
-    }
+    table.get(usize::from(idx)).and_then(Option::as_ref).cloned()
 }
 
 /// Refresh an entry's cached attributes from an authoritative source
@@ -181,7 +173,7 @@ pub fn hold(idx: u16) {
 
 pub fn release(idx: u16) {
     let mut table = VNODE_TABLE.lock();
-    if let Some(ref mut v) = table[idx as usize] {
+    if let Some(v) = table.get_mut(usize::from(idx)).and_then(Option::as_mut) {
         v.refcount = v.refcount.saturating_sub(1);
     }
 }
