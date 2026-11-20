@@ -21,11 +21,7 @@ name = "poweroff"
 path = "src/poweroff.rs"
 
 [dependencies]
-common = { workspace = true }
-ipc = { workspace = true }
-libsys = { workspace = true }
-log = { workspace = true }
-cfg-if = { workspace = true }
+ulib = { path = "../ulib" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

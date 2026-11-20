@@ -75,7 +75,7 @@ fn current_name() -> alloc::string::String {
 /// Rewrite `/etc/shadow`, replacing the password field for `name`.
 fn update_shadow(name: &str, password: &str) {
     let fd = open("/etc/shadow", oflag::RDONLY);
-    let mut text = if fd >= 0 {
+    let text = if fd >= 0 {
         let mut out = alloc::vec::Vec::new();
         let mut tmp = [0u8; 256];
         loop {

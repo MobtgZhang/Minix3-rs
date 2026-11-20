@@ -9,7 +9,7 @@
 extern crate alloc;
 extern crate ulib;
 
-use ulib::{chown, print, println};
+use ulib::{chown, println};
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {

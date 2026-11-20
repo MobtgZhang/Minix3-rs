@@ -5,7 +5,6 @@
 #![no_std]
 #![no_main]
 
-use common::error::Error;
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
 use common::info;

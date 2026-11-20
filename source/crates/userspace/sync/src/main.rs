@@ -3,56 +3,13 @@
 #![no_std]
 #![no_main]
 
-use common::info;
-
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    loop {
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "aarch64")]
-unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "riscv64")]
-unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "loongarch64")]
-unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-    }
+    ulib::exit(134)
 }
 
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
-    info!("sync: flushing filesystem buffers");
-    
-    unsafe {
-        core::arch::asm!(
-            "mov eax, 36",
-            "int 0x80",
-            options(nomem, nostack)
-        );
-    }
-
-    loop {
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "aarch64")]
-unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "riscv64")]
-unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "loongarch64")]
-unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-    }
+pub extern "C" fn main(_argc: usize, _argv: *const *const u8) -> i32 {
+    ulib::write(2, b"sync: persistent filesystem sync is not implemented\n");
+    1
 }

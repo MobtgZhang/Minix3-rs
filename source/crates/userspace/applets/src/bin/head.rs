@@ -50,38 +50,24 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) -> i32 {
             rc = 1;
             continue;
         }
-        let mut lines = 0usize;
-        let mut line = String::new();
+        let mut remaining = count;
         let mut buf = [0u8; 512];
-        let mut done = false;
-        loop {
+        while remaining != 0 {
             let n = ulib::read(fd, &mut buf);
             if n <= 0 {
                 break;
             }
-            for &b in &buf[..n as usize] {
-                if b == b'\n' {
-                    ulib::print(&line);
-                    ulib::print("\n");
-                    line.clear();
-                    lines += 1;
-                    if lines >= count {
-                        done = true;
+            let mut end = n as usize;
+            for (index, &byte) in buf[..end].iter().enumerate() {
+                if byte == b'\n' {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        end = index + 1;
                         break;
                     }
-                } else {
-                    let mut ch = [b as u8; 1];
-                    ch[0] = b;
-                    line.push(core::str::from_utf8(&ch).unwrap_or("?").chars().next().unwrap_or('?'));
                 }
             }
-            if done {
-                break;
-            }
-        }
-        if !line.is_empty() && !done {
-            ulib::print(&line);
-            ulib::print("\n");
+            ulib::write(1, &buf[..end]);
         }
         ulib::close(fd);
     }

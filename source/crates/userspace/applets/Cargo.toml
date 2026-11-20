@@ -68,6 +68,10 @@ path = "src/bin/rmdir.rs"
 name = "kill"
 path = "src/bin/kill.rs"
 
+[[bin]]
+name = "smoke-abi"
+path = "src/bin/smoke_abi.rs"
+
 [dependencies]
 ulib = { path = "../ulib" }
 
