@@ -60,6 +60,7 @@ pub mod nr {
     pub const SETUID: u64 = 31;
     pub const SETGID: u64 = 32;
     pub const CHOWN: u64 = 33;
+    pub const CONSOLE_COLUMNS: u64 = 34;
 }
 
 pub mod oflag {
@@ -230,6 +231,11 @@ pub fn write(fd: i32, buf: &[u8]) -> isize {
     unsafe { syscall(nr::WRITE, fd as u64, buf.as_ptr() as u64, buf.len() as u64) as isize }
 }
 
+pub fn console_columns(fd: i32) -> Option<usize> {
+    let columns = unsafe { syscall6(nr::CONSOLE_COLUMNS, fd as u64, 0, 0, 0, 0, 0) };
+    (columns > 0).then_some(columns as usize)
+}
+
 pub fn open(path: &str, flags: u64) -> i32 {
     let mut cpath = [0u8; 256];
     let b = path.as_bytes();
@@ -302,10 +308,22 @@ pub fn wait_status(r: i64) -> (i64, i32) {
 /// brk(2): returns the new break on success.
 pub fn brk(addr: u64) -> u64 {
     let r = unsafe { syscall(nr::BRK, addr, 0, 0) };
-    if r < 0 {
-        0
-    } else {
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // LoongArch64 user programs live in VSEG15 (0xFFFF_8000_...), so a
+        // valid break value is "negative" when the raw i64 syscall result
+        // is sign-checked. The kernel's sys_brk never returns an errno
+        // (it replies with the current break on refusal), so every result
+        // is a valid VA and must be reinterpreted as unsigned.
         r as u64
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        if r < 0 {
+            0
+        } else {
+            r as u64
+        }
     }
 }
 
@@ -388,7 +406,7 @@ pub fn getdents(fd: i32, buf: &mut [u8], count: usize) -> usize {
             nr::GETDENTS,
             fd as u64,
             buf.as_mut_ptr() as u64,
-            count as u64,
+            count.min(buf.len()) as u64,
         )
     };
     if ret < 0 { 0 } else { ret as usize }
@@ -719,22 +737,25 @@ extern "C" {
     fn main(argc: usize, argv: *const *const u8) -> i32;
 }
 
-/// Read argv as &str slices (best-effort, ASCII).
+/// Read argv as UTF-8 strings, replacing invalid byte sequences.
 pub fn argv_strs(argc: usize, argv: *const *const u8) -> alloc::vec::Vec<alloc::string::String> {
     let mut out = alloc::vec::Vec::new();
     for i in 0..argc {
         unsafe {
             let mut p = *argv.add(i);
-            let mut s = alloc::string::String::new();
+            let mut bytes = alloc::vec::Vec::new();
             loop {
                 let c = core::ptr::read_volatile(p);
                 if c == 0 {
                     break;
                 }
-                s.push(c as char);
+                bytes.push(c);
                 p = p.add(1);
             }
-            out.push(s);
+            out.push(match alloc::string::String::from_utf8(bytes) {
+                Ok(arg) => arg,
+                Err(error) => alloc::string::String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            });
         }
     }
     out

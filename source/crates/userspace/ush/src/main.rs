@@ -7,7 +7,6 @@
 
 #![no_std]
 #![no_main]
-#![allow(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
 
@@ -50,10 +49,11 @@ impl core::fmt::Write for FmtConsole {
 #[no_mangle]
 pub extern "C" fn main(_argc: usize, _argv: *const *const u8) -> i32 {
     // Boot logo, then the first prompt.
-    logo::print_logo(&mut FmtConsole).ok();
+    logo::print_logo(&mut FmtConsole, ulib::console_columns(1)).ok();
     println!("");
 
     let mut line = String::new();
+    let mut env = Environment::default();
     loop {
         // Prompt shows the effective user and the absolute cwd:
         // `zhang:/>` at root as zhang, `root:/EFI>` as root.
@@ -67,7 +67,7 @@ pub extern "C" fn main(_argc: usize, _argv: *const *const u8) -> i32 {
         if cmd.is_empty() {
             continue;
         }
-        if !run(cmd) {
+        if !run(cmd, &mut env) {
             break; // exit
         }
     }
@@ -90,7 +90,8 @@ pub extern "C" fn main(_argc: usize, _argv: *const *const u8) -> i32 {
 ///   - Ctrl-L: clear the screen and repaint the prompt + input
 fn readline(prompt: &str, out: &mut String) {
     print(prompt);
-    let mut buf: Vec<u8> = Vec::new();
+    let mut utf8 = [0u8; 4];
+    let mut pending = 0;
     let mut one = [0u8; 1];
     loop {
         let n = ulib::read(0, &mut one);
@@ -100,48 +101,70 @@ fn readline(prompt: &str, out: &mut String) {
         let ch = one[0];
         match ch {
             b'\n' | b'\r' => {
+                if pending != 0 {
+                    echo_input(out, "\u{fffd}");
+                }
                 print("\n");
                 break;
             }
             0x08 | 0x7f => {
                 // Backspace: erase one typed character. Never past the
                 // start of the input line (the prompt stays intact).
-                if buf.pop().is_some() {
+                if pending != 0 {
+                    pending = 0;
+                } else if out.pop().is_some() {
                     print("\x08");
                 }
             }
-            b'\t' => complete(&mut buf),
+            b'\t' if pending == 0 => complete(out),
             0x03 => {
                 // Ctrl-C: discard the line.
                 print("^C\n");
-                buf.clear();
+                out.clear();
                 break;
             }
             0x0c => {
                 // Ctrl-L: clear screen, repaint prompt + current input.
                 print("\x0c");
                 print(prompt);
-                print(&String::from_utf8_lossy(&buf));
+                print(out);
             }
             0x15 => {
                 // Ctrl-U: erase the whole input line.
-                while buf.pop().is_some() {
+                pending = 0;
+                while out.pop().is_some() {
                     print("\x08");
                 }
             }
             ch if ch >= 0x20 => {
-                // Printable or multi-byte UTF-8 lead/continuation byte:
-                // push and echo. The kernel's incremental UTF-8 decoder
-                // assembles multi-byte sequences across writes.
-                if buf.len() < LINE_MAX {
-                    buf.push(ch);
-                    ulib::write(1, &[ch]);
+                if pending != 0 && ch & 0xc0 != 0x80 {
+                    echo_input(out, "\u{fffd}");
+                    pending = 0;
+                }
+                utf8[pending] = ch;
+                pending += 1;
+                match core::str::from_utf8(&utf8[..pending]) {
+                    Ok(text) => {
+                        echo_input(out, text);
+                        pending = 0;
+                    }
+                    Err(error) if error.error_len().is_none() && pending < utf8.len() => {}
+                    Err(_) => {
+                        echo_input(out, "\u{fffd}");
+                        pending = 0;
+                    }
                 }
             }
             _ => {} // other control bytes are ignored
         }
     }
-    *out = String::from_utf8_lossy(&buf).into_owned();
+}
+
+fn echo_input(line: &mut String, text: &str) {
+    if line.len() + text.len() <= LINE_MAX {
+        line.push_str(text);
+        print(text);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -154,18 +177,11 @@ fn readline(prompt: &str, out: &mut String) {
 /// directory prefix and a name prefix; entries come from getdents on that
 /// directory. Multiple matches complete to their longest common prefix; a
 /// single directory match gains a trailing `/`.
-fn complete(buf: &mut Vec<u8>) {
-    let s = match core::str::from_utf8(buf) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    if s.contains('\t') {
-        return; // stale tab byte; should not happen
-    }
+fn complete(line: &mut String) {
     // Split the line at the last space: (already-typed prefix, word).
-    let (before, word) = match s.rfind(' ') {
-        Some(p) => (&s[..=p], &s[p + 1..]),
-        None => ("", s),
+    let (before, word) = match line.rfind(' ') {
+        Some(p) => (&line[..=p], &line[p + 1..]),
+        None => ("", line.as_str()),
     };
     let completing_cmd = before.is_empty();
     // Split the word at the last `/`: (directory, name prefix).
@@ -217,10 +233,11 @@ fn complete(buf: &mut Vec<u8>) {
         let mut lcp = String::from(&cands[0].0);
         for (name, _) in &cands[1..] {
             let common = name
-                .bytes()
-                .zip(lcp.bytes())
+                .chars()
+                .zip(lcp.chars())
                 .take_while(|(a, b)| a == b)
-                .count();
+                .map(|(ch, _)| ch.len_utf8())
+                .sum();
             lcp.truncate(common);
         }
         if lcp.len() <= base.len() {
@@ -229,17 +246,9 @@ fn complete(buf: &mut Vec<u8>) {
         lcp
     };
 
-    // Rebuild the line: typed prefix + directory + replacement name.
-    let newline = alloc::format!("{}{}{}", before, dir, repl);
-    // Repaint: erase the displayed input (one cell per byte for the ASCII
-    // path/command names completion works on), then print the new line.
-    let erased = buf.len();
-    buf.clear();
-    buf.extend_from_slice(newline.as_bytes());
-    for _ in 0..erased {
-        print("\x08");
+    if let Some(suffix) = repl.strip_prefix(base) {
+        echo_input(line, suffix);
     }
-    ulib::write(1, buf);
 }
 
 /// Append the entries of `dir` that start with `base` to `cands`.
@@ -272,26 +281,58 @@ fn words(cmd: &str) -> Vec<&str> {
     cmd.split_whitespace().collect()
 }
 
-/// Extract stdout redirection (>> or >) from args. Returns (filtered_args, redir).
-/// redir = Some((append, filename))
-fn extract_redir<'a>(args: &'a [&'a str]) -> (Vec<&'a str>, Option<(bool, &'a str)>) {
-    let mut out: Vec<&'a str> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == ">>" && i + 1 < args.len() {
-            return (out, Some((true, args[i + 1])));
-        } else if args[i] == ">" && i + 1 < args.len() {
-            return (out, Some((false, args[i + 1])));
-        } else {
-            out.push(args[i]);
+#[derive(Clone, Copy)]
+struct Redirection<'a> {
+    path: &'a str,
+    fd: i32,
+    flags: u64,
+}
+
+fn extract_redir<'a>(args: &[&'a str]) -> Option<(Vec<&'a str>, Vec<Redirection<'a>>)> {
+    let mut words = Vec::new();
+    let mut redirects = Vec::new();
+    let mut args = args.iter().copied();
+    let output = ulib::oflag::WRONLY | ulib::oflag::CREAT;
+    while let Some(arg) = args.next() {
+        let (fd, flags) = match arg {
+            "<" => (0, ulib::oflag::RDONLY),
+            ">" => (1, output | ulib::oflag::TRUNC),
+            ">>" => (1, output | ulib::oflag::APPEND),
+            _ => {
+                words.push(arg);
+                continue;
+            }
+        };
+        let path = args.next()?;
+        if matches!(path, "<" | ">" | ">>") {
+            return None;
         }
-        i += 1;
+        redirects.push(Redirection { path, fd, flags });
     }
-    (out, None)
+    Some((words, redirects))
+}
+
+fn redirect(redirection: Redirection<'_>) -> bool {
+    let fd = ulib::open(redirection.path, redirection.flags);
+    if fd < 0 {
+        let _ = ulib::write(2, b"ush: redirect: cannot open file\n");
+        return false;
+    }
+    if fd == redirection.fd {
+        return true;
+    }
+    let result = ulib::dup2(fd, redirection.fd);
+    ulib::close(fd);
+    if result < 0 {
+        let _ = ulib::write(2, b"ush: redirect: dup2 failed\n");
+        false
+    } else {
+        true
+    }
 }
 
 /// Execute one command line. Returns false when the shell should exit.
-fn run(cmd: &str) -> bool {
+fn run(cmd: &str, env: &mut Environment) -> bool {
     let w = words(cmd);
     let Some(prog) = w.first() else { return true };
     let args: Vec<&str> = w[1..].to_vec();
@@ -309,7 +350,10 @@ fn run(cmd: &str) -> bool {
             println!("editing:  tab completes commands and paths, ctrl-u erases the line");
         }
         "echo" => {
-            let (eargs, redir) = extract_redir(&args);
+            let Some((eargs, redirects)) = extract_redir(&args) else {
+                println!("ush: redirection requires a filename");
+                return true;
+            };
             let mut nl = true;
             let mut i = 0;
             if eargs.first().copied() == Some("-n") {
@@ -317,25 +361,31 @@ fn run(cmd: &str) -> bool {
                 i = 1;
             }
             let msg = eargs[i..].join(" ");
-            let expanded = expand_vars(&msg);
-            let mut out = String::from(&expanded);
+            let mut out = expand_vars(&msg, env);
             if nl {
                 out.push('\n');
             }
-            if let Some((append, file)) = redir {
-                let mut flags = ulib::oflag::WRONLY | ulib::oflag::CREAT;
-                if append {
-                    flags |= ulib::oflag::APPEND;
-                } else {
-                    flags |= ulib::oflag::TRUNC;
+            let mut output = None;
+            for redirection in redirects {
+                let fd = ulib::open(redirection.path, redirection.flags);
+                if fd < 0 {
+                    if let Some(previous) = output {
+                        ulib::close(previous);
+                    }
+                    println!("echo: cannot open {}", redirection.path);
+                    return true;
                 }
-                let fd = ulib::open(file, flags);
-                if fd >= 0 {
-                    ulib::write(fd, out.as_bytes());
+                if redirection.fd == 1 {
+                    if let Some(previous) = output.replace(fd) {
+                        ulib::close(previous);
+                    }
+                } else {
                     ulib::close(fd);
-                } else {
-                    println!("echo: cannot open {}", file);
                 }
+            }
+            if let Some(fd) = output {
+                ulib::write(fd, out.as_bytes());
+                ulib::close(fd);
             } else {
                 ulib::print(&out);
             }
@@ -359,11 +409,11 @@ fn run(cmd: &str) -> bool {
                     let name = &a[..eq];
                     let value = &a[eq + 1..];
                     if !name.is_empty() {
-                        env_set(name, value);
+                        env.set(name, value);
                     }
                 } else if !a.is_empty() {
                     // `export NAME` prints the current value.
-                    match env_get(a) {
+                    match env.get(a) {
                         Some(v) => println(&alloc::format!("{}={}", a, v)),
                         None => println("unset"),
                     }
@@ -372,19 +422,19 @@ fn run(cmd: &str) -> bool {
         }
         "unset" => {
             for a in &args {
-                env_unset(a);
+                env.0.retain(|(name, _)| name != a);
             }
         }
         "set" => {
             if args.is_empty() {
-                for (k, v) in env_list() {
+                for (k, v) in &env.0 {
                     println(&alloc::format!("{}={}", k, v));
                 }
             } else {
                 // `set VAR value` form.
                 if let Some(name) = args.first() {
                     let value = args.get(1).copied().unwrap_or("");
-                    env_set(name, value);
+                    env.set(name, value);
                 }
             }
         }
@@ -393,7 +443,7 @@ fn run(cmd: &str) -> bool {
             let mut line = String::new();
             readline("", &mut line);
             if !line.is_empty() {
-                env_set(var, line.trim());
+                env.set(var, line.trim());
             }
         }
         "true" => {}
@@ -402,8 +452,11 @@ fn run(cmd: &str) -> bool {
             // a no-op placeholder so scripts read naturally.
         }
         other => {
-            let (eargs, redir) = extract_redir(&args);
-            if !spawn(other, &eargs, redir) {
+            let Some((eargs, redirects)) = extract_redir(&args) else {
+                println!("ush: redirection requires a filename");
+                return true;
+            };
+            if !spawn(other, &eargs, &redirects) {
                 println!("ush: fork failed");
             }
         }
@@ -412,7 +465,7 @@ fn run(cmd: &str) -> bool {
 }
 
 /// Expand `$NAME` occurrences against the shell environment.
-fn expand_vars(s: &str) -> alloc::string::String {
+fn expand_vars(s: &str, env: &Environment) -> alloc::string::String {
     let mut out = alloc::string::String::new();
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -427,8 +480,8 @@ fn expand_vars(s: &str) -> alloc::string::String {
             }
             if end > start {
                 let name = core::str::from_utf8(&bytes[start..end]).unwrap_or("");
-                if let Some(v) = env_get(name) {
-                    out.push_str(&v);
+                if let Some(v) = env.get(name) {
+                    out.push_str(v);
                 }
                 i = end;
                 continue;
@@ -457,47 +510,26 @@ fn utf8_len(b: u8) -> usize {
     }
 }
 
-// ─── Shell environment ───────────────────────────────────────────────────────
-//
-// The shell is single-threaded; a plain static table (the codebase's
-// established `static mut` pattern) is sufficient and avoids TLS
-// requirements on the freestanding target.
+#[derive(Default)]
+struct Environment(Vec<(String, String)>);
 
-static mut ENV_TABLE: Option<Vec<(String, String)>> = None;
-
-fn env_slot() -> &'static mut Vec<(String, String)> {
-    // Single-threaded shell: the lazy table is only touched from main().
-    let slot = unsafe { &mut *core::ptr::addr_of_mut!(ENV_TABLE) };
-    if slot.is_none() {
-        *slot = Some(Vec::new());
+impl Environment {
+    fn set(&mut self, name: &str, value: &str) {
+        if let Some((_, existing)) = self.0.iter_mut().find(|(key, _)| key == name) {
+            *existing = String::from(value);
+        } else {
+            self.0.push((String::from(name), String::from(value)));
+        }
     }
-    slot.as_mut().unwrap()
-}
 
-fn env_set(name: &str, value: &str) {
-    let table = env_slot();
-    if let Some(pos) = table.iter().position(|(k, _)| k == name) {
-        table[pos].1 = String::from(value);
-    } else {
-        table.push((String::from(name), String::from(value)));
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
     }
-}
-
-fn env_unset(name: &str) {
-    env_slot().retain(|(k, _)| k != name);
-}
-
-fn env_get(name: &str) -> Option<String> {
-    env_slot().iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
-}
-
-fn env_list() -> Vec<(String, String)> {
-    env_slot().clone()
 }
 
 /// fork + execve an applet from /sbin or /bin; wait for it. Returns false
 /// if fork itself failed.
-fn spawn(prog: &str, args: &[&str], redir: Option<(bool, &str)>) -> bool {
+fn spawn(prog: &str, args: &[&str], redirects: &[Redirection<'_>]) -> bool {
     // Path resolution: absolute/relative as-is, else search /sbin then /bin.
     let path = if prog.contains('/') {
         String::from(prog)
@@ -523,25 +555,9 @@ fn spawn(prog: &str, args: &[&str], redir: Option<(bool, &str)>) -> bool {
         return false;
     }
     if pid == 0 {
-        // Apply stdout redirection if requested (> trunc, >> append).
-        if let Some((append, file)) = redir {
-            let mut flags = ulib::oflag::WRONLY | ulib::oflag::CREAT;
-            if append {
-                flags |= ulib::oflag::APPEND;
-            } else {
-                flags |= ulib::oflag::TRUNC;
-            }
-            let fd = ulib::open(file, flags);
-            if fd < 0 {
-                let _ = ulib::write(2, b"ush: redirect: cannot open file\n");
+        for &redirection in redirects {
+            if !redirect(redirection) {
                 ulib::exit(1);
-            }
-            if ulib::dup2(fd, 1) < 0 {
-                let _ = ulib::write(2, b"ush: redirect: dup2 failed\n");
-                ulib::exit(1);
-            }
-            if fd != 1 {
-                ulib::close(fd);
             }
         }
         // Child: build NUL-terminated argv and a NULL-terminated pointer array.

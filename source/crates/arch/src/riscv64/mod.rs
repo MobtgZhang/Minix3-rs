@@ -25,17 +25,54 @@ pub fn init() {
         // Install the supervisor trap vector BEFORE enabling the MMU, so
         // any exception after `csrw satp` (e.g. the first instruction fetch
         // with paging on) vectors to a valid handler instead of stvec == 0
-        // (unmapped → triple fault).  sscratch holds this hart's kernel sp
-        // for the trap_entry sp/sscratch swap.
+        // (unmapped → triple fault). Reserve sscratch for the U-mode stack
+        // switch; it remains zero while executing in S-mode.
         //
         // NOTE: medeleg/mideleg/sie are already programmed by OpenSBI
         // (see MIDELEG=0x1666, MEDELEG=0xf4b509 in the OpenSBI banner).
         // medeleg is M-mode-only — writing it from S-mode raises an
         // illegal-instruction exception.  We only install stvec/sscratch here.
-        let ksp: usize;
-        core::arch::asm!("mv {ksp}, sp", ksp = out(reg) ksp, options(nostack, preserves_flags));
-        asm::write_stvec(usermode::trap_entry as u64);
-        asm::write_sscratch(ksp as u64);
+        let trap_entry_ptr = usermode::trap_entry as unsafe extern "C" fn();
+        asm::write_stvec(trap_entry_ptr as usize as u64);
+        asm::write_sscratch(0);
+        // sstatus.SUM (bit 18): allow S-mode to touch U-mode pages. The
+        // kernel writes user buffers in kernel mode on every syscall path
+        // (read/stat/getdents/...) and exec builds the argv stack through
+        // user virtual addresses — on x86 the same is true because SMAP is
+        // not enabled. Without SUM those stores would raise access faults.
+        core::arch::asm!(
+            "li {t}, {sum}",
+            "csrs sstatus, {t}",
+            t = out(reg) _,
+            sum = const 1u64 << 18,
+            options(nostack, preserves_flags)
+        );
+        // sstatus.FS (bits 14:13) = 0b11: enable the floating-point unit.
+        // OpenSBI boots us with FS=Off, and the GPU console's font
+        // renderer (fontlib scaling path) executes fcvt/fmv.w.x in
+        // kernel mode — with FS=Off every such instruction raises an
+        // illegal-instruction trap, which previously looped the console
+        // renderer against the trap handler. Enable FP for both S and U
+        // modes; .fprf is not requested from codegen (see build), but the
+        // kernel itself compiles FP only for the fontlib path.
+        core::arch::asm!(
+            "li {t}, {fs}",
+            "csrs sstatus, {t}",
+            t = out(reg) _,
+            fs = const 0b11 << 13,
+            options(nostack, preserves_flags)
+        );
+        // sie: unmask the S-mode interrupt sources. OpenSBI delegates
+        // SSIP/STIP/SEIP via mideleg, but never enables them in sie —
+        // without STIE the SBI-armed timer interrupt never reaches us and
+        // the idle task's `wfi` sleeps forever.
+        core::arch::asm!(
+            "li {t}, {bits}",
+            "csrs sie, {t}",
+            t = out(reg) _,
+            bits = const (1 << 1) | (1 << 5) | (1 << 9), // SSIE|STIE|SEIE
+            options(nostack, preserves_flags)
+        );
 
         paging::init();
         <plic::Plic as crate::interrupt::InterruptController>::init();
@@ -66,11 +103,42 @@ pub fn delay_us(us: u64) {
     while read_timestamp() < target { core::hint::spin_loop(); }
 }
 
-pub unsafe fn context_switch(
-    prev: *mut crate::context::Context,
-    next: *const crate::context::Context,
-) {
-    asm::switch_context(prev, next)
+// Naked tail jump into `asm::switch_context`, in assembly so it can never
+// gain a prologue or be compiled as a `jalr`.
+//
+// `switch_context` has no prologue and stores the LIVE `ra` and `sp` into
+// `*prev` as the task's resume point (the resumed task `ret`s to the saved
+// `ra` with the saved `sp`). The chain
+// `schedule_inner -> context_switch -> switch_context` must therefore
+// preserve the caller's return address and stack pointer exactly like the
+// aarch64 tail call does (a plain `b` never touches x30). A RISC-V `jalr`
+// always writes `ra`, so both a compiler-emitted tail call and any Rust
+// wrapper that "calls" the switch poisoned every resumed task's
+// `Context.ra` with the address of whatever the linker placed after the
+// call site — resumed tasks jumped into `fixmap_set` and `ret`-looped
+// there until the timer preempted them (the `fixmap: riscv64 map failed`
+// spam). `jr` writes nothing; `la` only uses `t0`, a caller-saved
+// register no resumption depends on.
+core::arch::global_asm!(
+    ".text
+    .globl minix_riscv_ctxsw
+minix_riscv_ctxsw:
+    la  t0, {inner}
+    jr  t0
+    ",
+    inner = sym asm::switch_context,
+);
+
+extern "C" {
+    #[link_name = "minix_riscv_ctxsw"]
+    // Jump to `switch_context` preserving `ra`/`sp`. Declared `extern "C"`
+    // so the compiler must emit a real call (setting `ra` to the caller's
+    // resume address) and can never inline a frame or a tail-call `jalr`
+    // into the chain. Call within `unsafe`.
+    pub fn context_switch(
+        prev: *mut crate::context::Context,
+        next: *const crate::context::Context,
+    );
 }
 
 pub fn kernel_phys_base() -> usize { 0x84000000 }
@@ -80,14 +148,15 @@ pub fn paging_alloc() -> Option<usize> { unsafe { crate::mm_phys_alloc() } }
 /// page number in its low bits; callers pass the raw root physical address.
 pub fn write_page_table_root(root: u64) {
     unsafe {
-        let satp = (8u64 << 60) | ((root >> 12) & ((1u64 << 44) - 1));
+        // MODE 9 = Sv48 — the same format `paging::init` builds. Mode 8
+        // (Sv39) would make the MMU walk a completely different tree.
+        let satp = (9u64 << 60) | ((root >> 12) & ((1u64 << 44) - 1));
         core::arch::asm!("csrw satp, {v}", v = in(reg) satp,
                          options(nostack, preserves_flags));
         core::arch::asm!("sfence.vma", options(nostack, preserves_flags));
     }
 }
 
-/// RISC-V has no TSS; exception entry uses a saved supervisor stack.
 pub fn set_kernel_stack(_top: u64) {}
 
 /// Seed an idle/kernel context.
@@ -107,16 +176,12 @@ pub fn context_stack(ctx: &crate::context::Context) -> u64 {
     ctx.sp
 }
 
-/// Resume address for a forked child: enters `ecall_trampoline`, which builds
-/// the user entry frame on the kernel stack and `sret`s to U-mode.
+/// Resume from a saved user trap frame.
 pub fn user_syscall_resume() -> u64 {
-    usermode::ecall_trampoline as *const () as u64
+    usermode::trap_resume_entry as *const () as u64
 }
 
-/// Seed a user context. Builds a 9-qword user entry frame on the process
-/// kernel stack: `[sepc, sstatus, usp, a0=0, a1=argc, a2=argv_base, a3..a5]`.
-/// `context_switch` restores `sp` from this frame and `ret`s into
-/// `ecall_trampoline`, which loads sepc/sstatus/sp and `sret`s to U-mode.
+/// Seed the register frame for the first return to U-mode.
 pub unsafe fn seed_user_context(
     ctx: &mut crate::context::Context,
     kstack: *mut u8,
@@ -126,35 +191,16 @@ pub unsafe fn seed_user_context(
     argc: u64,
     argv_base: u64,
 ) {
-    let top = (kstack as u64 + kstack_size as u64) & !0xF_u64;
-    let frame = (top - 9 * 8) as *mut u64;
-    unsafe {
-        *frame.add(0) = entry;      // sepc
-        *frame.add(1) = 0;          // sstatus (SPP=0 → user mode)
-        *frame.add(2) = user_sp;    // usp (user stack pointer)
-        *frame.add(3) = 0;          // a0 = fork returns 0 in child
-        *frame.add(4) = argc;       // a1 = argc
-        *frame.add(5) = argv_base;  // a2 = argv_base
-        *frame.add(6) = 0;          // a3
-        *frame.add(7) = 0;          // a4
-        *frame.add(8) = 0;          // a5
-    }
-    ctx.pc = usermode::ecall_trampoline as *const () as u64;
-    ctx.sepc = entry;
-    ctx.ra = usermode::ecall_trampoline as *const () as u64;
-    ctx.sp = frame as u64;
-    ctx.sstatus = 0;
-    ctx.a0 = argc;
-    ctx.a1 = argv_base;
+    let top = (kstack as usize + kstack_size) & !0xf;
+    let frame = unsafe { usermode::user_frame(top, entry, user_sp, argc, argv_base) };
+    set_kernel_context(ctx, user_syscall_resume(), frame);
 }
 
 /// Map one fixmap page.
 pub fn fixmap_set(virt: usize, phys: usize) {
     unsafe {
         let flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6); // V|R|W|A
-        if paging::map_region(virt, phys, 4096, flags).is_err() {
-            common::warn!("fixmap: riscv64 map failed at {:#x}", virt);
-        }
+        let _ = paging::map_region(virt, phys, 4096, flags);
     }
 }
 
@@ -186,7 +232,7 @@ pub fn flush_tlb() {
 const PCI_ECAM_BASE: usize = 0x3000_0000;
 
 /// Read a 32-bit PCI configuration register via ECAM MMIO.
-pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
+pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u16) -> u32 {
     let addr = PCI_ECAM_BASE
         + ((bus as usize) << 20)
         + ((dev as usize) << 15)
@@ -196,7 +242,7 @@ pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
 }
 
 /// Write a 32-bit value to a PCI configuration register via ECAM MMIO.
-pub fn pci_cfg_write(bus: u8, dev: u8, func: u8, reg: u8, val: u32) {
+pub fn pci_cfg_write(bus: u8, dev: u8, func: u8, reg: u16, val: u32) {
     let addr = PCI_ECAM_BASE
         + ((bus as usize) << 20)
         + ((dev as usize) << 15)

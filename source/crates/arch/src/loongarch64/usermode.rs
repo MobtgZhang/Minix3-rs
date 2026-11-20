@@ -1,161 +1,144 @@
-#![allow(missing_docs)]
+//! LoongArch exception entry, dispatch and return.
 
-//! Ring 3 entry/exit paths for LoongArch64.
-//!
-//! * `syscall_entry`   – `syscall` traps into S-mode (see [`super::syscall`]);
-//!   saves args, calls `syscall_dispatch`, returns via `ertn`.
-//! * `syscall_trampoline` – first entry into a fresh user image: build the
-//!   user entry frame on the process kernel stack, then `ertn` to U-mode.
-//! * `page_fault_entry` – exception handler; saves volatile regs, calls
-//!   `page_fault_dispatch`, returns via `ertn`.
-//! * `irq_entry` – interrupt handler; same volatile-save discipline.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct TrapFrame {
+    regs: [u64; 32],
+    era: u64,
+    prmd: u64,
+    fp: [u64; 32],
+    fcsr: u64,
+    fcc: [u8; 8],
+}
 
-// Re-export syscall_entry so `arch::usermode::syscall_entry` works like x86.
-pub use super::syscall::syscall_entry;
+impl TrapFrame {
+    pub fn user(entry: u64, stack: u64, argc: u64, argv: u64) -> Self {
+        let mut regs = [0; 32];
+        regs[3] = stack;
+        regs[4] = argc;
+        regs[5] = argv;
+        Self { regs, era: entry, prmd: 7, fp: [0; 32], fcsr: 0, fcc: [0; 8] }
+    }
+
+}
+
+pub unsafe fn fork_frame(top: usize, frame: *const u64) -> u64 {
+    let mut child = unsafe { frame.cast::<TrapFrame>().read() };
+    child.regs[4] = 0;
+    let dst = (top - core::mem::size_of::<TrapFrame>()) as *mut TrapFrame;
+    unsafe { dst.write(child) };
+    dst as u64
+}
 
 extern "C" {
-    fn page_fault_dispatch(cr2: u64, err: u64) -> u64;
-    fn timer_irq_hook(frame: *const u64, cs: u64) -> u64;
-    #[allow(dead_code)]
-    fn keyboard_irq_hook(frame: *const u64);
+    pub fn trap_entry();
+    pub fn trap_resume();
+    fn portable_user_syscall(number: u64, args: *const u64, frame: *const u64) -> i64;
+    fn page_fault_dispatch(addr: u64, err: u64) -> u64;
+    fn timer_irq_hook(frame: *const u64, privilege: u64) -> u64;
+    fn illegal_exception_dispatch(pc: u64, cause: u64, from_user: bool) -> u64;
 }
 
-/// syscall_trampoline — first entry into a fresh user image.
-///
-/// Entered from `context_switch` with SP pointing at a 9-qword user entry
-/// frame on the process kernel stack:
-///   [sp+0]  era   (user PC)
-///   [sp+8]  prmd  (processor mode)
-///   [sp+16] usp   (user stack pointer)
-///   [sp+24] a0    (= 0 for fork, = argc for exec)
-///   [sp+32] a1    (= argv_base for exec)
-///   [sp+40..72] a2..a5
-///
-/// We restore era/prmd/sp from the frame, set a0..a5, then `ertn` to U-mode
-/// at `era`.
-#[link_section = ".text"]
-#[no_mangle]
-pub unsafe extern "C" fn syscall_trampoline() {
-    core::arch::asm!(
-        // Load the user entry frame.
-        "ld.d $t0, $sp, 0",     // era
-        "ld.d $t1, $sp, 8",     // prmd
-        "ld.d $t2, $sp, 16",    // usp (user sp)
-        "ld.d $t3, $sp, 24",    // a0
-        "ld.d $t4, $sp, 32",    // a1
-        "ld.d $t5, $sp, 40",    // a2
-        "ld.d $t6, $sp, 48",    // a3
-        // Install user state.
-        "csrwr $t0, 0x6",       // $era = t0 (user PC)
-        "csrwr $t1, 0x4",       // $prmd = t1 (user mode)
-        "move $sp, $t2",      // switch to user stack
-        "move $a0, $t3",
-        "move $a1, $t4",
-        "move $a2, $t5",
-        "move $a3, $t6",
-        "ori $a4, $zero, 0",
-        "ori $a5, $zero, 0",
-        // Return to user mode.
-        "ertn",
-        options(noreturn)
-    );
+unsafe extern "C" fn dispatch(frame: *mut TrapFrame) {
+    let estat: u64;
+    unsafe {
+        core::arch::asm!("csrrd {value}, 0x5", value = out(reg) estat, options(nomem, nostack));
+    }
+    let privilege = unsafe { (*frame).prmd & 3 };
+    let cause = (estat >> 16) & 0x3f;
+    match cause {
+        0 if estat & (1 << 11) != 0 => unsafe {
+            core::arch::asm!("csrwr {value}, 0x44", value = inout(reg) 1u64 => _, options(nostack));
+            timer_irq_hook(frame.cast(), privilege);
+        },
+        1..=7 => {
+            let addr: u64;
+            unsafe {
+                core::arch::asm!("csrrd {value}, 0x7", value = out(reg) addr, options(nomem, nostack));
+                let flags = (cause >= 4) as u64
+                    | (((cause == 2 || cause == 4) as u64) << 1)
+                    | (((privilege == 3) as u64) << 2);
+                page_fault_dispatch(addr, flags);
+            }
+        }
+        11 if privilege == 3 => unsafe {
+            (*frame).era += 4;
+            let result = portable_user_syscall((*frame).regs[11], (*frame).regs.as_ptr().add(4), frame.cast());
+            (*frame).regs[4] = result as u64;
+        },
+        _ => unsafe {
+            illegal_exception_dispatch((*frame).era, cause, privilege == 3);
+        },
+    }
 }
 
-/// page_fault_entry — exception handler.
-#[link_section = ".text"]
-#[no_mangle]
-pub unsafe extern "C" fn page_fault_entry() {
-    core::arch::asm!(
-        // Save caller-saved regs: t0-t7, a0-a7 (16 regs = 128 bytes).
-        "addi.d $sp, $sp, -128",
-        "st.d $t0, $sp, 0",
-        "st.d $t1, $sp, 8",
-        "st.d $t2, $sp, 16",
-        "st.d $t3, $sp, 24",
-        "st.d $t4, $sp, 32",
-        "st.d $t5, $sp, 40",
-        "st.d $t6, $sp, 48",
-        "st.d $t7, $sp, 56",
-        "st.d $a0, $sp, 64",
-        "st.d $a1, $sp, 72",
-        "st.d $a2, $sp, 80",
-        "st.d $a3, $sp, 88",
-        "st.d $a4, $sp, 96",
-        "st.d $a5, $sp, 104",
-        "st.d $a6, $sp, 112",
-        "st.d $a7, $sp, 120",
-        // Read exception CSRs.
-        "csrrd $t0, 0x8",   // $t0 = badvaddr (faulting address)
-        "csrrd $t1, 0x9",   // $t1 = ecause (exception cause)
-        "move $a0, $t0",
-        "move $a1, $t1",
-        "move $a2, $sp",
-        "bl {pfd}",
-        // Restore caller-saved regs (a0 already holds return value).
-        "ld.d $t1, $sp, 8",
-        "ld.d $t2, $sp, 16",
-        "ld.d $t3, $sp, 24",
-        "ld.d $t4, $sp, 32",
-        "ld.d $t5, $sp, 40",
-        "ld.d $t6, $sp, 48",
-        "ld.d $t7, $sp, 56",
-        "ld.d $a1, $sp, 72",
-        "ld.d $a2, $sp, 80",
-        "ld.d $a3, $sp, 88",
-        "ld.d $a4, $sp, 96",
-        "ld.d $a5, $sp, 104",
-        "ld.d $a6, $sp, 112",
-        "ld.d $a7, $sp, 120",
-        "addi.d $sp, $sp, 128",
-        "ertn",
-        pfd = sym page_fault_dispatch,
-        options(noreturn)
-    );
-}
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 6
+    .globl trap_entry
+    .type trap_entry, @function
+trap_entry:
+    csrwr $t0, 0x31
+    csrrd $t0, 0x1
+    andi $t0, $t0, 3
+    beqz $t0, 1f
+    move $t0, $sp
+    csrrd $sp, 0x30
+    b 2f
+1:
+    move $t0, $sp
+2:
+    addi.d $sp, $sp, -{frame_size}
+    st.d $t0, $sp, 24
+    csrrd $t0, 0x31
+    .irp reg,1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    st.d $r\reg, $sp, 8*\reg
+    .endr
+    st.d $zero, $sp, 0
+    csrrd $t0, 0x6
+    st.d $t0, $sp, {era}
+    csrrd $t0, 0x1
+    st.d $t0, $sp, {prmd}
+    .irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fst.d $f\reg, $sp, {fp}+8*\reg
+    .endr
+    movfcsr2gr $t0, $fcsr0
+    st.d $t0, $sp, {fcsr}
+    .irp reg,0,1,2,3,4,5,6,7
+    movcf2gr $t0, $fcc\reg
+    st.b $t0, $sp, {fcc}+\reg
+    .endr
+    move $a0, $sp
+    bl {dispatch}
 
-/// irq_entry — interrupt handler.
-#[link_section = ".text"]
-#[no_mangle]
-pub unsafe extern "C" fn irq_entry() {
-    core::arch::asm!(
-        // Save caller-saved regs: t0-t7, a0-a7.
-        "addi.d $sp, $sp, -128",
-        "st.d $t0, $sp, 0",
-        "st.d $t1, $sp, 8",
-        "st.d $t2, $sp, 16",
-        "st.d $t3, $sp, 24",
-        "st.d $t4, $sp, 32",
-        "st.d $t5, $sp, 40",
-        "st.d $t6, $sp, 48",
-        "st.d $t7, $sp, 56",
-        "st.d $a0, $sp, 64",
-        "st.d $a1, $sp, 72",
-        "st.d $a2, $sp, 80",
-        "st.d $a3, $sp, 88",
-        "st.d $a4, $sp, 96",
-        "st.d $a5, $sp, 104",
-        "st.d $a6, $sp, 112",
-        "st.d $a7, $sp, 120",
-        "move $a0, $sp",
-        "bl {hook}",
-        // Restore caller-saved regs.
-        "ld.d $t1, $sp, 8",
-        "ld.d $t2, $sp, 16",
-        "ld.d $t3, $sp, 24",
-        "ld.d $t4, $sp, 32",
-        "ld.d $t5, $sp, 40",
-        "ld.d $t6, $sp, 48",
-        "ld.d $t7, $sp, 56",
-        "ld.d $a1, $sp, 72",
-        "ld.d $a2, $sp, 80",
-        "ld.d $a3, $sp, 88",
-        "ld.d $a4, $sp, 96",
-        "ld.d $a5, $sp, 104",
-        "ld.d $a6, $sp, 112",
-        "ld.d $a7, $sp, 120",
-        "addi.d $sp, $sp, 128",
-        "ertn",
-        hook = sym timer_irq_hook,
-        options(noreturn)
-    );
-}
+    .globl trap_resume
+    .type trap_resume, @function
+trap_resume:
+    .irp reg,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fld.d $f\reg, $sp, {fp}+8*\reg
+    .endr
+    ld.d $t0, $sp, {fcsr}
+    movgr2fcsr $fcsr0, $t0
+    .irp reg,0,1,2,3,4,5,6,7
+    ld.bu $t0, $sp, {fcc}+\reg
+    movgr2cf $fcc\reg, $t0
+    .endr
+    ld.d $t0, $sp, {era}
+    csrwr $t0, 0x6
+    ld.d $t0, $sp, {prmd}
+    csrwr $t0, 0x1
+    .irp reg,1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ld.d $r\reg, $sp, 8*\reg
+    .endr
+    ld.d $sp, $sp, 24
+    ertn
+    "#,
+    frame_size = const core::mem::size_of::<TrapFrame>(),
+    era = const core::mem::offset_of!(TrapFrame, era),
+    prmd = const core::mem::offset_of!(TrapFrame, prmd),
+    fp = const core::mem::offset_of!(TrapFrame, fp),
+    fcsr = const core::mem::offset_of!(TrapFrame, fcsr),
+    fcc = const core::mem::offset_of!(TrapFrame, fcc),
+    dispatch = sym dispatch,
+);

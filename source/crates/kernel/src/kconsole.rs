@@ -49,38 +49,6 @@ unsafe fn outb(port: u16, value: u8) {
 const LINE_MAX: usize = 120;
 static mut LINE_LEN: usize = 0;
 static mut LINE_BUF: [u8; LINE_MAX] = [0; LINE_MAX];
-static mut SHIFT: bool = false;
-
-/// Scancode set 1 → ASCII (make codes). Index = scancode (0x00-0x63).
-const MAP: [u8; 100] = [
-    0,   0x1B, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', // 0x00-0x09
-    b'9', b'0', b'-', b'=', 0x08, b'\t', b'q', b'w', b'e', b'r', // 0x0A-0x13
-    b't', b'y', b'u', b'i', b'o', b'p', b'[', b']', b'\n', 0,   // 0x14-0x1D
-    b'a', b's', b'd', b'f', b'g', b'h', b'j', b'k', b'l', b';', // 0x1E-0x27
-    b'\'', b'`', 0, b'\\', b'z', b'x', b'c', b'v', b'b', b'n',  // 0x28-0x31
-    b'm', b',', b'.', b'/', 0, b'*', 0, b' ', 0, 0,             // 0x32-0x3B
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,                               // 0x3C-0x45
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,                               // 0x46-0x4F
-    0, 0, 0, 0, 0,                                              // 0x50-0x54
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,                               // 0x55-0x5E
-    0, 0, 0, 0, 0,                                              // 0x5F-0x63
-];
-
-/// Shifted variants for the symbol rows.
-const SHIFT_MAP: [u8; 100] = [
-    0, 0x1B, b'!', b'@', b'#', b'$', b'%', b'^', b'&', b'*',
-    b'(', b')', b'_', b'+', 0x08, b'\t', b'Q', b'W', b'E', b'R',
-    b'T', b'Y', b'U', b'I', b'O', b'P', b'{', b'}', b'\n', 0,
-    b'A', b'S', b'D', b'F', b'G', b'H', b'J', b'K', b'L', b':',
-    b'"', b'~', 0, b'|', b'Z', b'X', b'C', b'V', b'B', b'N',
-    b'M', b'<', b'>', b'?', 0, 0, 0, b' ', 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0,
-];
-
 /// Print the shell banner and first prompt.
 pub fn init() {
     if !fbcon::available() {
@@ -95,30 +63,7 @@ fn prompt() {
     fbcon::write_str("minix> ");
 }
 
-/// Called from the IRQ1 handler with a raw scancode.
-pub fn key(scancode: u8) {
-    // Break (release) codes clear modifier state; nothing else.
-    if scancode & 0x80 != 0 {
-        let make = scancode & 0x7F;
-        if make == 0x2A || make == 0x36 {
-            unsafe { SHIFT = false };
-        }
-        return;
-    }
-    // Extended (0xE0-prefixed) sequences: ignore the prefix byte.
-    if scancode == 0xE0 {
-        return;
-    }
-    // Modifier make codes.
-    if scancode == 0x2A || scancode == 0x36 {
-        unsafe { SHIFT = true };
-        return;
-    }
-
-    let ch = match translate_char(scancode) {
-        Some(c) => c,
-        None => return,
-    };
+pub fn key_char(ch: u8) {
     match ch {
         0 => return,
         b'\n' => {
@@ -169,41 +114,6 @@ pub fn key(scancode: u8) {
                 fbcon::putc(ch);
             }
         }
-    }
-}
-
-/// Translate a make scancode into a character, updating shift state.
-/// `None` for non-character keys (F-keys, arrows, ...) and break codes.
-/// Shared by the kernel console (`key`) and the user-mode input path
-/// (`fault::keyboard_irq_hook` → `usys::console_input`).
-pub fn translate_char(scancode: u8) -> Option<u8> {
-    // Break (release) codes clear modifier state.
-    if scancode & 0x80 != 0 {
-        let make = scancode & 0x7F;
-        if make == 0x2A || make == 0x36 {
-            unsafe { SHIFT = false };
-        }
-        return None;
-    }
-    // Extended (0xE0-prefixed) sequences: ignore the prefix byte.
-    if scancode == 0xE0 {
-        return None;
-    }
-    // Modifier make codes.
-    if scancode == 0x2A || scancode == 0x36 {
-        unsafe { SHIFT = true };
-        return None;
-    }
-    let shift = unsafe { SHIFT };
-    let idx = scancode as usize;
-    if idx >= 100 {
-        return None;
-    }
-    let ch = if shift { SHIFT_MAP[idx] } else { MAP[idx] };
-    if ch == 0 {
-        None
-    } else {
-        Some(ch)
     }
 }
 

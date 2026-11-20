@@ -17,6 +17,10 @@ pub struct Aarch64Context {
     pub fp: u64,
     /// Program counter alias
     pub pc: u64,
+    /// Callee-saved low halves of v8..v15, preserved at a kernel task switch.
+    pub simd: [u64; 8],
+    /// Floating-point control register.
+    pub fpcr: u64,
 }
 
 impl Aarch64Context {
@@ -29,6 +33,8 @@ impl Aarch64Context {
             sp: 0,
             fp: 0,
             pc: 0,
+            simd: [0; 8],
+            fpcr: 0,
         }
     }
 }

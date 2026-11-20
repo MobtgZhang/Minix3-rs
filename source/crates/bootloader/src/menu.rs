@@ -1,4 +1,4 @@
-//! Boot menu drawn directly on the UEFI GOP framebuffer.
+//! Boot menu drawn through UEFI GOP, including Blt-only displays.
 //!
 //! All drawing and key reading happen strictly BEFORE `ExitBootServices`;
 //! once boot services are exited the GOP is never touched again – the
@@ -10,14 +10,16 @@
 //! rasterizer: TrueType outlines → quadratic Bézier flattening →
 //! scanline rasterization with 8-bit anti-aliasing.
 
-#![allow(dead_code)]
-
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::fmt::Write;
 
 use uefi::boot;
-use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
+use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
 use uefi::proto::console::text::{Key, ScanCode};
-use uefi::system::with_stdin;
+use uefi::runtime::{self, ResetType, VariableAttributes, VariableVendor};
+use uefi::system::{with_stdin, with_stdout};
+use uefi::{cstr16, Status};
 
 use fontlib::draw;
 use fontlib::raster::Renderer;
@@ -77,6 +79,7 @@ pub const ENTRIES: [Entry; 4] = [
 
 const MENU_TIMEOUT_SECS: u64 = 8;
 const DEFAULT_ENTRY: usize = 0;
+const FIRMWARE_ENTRY: usize = ENTRIES.len();
 
 // Colors are 32bpp values for the (default) BGRX GOP layout:
 // memory byte order B, G, R, X → little-endian u32 = 0x00RRGGBB.
@@ -88,77 +91,43 @@ const COLOR_SUB: u32 = 0x8A93A3; // subtitle grey
 const COLOR_TITLE: u32 = 0xFFFFFF;
 
 struct Screen {
-    base: *mut u8,
     width: usize,
     height: usize,
-    pitch: usize,
-    /// True when the pixel layout is RGB(X) rather than BGR(X).
-    is_rgb: bool,
+    pixels: Vec<BltPixel>,
 }
 
 impl Screen {
-    /// # Safety
-    /// `base` must be the GOP linear framebuffer base of the current mode,
-    /// valid while boot services are active.
-    unsafe fn new(gop: &mut GraphicsOutput, base: *mut u8) -> Self {
-        let mode = gop.current_mode_info();
-        let (w, h) = mode.resolution();
-        let is_rgb = matches!(mode.pixel_format(), PixelFormat::Rgb);
-        Self {
-            base,
-            width: w,
-            height: h,
-            pitch: mode.stride() * 4,
-            is_rgb,
+    fn new(width: usize, height: usize) -> Option<Self> {
+        if width < 640 || height < 480 || width > 4096 || height > 2160 {
+            return None;
         }
-    }
-
-    #[inline]
-    fn put_pixel(&mut self, x: usize, y: usize, c: u32) {
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let px = if self.is_rgb {
-            // Swap R and B for RGB(X) layouts.
-            (c & 0xFF) << 16 | (c & 0xFF_0000) >> 16 | (c & 0x00FF_00)
-        } else {
-            c
-        };
-        let off = y * self.pitch + x * 4;
-        unsafe {
-            core::ptr::write_volatile(self.base.add(off) as *mut u32, px);
-        }
+        let len = width * height;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).ok()?;
+        pixels.resize(len, COLOR_BG.into());
+        Some(Self { width, height, pixels })
     }
 
     fn fill_rect(&mut self, x0: usize, y0: usize, w: usize, h: usize, c: u32) {
+        let left = x0.min(self.width);
+        let right = x0.saturating_add(w).min(self.width);
         for y in y0..(y0 + h).min(self.height) {
-            for x in x0..(x0 + w).min(self.width) {
-                self.put_pixel(x, y, c);
-            }
+            let offset = y * self.width;
+            self.pixels[offset + left..offset + right].fill(c.into());
         }
     }
 
-    /// Fill the whole screen, honoring the actual pitch (no assumption of
-    /// pitch == width*4).
     fn clear(&mut self, c: u32) {
-        self.fill_rect(0, 0, self.width, self.height, c);
+        self.pixels.fill(c.into());
     }
 
-    /// Swap R and B for RGB(X) pixel layouts.
-    fn swap(&self, c: u32) -> u32 {
-        if self.is_rgb {
-            (c & 0xFF) << 16 | (c & 0xFF_0000) >> 16 | (c & 0x00FF_00)
-        } else {
-            c
-        }
-    }
-
-    /// The whole framebuffer as a byte slice (BGRX, honoring the pitch).
-    ///
-    /// # Safety
-    /// `base` must be valid for `pitch * height` bytes.
-    unsafe fn fb_slice(&mut self) -> &mut [u8] {
-        unsafe { core::slice::from_raw_parts_mut(self.base, self.pitch * self.height) }
+    fn present(&self, gop: &mut GraphicsOutput) -> uefi::Result {
+        gop.blt(BltOp::BufferToVideo {
+            buffer: &self.pixels,
+            src: BltRegion::Full,
+            dest: (0, 0),
+            dims: (self.width, self.height),
+        })
     }
 
     /// Center a text run horizontally at the given baseline-top `y`.
@@ -180,17 +149,19 @@ impl Screen {
     fn draw_text_at(&mut self, font: &Font, x: u32, y: u32, s: &str, size: f32, fg: u32) {
         let cell = draw::cell_metrics(font, size);
         let baseline = y + cell.baseline;
-        // SAFETY: `base` is the GOP linear framebuffer, valid while boot
-        // services are active.
-        let (w, h, pitch, fg) = (self.width, self.height, self.pitch, self.swap(fg));
-        let fb = unsafe { self.fb_slice() };
+        let (w, h, pitch) = (self.width, self.height, self.width * size_of::<BltPixel>());
+        // SAFETY: BltPixel is repr(C) BGRX (four u8 fields). Any byte value
+        // is valid and the slice is exclusively borrowed for rasterization.
+        let fb = unsafe {
+            core::slice::from_raw_parts_mut(self.pixels.as_mut_ptr().cast(), pitch * h)
+        };
         draw::draw_text_over(fb, pitch, w, h, font, size, x as f32, baseline as f32, s, fg, renderer());
     }
 }
 
 /// Draw the whole menu. `selected` is the highlighted entry,
 /// `secs_left` the autoboot countdown shown in the header (0 = paused).
-fn draw(scr: &mut Screen, font: &Font, selected: usize, secs_left: u64) {
+fn draw(scr: &mut Screen, font: &Font, selected: usize, secs_left: u64, firmware_setup: bool) {
     scr.clear(COLOR_BG);
 
     // Header bar.
@@ -211,7 +182,7 @@ fn draw(scr: &mut Screen, font: &Font, selected: usize, secs_left: u64) {
         cd_buf[12] = b'0' + n as u8; // patch the digit
         core::str::from_utf8(&cd_buf[..template.len()]).unwrap_or("Autoboot")
     } else {
-        "Autoboot paused - Enter boots, arrows select"
+        "Autoboot paused - Enter confirms, arrows select"
     };
     let cd_y = 18 + SIZE_TITLE as u32 + 6 + SIZE_SUB as u32 + 8;
     scr.draw_text_center(font, cd_y, cd, SIZE_SUB, COLOR_SUB);
@@ -219,7 +190,7 @@ fn draw(scr: &mut Screen, font: &Font, selected: usize, secs_left: u64) {
     // Entries, centered vertically.
     let entry_spacing = SIZE_ENTRY as u32 * 2 + 24;
     let list_h = ENTRIES.len() as u32 * entry_spacing;
-    let box_y = (scr.height / 2).saturating_sub((list_h / 2) as usize) as u32;
+    let box_y = (scr.height / 2).saturating_sub((list_h / 2) as usize).max(112) as u32;
     let box_x = 56u32;
     for (i, e) in ENTRIES.iter().enumerate() {
         let y = box_y + i as u32 * entry_spacing;
@@ -263,18 +234,21 @@ fn draw(scr: &mut Screen, font: &Font, selected: usize, secs_left: u64) {
 
     // Footer hints.
     let foot_y = scr.height as u32 - SIZE_FOOT as u32 * 3;
-    scr.draw_text_at(
+    scr.draw_text_center(
         font,
-        24,
         foot_y,
-        "Up/Down: select   Enter: boot   1-4: quick pick   Esc: boot default",
+        "Up/Down: select   Enter: confirm   1-4: boot options",
         SIZE_FOOT,
         COLOR_SUB,
     );
-    let credit = "minix3-rust 0.1.0";
-    let credit_w = draw::measure_text(font, SIZE_FOOT, credit);
-    let credit_x = (scr.width as f32 - credit_w).max(24.0);
-    scr.draw_text_at(font, credit_x as u32, foot_y, credit, SIZE_FOOT, COLOR_SUB);
+    let (actions, color) = if selected == FIRMWARE_ENTRY {
+        ("> 5. UEFI Firmware Setup (F2)   Esc: boot default", COLOR_ACCENT)
+    } else if firmware_setup {
+        ("5. UEFI Firmware Setup (F2)   Esc: boot default", COLOR_SUB)
+    } else {
+        ("Esc: boot default", COLOR_SUB)
+    };
+    scr.draw_text_center(font, foot_y + SIZE_FOOT as u32 + 4, actions, SIZE_FOOT, color);
 }
 
 /// Poll the Simple Text Input protocol once for a keystroke.
@@ -284,6 +258,8 @@ enum Action {
     Down,
     Select(usize),
     Boot,
+    Default,
+    FirmwareSetup,
     Ignore,
 }
 
@@ -291,16 +267,13 @@ fn poll_key() -> Option<Action> {
     with_stdin(|stdin| match stdin.read_key() {
         Ok(Some(Key::Special(ScanCode::UP))) => Some(Action::Up),
         Ok(Some(Key::Special(ScanCode::DOWN))) => Some(Action::Down),
-        // Boot immediately with the default entry.
-        Ok(Some(Key::Special(ScanCode::ESCAPE))) => Some(Action::Boot),
+        Ok(Some(Key::Special(ScanCode::ESCAPE))) => Some(Action::Default),
+        Ok(Some(Key::Special(ScanCode::FUNCTION_2))) => Some(Action::FirmwareSetup),
         Ok(Some(Key::Printable(c))) => {
             let ch = char::from(c);
             match ch {
                 '\r' | '\n' => Some(Action::Boot),
-                '1' | '2' | '3' | '4' => {
-                    let n = (ch as u8 - b'1') as usize;
-                    Some(Action::Select(n.min(ENTRIES.len() - 1)))
-                }
+                '1'..='5' => Some(Action::Select((ch as u8 - b'1') as usize)),
                 _ => Some(Action::Ignore),
             }
         }
@@ -313,35 +286,70 @@ fn poll_key() -> Option<Action> {
 ///
 /// Must be called while boot services are active. After this returns, the
 /// caller proceeds to ExitBootServices; the GOP is never touched again.
+fn graphical_menu() -> Option<impl FnMut(usize, u64, bool) -> uefi::Result> {
+    let font = Font::from_bytes(FONT_DATA)?;
+    let handles = boot::find_handles::<GraphicsOutput>().ok()?;
+    let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(*handles.first()?).ok()?;
+    let (width, height) = gop.current_mode_info().resolution();
+    let mut screen = Screen::new(width, height)?;
+    Some(move |selected, secs_left, firmware_setup| {
+        draw(&mut screen, &font, selected, secs_left, firmware_setup);
+        screen.present(&mut gop)
+    })
+}
+
+fn text_menu(selected: usize, secs_left: u64, firmware_setup: bool) {
+    with_stdout(|out| {
+        let _ = out.clear();
+        let _ = writeln!(out, "Minix3-Rust Boot Manager\n");
+        for (index, entry) in ENTRIES.iter().enumerate() {
+            let marker = if selected == index { '>' } else { ' ' };
+            let _ = writeln!(out, "{marker} {}. {}", index + 1, entry.label);
+        }
+        if firmware_setup {
+            let marker = if selected == FIRMWARE_ENTRY { '>' } else { ' ' };
+            let _ = writeln!(out, "{marker} {}. UEFI Firmware Setup (F2)", FIRMWARE_ENTRY + 1);
+        }
+        let _ = writeln!(out, "\nUp/Down: select  Enter: confirm  Esc: boot default");
+        if secs_left != 0 {
+            let _ = writeln!(out, "Autoboot in {secs_left}s - press any key");
+        }
+    });
+}
+
+const BOOT_TO_FW_UI: u64 = 1;
+
+fn read_indications(name: &uefi::CStr16) -> Option<u64> {
+    let mut bytes = [0; size_of::<u64>()];
+    let (data, _) = runtime::get_variable(name, &VariableVendor::GLOBAL_VARIABLE, &mut bytes).ok()?;
+    Some(u64::from_le_bytes(data.try_into().ok()?))
+}
+
+fn request_firmware_setup() -> uefi::Result {
+    let name = cstr16!("OsIndications");
+    let indications = read_indications(name).unwrap_or(0) | BOOT_TO_FW_UI;
+    runtime::set_variable(
+        name,
+        &VariableVendor::GLOBAL_VARIABLE,
+        VariableAttributes::NON_VOLATILE | VariableAttributes::BOOTSERVICE_ACCESS
+            | VariableAttributes::RUNTIME_ACCESS,
+        &indications.to_le_bytes(),
+    )?;
+    runtime::reset(ResetType::COLD, Status::SUCCESS, None)
+}
+
 pub fn run() -> usize {
-    // Find the GOP handle (any previous exclusive open, e.g. from
-    // capture_framebuffer, has been dropped by then).
-    let handle = match boot::find_handles::<GraphicsOutput>()
-        .ok()
-        .and_then(|hs| hs.first().copied())
-    {
-        Some(h) => h,
-        None => return DEFAULT_ENTRY,
-    };
-    let mut gop = match boot::open_protocol_exclusive::<GraphicsOutput>(handle) {
-        Ok(g) => g,
-        Err(_) => return DEFAULT_ENTRY,
-    };
-
-    if gop.current_mode_info().pixel_format() == PixelFormat::BltOnly {
-        uefi::println!("bootloader: GOP is Blt-only; skipping graphical menu");
-        return DEFAULT_ENTRY;
-    }
-    let base = {
-        let mut fb = gop.frame_buffer();
-        fb.as_mut_ptr()
-    };
-    let mut scr = unsafe { Screen::new(&mut gop, base) };
-
-    // Parse the built-in Source Code Pro UI font.
-    let font = match Font::from_bytes(FONT_DATA) {
-        Some(f) => f,
-        None => return DEFAULT_ENTRY,
+    let mut graphical = graphical_menu();
+    let mut firmware_setup = read_indications(cstr16!("OsIndicationsSupported"))
+        .is_some_and(|bits| bits & BOOT_TO_FW_UI != 0);
+    let mut redraw_menu = |selected, secs_left, firmware_setup| {
+        if let Some(present) = graphical.as_mut() {
+            if present(selected, secs_left, firmware_setup).is_ok() {
+                return;
+            }
+            graphical = None;
+        }
+        text_menu(selected, secs_left, firmware_setup);
     };
 
     // Reset stdin so pending keys from firmware (e.g. the key that entered
@@ -361,28 +369,49 @@ pub fn run() -> usize {
             MENU_TIMEOUT_SECS.saturating_sub(elapsed)
         };
         if redraw {
-            draw(&mut scr, &font, selected, secs_left);
+            redraw_menu(selected, secs_left, firmware_setup);
             redraw = false;
         }
 
-        match poll_key() {
+        let entry_count = ENTRIES.len() + usize::from(firmware_setup);
+        let action = match poll_key() {
+            Some(Action::Boot) if selected == FIRMWARE_ENTRY => Some(Action::FirmwareSetup),
+            action => action,
+        };
+        match action {
             Some(Action::Up) => {
-                selected = (selected + ENTRIES.len() - 1) % ENTRIES.len();
+                selected = (selected + entry_count - 1) % entry_count;
                 paused = true;
                 redraw = true;
             }
             Some(Action::Down) => {
-                selected = (selected + 1) % ENTRIES.len();
+                selected = (selected + 1) % entry_count;
                 paused = true;
                 redraw = true;
             }
-            Some(Action::Select(n)) => {
+            Some(Action::Select(n)) if n < entry_count => {
                 selected = n;
                 paused = true;
                 redraw = true;
             }
             Some(Action::Boot) => break,
-            Some(Action::Ignore) => {
+            Some(Action::Default) => {
+                selected = DEFAULT_ENTRY;
+                break;
+            }
+            Some(Action::FirmwareSetup) if firmware_setup => {
+                if let Err(error) = request_firmware_setup() {
+                    uefi::println!("bootloader: cannot open UEFI firmware setup: {:?}", error);
+                    if selected == FIRMWARE_ENTRY {
+                        selected = DEFAULT_ENTRY;
+                    }
+                }
+                firmware_setup = false;
+                paused = true;
+                redraw = true;
+            }
+            Some(Action::FirmwareSetup) => {}
+            Some(Action::Ignore | Action::Select(_)) => {
                 paused = true;
                 redraw = true;
             }
@@ -402,15 +431,10 @@ pub fn run() -> usize {
     }
 
     // Final frame: selected entry, no countdown.
-    draw(&mut scr, &font, selected, 0);
+    redraw_menu(selected, 0, firmware_setup);
 
     // Small pause so the user sees the confirmed selection.
     boot::stall(core::time::Duration::from_millis(500));
-
-    // NOTE: we deliberately do NOT touch the GOP after this point. The
-    // framebuffer capture (`capture_framebuffer`) already recorded the
-    // linear framebuffer for the kernel; after ExitBootServices the UEFI
-    // protocols are dead and must not be used.
 
     selected
 }

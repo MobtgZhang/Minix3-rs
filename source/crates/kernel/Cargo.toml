@@ -7,12 +7,7 @@ license.workspace = true
 [dependencies]
 arch = { workspace = true }
 common = { workspace = true }
-page_table_multiarch = { workspace = true }
-page_table_entry = { workspace = true }
-memory_addr = { workspace = true }
 spin = { workspace = true }
-bitflags = { workspace = true }
-cfg-if = { workspace = true }
 bitmap-allocator = { workspace = true }
 linked_list_allocator = { workspace = true }
 fontlib = { workspace = true }

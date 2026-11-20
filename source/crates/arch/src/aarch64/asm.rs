@@ -99,9 +99,8 @@ pub unsafe fn flush_tlb() {
 
 /// Switch CPU contexts.
 ///
-/// On entry, we save the outgoing GPRs into `*prev` and restore from
-/// `*next`. The float/SIMD state is not saved by this routine – in
-/// Minix3-Rust the kernel uses no FPU until user mode requires it.
+/// Preserve the kernel call ABI across the switch. Exception entry saves
+/// the full FP/SIMD state independently for asynchronous traps.
 #[inline(never)]
 pub unsafe fn switch_context(prev: *mut Context, next: *const Context) {
     // The offset layout below matches `Aarch64Context`:
@@ -126,7 +125,19 @@ pub unsafe fn switch_context(prev: *mut Context, next: *const Context) {
         "stp x27, x28, [{p}, #0xD8]",
         "stp x29, x30, [{p}, #0xE8]",
         "str x10,     [{p}, #0x108]",
+        "stp d8,  d9,  [{p}, #{simd}]",
+        "stp d10, d11, [{p}, #{simd}+16]",
+        "stp d12, d13, [{p}, #{simd}+32]",
+        "stp d14, d15, [{p}, #{simd}+48]",
+        "mrs x10, fpcr",
+        "str x10, [{p}, #{fpcr}]",
         // Restore the incoming callee-saved registers and stack pointer.
+        "ldr x10, [{n}, #{fpcr}]",
+        "msr fpcr, x10",
+        "ldp d8,  d9,  [{n}, #{simd}]",
+        "ldp d10, d11, [{n}, #{simd}+16]",
+        "ldp d12, d13, [{n}, #{simd}+32]",
+        "ldp d14, d15, [{n}, #{simd}+48]",
         "ldr x10,     [{n}, #0x108]",
         "ldp x19, x20, [{n}, #0x98]",
         "ldp x21, x22, [{n}, #0xA8]",
@@ -138,6 +149,8 @@ pub unsafe fn switch_context(prev: *mut Context, next: *const Context) {
         "ret",
         p = in(reg) prev,
         n = in(reg) next,
+        simd = const core::mem::offset_of!(Context, simd),
+        fpcr = const core::mem::offset_of!(Context, fpcr),
         options(noreturn)
     );
 }

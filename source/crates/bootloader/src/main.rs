@@ -26,6 +26,7 @@ use uefi::prelude::*;
 use uefi::proto::console::gop::{GraphicsOutput, Mode, PixelFormat};
 use uefi::proto::media::file::{File as FileTrait, FileAttribute, FileMode};
 use uefi::CStr16;
+use uefi::mem::memory_map::MemoryMap as _;
 
 mod boot_info;
 mod elf;
@@ -72,17 +73,8 @@ unsafe fn pool_alloc(size: usize, align: usize) -> *mut u8 {
     unsafe { POOL_BASE.add(aligned) }
 }
 
-struct Pool;
-
-unsafe impl core::alloc::GlobalAlloc for Pool {
-    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        unsafe { pool_alloc(layout.size(), layout.align()) }
-    }
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: core::alloc::Layout) {}
-}
-
 #[global_allocator]
-static ALLOC: Pool = Pool;
+static ALLOC: uefi::allocator::Allocator = uefi::allocator::Allocator;
 
 const _: () = {
     // BootInfo is ~8 KiB due to the 256-entry memory map; we allocate 3 pages.
@@ -95,31 +87,64 @@ const BOOTINFO_PAGES: usize = 3;
 fn efi_main() -> Status {
     let _ = uefi::helpers::init();
     uefi::println!("minix3-rust bootloader: starting");
+    uefi::println!("bootloader: preparing display");
+    set_video_mode(1024, 768);
+    let fb = capture_framebuffer().unwrap_or(FramebufferInfo {
+        addr: 0,
+        width: 0,
+        height: 0,
+        pitch: 0,
+        bpp: 0,
+    });
+    let selected = menu::run();
+
+    // Bring-up diagnostics: dump the firmware memory map so the physical
+    // RAM layout the kernel inherits is visible on the boot log.
+    uefi::println!("bootloader: UEFI memory map:");
+    if let Ok(map) = boot::memory_map(MemoryType::LOADER_DATA) {
+        for desc in map.entries() {
+            uefi::println!(
+                "  type={:?} start={:#x} pages={} attr={:#x}",
+                desc.ty,
+                desc.phys_start,
+                desc.page_count,
+                desc.att.bits()
+            );
+        }
+    }
 
     // ----- 1. Allocate scratch pool.
-    let pool_ptr = boot::allocate_pages(
+    let pool_ptr = match boot::allocate_pages(
         AllocateType::AnyPages,
         MemoryType::LOADER_DATA,
         SCRATCH_PAGES,
-    )
-    .expect("pool pages");
+    ) {
+        Ok(pool) => pool,
+        Err(error) => {
+            uefi::println!("bootloader: cannot reserve scratch pages: {:?}", error);
+            return error.status();
+        }
+    };
     let pool_addr = pool_ptr.as_ptr() as u64;
     let pool_len = SCRATCH_PAGES * 4096;
     unsafe {
         POOL_BASE = pool_addr as *mut u8;
         POOL_LEN = pool_len;
         POOL_NEXT = 0;
-        core::ptr::write_bytes(POOL_BASE, 0, POOL_LEN);
     }
 
     // ----- 2. Open the boot device's Simple File System.
     let mut sfs = match boot::get_image_file_system(boot::image_handle()) {
         Ok(sfs) => sfs,
-        Err(error) => return error.status(),
+        Err(error) => {
+            uefi::println!("bootloader: cannot open boot filesystem: {:?}", error);
+            return error.status();
+        }
     };
     let mut root = sfs.open_volume().expect("open_volume");
 
     // ----- 3. Read kernel.elf + initramfs.cpio.
+    uefi::println!("bootloader: reading kernel.elf");
     let (kernel_phys, kernel_size) = match read_file(&mut root, "\\EFI\\MINIX\\kernel.elf") {
         Ok(p) => p,
         Err(e) => {
@@ -127,8 +152,7 @@ fn efi_main() -> Status {
             return e.status();
         }
     };
-    let _ = (kernel_size, kernel_phys);
-
+    uefi::println!("bootloader: reading initramfs.cpio");
     let (initrd_phys, initrd_size) = match read_file(&mut root, "\\EFI\\MINIX\\initramfs.cpio") {
         Ok(p) => p,
         Err(e) => {
@@ -136,7 +160,7 @@ fn efi_main() -> Status {
             return e.status();
         }
     };
-    let _ = (initrd_size, initrd_phys);
+    uefi::println!("bootloader: validating kernel image");
 
     // Validate every segment before writing memory or exiting firmware services.
     let kernel_bytes = unsafe { slice::from_raw_parts(kernel_phys as *const u8, kernel_size) };
@@ -157,6 +181,7 @@ fn efi_main() -> Status {
     };
     let (span_start, span_end) = image.physical_span();
     let pages = ((span_end - span_start) / 4096) as usize;
+    uefi::println!("bootloader: reserving kernel span {:#x}..{:#x}", span_start, span_end);
     // Reserve data and BSS as well as instructions. Reusing unreserved
     // boot-services pages could overwrite our own stack, file buffers or map.
     if let Err(error) = boot::allocate_pages(
@@ -182,32 +207,7 @@ fn efi_main() -> Status {
         }
         return error.status();
     }
-    // SAFETY: AllocatePages reserved the whole validated physical span;
-    // firmware allocations holding the loader and source cannot overlap it.
-    unsafe { elf::load_segments(&image) };
-
-    // ----- 4b. Select a modern display mode before capturing the
-    //          framebuffer. UEFI's default mode is often 640x480 or
-    //          800x600, which is unusable on modern hardware. Prefer
-    //          exactly 1024x768, then the closest larger 4:3 mode, then
-    //          the largest available mode.
-    set_video_mode(1024, 768);
-
-    // ----- 5. Capture framebuffer.
-    let fb = capture_framebuffer().unwrap_or(FramebufferInfo {
-        addr: 0,
-        width: 0,
-        height: 0,
-        pitch: 0,
-        bpp: 0,
-    });
-
-    // ----- 5b. Draw the boot menu on the GOP framebuffer and read the
-    //         user's choice. Strictly before ExitBootServices; after this
-    //         returns the GOP is never touched again.
-    let selected = menu::run();
-
-    // ----- 6. Allocate a page for the BootInfo structure and capture
+    // ----- 5. Allocate pages for the BootInfo structure and capture
     //         the UEFI memory map (without yet exiting boot services).
     let bootinfo_ptr = boot::allocate_pages(
         AllocateType::AnyPages,
@@ -256,8 +256,12 @@ fn efi_main() -> Status {
     drop(sfs);
     // SAFETY: no live protocol references remain and no firmware calls follow.
     // Use the map returned by ExitBootServices, not an earlier snapshot.
+    uefi::println!("bootloader: exiting boot services");
     let final_map = unsafe { boot::exit_boot_services(None) };
     boot_info::fill_memory_map_from(bootinfo, &final_map);
+    // SAFETY: AllocatePages reserved the whole validated physical span;
+    // firmware allocations holding the loader and source cannot overlap it.
+    unsafe { elf::load_segments(&image) };
 
     // Invoke the kernel entry point with the ABI the kernel binary expects.
     // The bootloader is built for an EFI target; on x86_64 that is the
@@ -298,17 +302,18 @@ fn read_file(
     if file_size == 0 || file_size > FILE_CAP {
         return Err(Status::BAD_BUFFER_SIZE.into());
     }
-    let dest = unsafe { pool_alloc(file_size, 8) };
+    let dest = unsafe { pool_alloc(file_size, 4096) };
     if dest.is_null() {
         return Err(Status::OUT_OF_RESOURCES.into());
     }
-    let slice = unsafe { slice::from_raw_parts_mut(dest, file_size) };
+    let slice = unsafe {
+        core::ptr::write_bytes(dest, 0, file_size);
+        slice::from_raw_parts_mut(dest, file_size)
+    };
     let mut total = 0usize;
     while total < file_size {
         let buf = &mut slice[total..];
-        // Read in modest chunks: some firmware FAT drivers return
-        // OUT_OF_RESOURCES for multi-megabyte single reads.
-        let chunk = buf.len().min(1024 * 1024);
+        let chunk = buf.len().min(64 * 1024);
         match file.read(&mut buf[..chunk]) {
             Ok(0) => return Err(Status::END_OF_FILE.into()),
             Ok(n) => total += n,
@@ -322,8 +327,8 @@ fn read_file(
 ///
 /// Selection order:
 ///   1. an exact `want_w` x `want_h` mode,
-///   2. the closest larger-or-equal mode with the requested width,
-///   3. the largest mode that is at least as large as requested,
+///   2. the mode with the requested width and closest height,
+///   3. the closest mode that is at least as large as requested,
 ///   4. the largest available mode.
 ///
 /// All of this happens before `ExitBootServices`; the kernel later reads
@@ -345,7 +350,7 @@ fn set_video_mode(want_w: usize, want_h: usize) {
 
     let current_info = gop.current_mode_info();
     let current = current_info.resolution();
-    if current == (want_w, want_h) && current_info.pixel_format() != PixelFormat::BltOnly {
+    if current == (want_w, want_h) {
         return;
     }
 
@@ -356,11 +361,6 @@ fn set_video_mode(want_w: usize, want_h: usize) {
         let info = mode.info();
         let (w, h) = info.resolution();
         if w == 0 || h == 0 {
-            continue;
-        }
-        // Blt-only modes have no linear framebuffer, so the kernel and menu
-        // cannot draw to them. Prefer any linear (RGB/BGR) mode.
-        if info.pixel_format() == PixelFormat::BltOnly {
             continue;
         }
         let score: i64 = if (w, h) == (want_w, want_h) {
@@ -375,7 +375,7 @@ fn set_video_mode(want_w: usize, want_h: usize) {
         } else {
             // Smaller modes: rank by area, but always below any larger one.
             (w as i64 * h as i64) / 1000 - 1_000_000
-        };
+        } + if info.pixel_format() != PixelFormat::BltOnly { 20_000_000 } else { 0 };
         if score > best_score {
             best_score = score;
             best = Some(mode);
@@ -396,7 +396,7 @@ fn capture_framebuffer() -> Option<FramebufferInfo> {
     let mut gop = boot::open_protocol_exclusive::<GraphicsOutput>(h).ok()?;
     let mode = gop.current_mode_info();
     // Blt-only modes cannot expose a linear framebuffer; the kernel falls
-    // back to its serial console in that case.
+    // uses its own display driver or serial console in that case.
     if mode.pixel_format() == PixelFormat::BltOnly {
         return None;
     }

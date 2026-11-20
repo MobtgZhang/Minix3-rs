@@ -31,32 +31,33 @@ extern "C" {
 // Register save frame layouts (qword offsets from the frame pointer)
 // ---------------------------------------------------------------------------
 //
-// int-0x80 frame (pushed by the stub, 14 qwords):
+// int-0x80 frame (pushed by the stub, 15 qwords, push order rax first →
+// r15 last, so r15 is at the lowest address):
 //   0x00 r15   0x08 r14   0x10 r13   0x18 r12   0x20 rbp   0x28 rbx
-//   0x30 r10   0x38 r09   0x40 r08   0x48 rcx   0x50 rdx   0x58 rsi
-//   0x60 rdi   0x68 rax
+//   0x30 r11   0x38 r10   0x40 r09   0x48 r08   0x50 rcx   0x58 rdx
+//   0x60 rsi   0x68 rdi   0x70 rax
 // followed by the CPU-pushed interrupt frame (5 qwords):
-//   0x70 rip   0x78 cs    0x80 rflags  0x88 rsp(user)  0x90 ss
+//   0x78 rip   0x80 cs    0x88 rflags  0x90 rsp(user)  0x98 ss
 //
-// page-fault / timer frame: 9 volatile qwords (rax rcx rdx rsi rdi r8 r9
-// r10 r11) followed by the CPU frame (page fault: err, rip, cs, rflags,
+// page-fault / timer frame: 9 volatile qwords (r11 r10 r9 r8 rdi rsi rdx
+// rcx rax) followed by the CPU frame (page fault: err, rip, cs, rflags,
 // rsp, ss — timer: rip, cs, rflags, rsp, ss).
 
 /// `nr` slot of an int-0x80 frame (the saved RAX).
-pub const FRAME_NR: usize = 0x68 / 8;
+pub const FRAME_NR: usize = 0x70 / 8;
 /// `arg1..arg6` slots of an int-0x80 frame.
-pub const FRAME_A1: usize = 0x60 / 8; // rdi
-pub const FRAME_A2: usize = 0x58 / 8; // rsi
-pub const FRAME_A3: usize = 0x50 / 8; // rdx
-pub const FRAME_A4: usize = 0x48 / 8; // rcx
-pub const FRAME_A5: usize = 0x40 / 8; // r8
-pub const FRAME_A6: usize = 0x38 / 8; // r9
+pub const FRAME_A1: usize = 0x68 / 8; // rdi
+pub const FRAME_A2: usize = 0x60 / 8; // rsi
+pub const FRAME_A3: usize = 0x58 / 8; // rdx
+pub const FRAME_A4: usize = 0x50 / 8; // rcx
+pub const FRAME_A5: usize = 0x48 / 8; // r8
+pub const FRAME_A6: usize = 0x40 / 8; // r9
 /// Saved user RIP / RSP slots (CPU-pushed interrupt frame).
-pub const FRAME_RIP: usize = 0x70 / 8;
-pub const FRAME_USP: usize = 0x88 / 8;
+pub const FRAME_RIP: usize = 0x78 / 8;
+pub const FRAME_USP: usize = 0x90 / 8;
 
 /// Number of qwords pushed by the int-0x80 stub (register save area).
-pub const SYSCALL_FRAME_QWORDS: usize = 14;
+pub const SYSCALL_FRAME_QWORDS: usize = 15;
 /// Number of qwords pushed by the CPU for a ring-3 interrupt (ss,rsp,rf,cs,rip).
 pub const CPU_FRAME_QWORDS: usize = 5;
 /// Bytes from kstack_top to the frame pointer inside `user_syscall_entry`.

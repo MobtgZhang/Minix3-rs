@@ -18,47 +18,65 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::timer as arch_timer;
 
-/// Stable counter id: the always-running stable counter.
-const CNT_ID: usize = 0;
-/// Constant-timer frequency CSR address (LoongArch64, assumed).
-const CTFREQ_CSR: usize = 0x20;
-/// Fallback frequency if the frequency CSR reads 0 (QEMU virt: 100 MHz).
+/// QEMU's `loongarch` virt board runs the stable counter at 100 MHz (the
+/// frequency comes from the device tree; there is no CSR for it — CSR 0x20
+/// is CPUID, not a frequency register).
 const FALLBACK_FREQ_HZ: u64 = 100_000_000;
 
-static COUNTER_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
-
-#[inline(always)]
-unsafe fn read_freq_csr() -> u64 {
-    let v: u64;
-    // Safety: reading a CSR is safe.
-    unsafe {
-        core::arch::asm!("csrrd {v}, {csr}", csr = const CTFREQ_CSR, v = out(reg) v,
-                         options(nomem, nostack, preserves_flags));
-    }
-    v
-}
+static COUNTER_FREQ_HZ: AtomicU64 = AtomicU64::new(FALLBACK_FREQ_HZ);
 
 #[inline(always)]
 unsafe fn read_counter() -> u64 {
-    let v: u64;
-    // Safety: reading the stable counter is safe.
+    // LLVM's LoongArch assembler only accepts the single-operand spellings
+    // `rdcntvl.w` / `rdcntvh.w` (implicit counter 0, the QEMU `virt`
+    // machine's 100 MHz stable counter): it reads the low and high words
+    // of the 64-bit counter into GPRs. High word first so lo can't wrap
+    // into a new high word between the two reads.
+    let lo: u32;
+    let hi: u32;
     unsafe {
-        core::arch::asm!("rdcnt.d {v}, {cnt}", cnt = const CNT_ID, v = out(reg) v,
+        core::arch::asm!("rdcntvh.w {v}", v = out(reg) hi,
+                         options(nomem, nostack, preserves_flags));
+        core::arch::asm!("rdcntvl.w {v}", v = out(reg) lo,
                          options(nomem, nostack, preserves_flags));
     }
-    v
+    ((hi as u64) << 32) | lo as u64
 }
 
-/// Initialise the timer: probe the counter frequency CSR.
+/// Initialise the timer.
 pub unsafe fn init() {
-    let mut freq = read_freq_csr();
-    if freq == 0 {
-        freq = FALLBACK_FREQ_HZ;
-    }
-    COUNTER_FREQ_HZ.store(freq, Ordering::Relaxed);
+    COUNTER_FREQ_HZ.store(FALLBACK_FREQ_HZ, Ordering::Relaxed);
     common::info!(
         "timer: loongarch64 stable counter 0 at {} Hz",
-        freq
+        FALLBACK_FREQ_HZ
+    );
+    arm_periodic();
+}
+
+/// Tick rate for the scheduler: 100 Hz.
+const TICK_HZ: u64 = 100;
+
+/// Arm the CPU's constant timer as a periodic source and unmask the timer
+/// interrupt line (ESTAT.IS[11], gated by ECFG.LIE[11]).
+///
+/// TCFG layout (QEMU `cpu_loongarch_set_timer_config`): bit 0 = EN,
+/// bit 1 = PERIODIC, bits [63:2] = initial tick count (counted down at the
+/// stable-counter frequency). `cpu_loongarch_timer_cb` re-arms the same
+/// interval itself in periodic mode, so one write here is enough. The
+/// interrupt is acknowledged with a write of 1 to TICLR (CSR 0x44) in
+/// the architecture's common exception dispatcher.
+unsafe fn arm_periodic() {
+    let ticks = FALLBACK_FREQ_HZ / TICK_HZ; // 1_000_000 @ 100 MHz
+    let tcfg = (ticks << 2) | 0b11; // INIT_VAL | PERIODIC | EN
+    // Unmask the timer line before arming so the first expiry is visible.
+    let ecfg = super::asm::read_ecfg() | (1u64 << 11);
+    super::asm::write_ecfg(ecfg);
+    core::arch::asm!(
+        "csrxchg $t0, $t1, 0x41",
+        in("$t0") tcfg,
+        in("$t1") 0xFFFF_FFFF_u64, // full write
+        lateout("$t0") _,
+        options(nostack)
     );
 }
 

@@ -28,8 +28,8 @@ const UART_ICR:    usize = 0x44; // Interrupt clear register
 const UART_DMACR:  usize = 0x48; // DMA control register
 
 // Bit fields
-const FR_TX_FE: u8 = 1 << 7; // Transmit FIFO empty (1 = empty)
-const FR_RX_BU: u8 = 1 << 6; // Receive FIFO not empty (0 = not empty)
+const FR_TX_FULL: u8 = 1 << 5;
+const FR_RX_EMPTY: u8 = 1 << 4;
 
 const LCRH_FEN: u8  = 1 << 4; // Enable FIFOs
 const LCRH_WLEN8: u8 = 0b11 << 5; // 8-bit word length
@@ -70,11 +70,11 @@ pub unsafe fn init() {
     // Disable the UART while programming (CR is 16-bit).
     uart_write16(UART_BASE + UART_CR, 0);
 
-    // --- Set baud rate: 115200, assuming ~1.8432 MHz clock (IBRD=1, FBRD=40) ---
+    // The QEMU virt PL011 is clocked at 24 MHz.
     // LCRH: write 0 to access divisor latches (must be done before setting IBRD/FBRD)
     uart_write8(UART_BASE + UART_LCRH, 0);
-    uart_write16(UART_BASE + UART_IBRD, 1);   // Integer part of divisor
-    uart_write16(UART_BASE + UART_FBRD, 40);  // Fractional part of divisor
+    uart_write16(UART_BASE + UART_IBRD, 13);
+    uart_write16(UART_BASE + UART_FBRD, 1);
 
     // --- Line control: 8N1, FIFO enabled ---
     uart_write8(UART_BASE + UART_LCRH, LCRH_WLEN8 | LCRH_FEN);
@@ -87,18 +87,26 @@ pub unsafe fn init() {
     uart_write16(UART_BASE + UART_CR, CR_UARTEN | CR_TXE | CR_RXE);
 
     // Drain any stale data.
-    while (uart_read8(UART_BASE + UART_FR) & FR_RX_BU) != 0 {
-        let _ = uart_read8(UART_BASE + UART_DR);
-    }
+    while getc().is_some() {}
 
     common::info!("serial: aarch64 PL011 UART @ {:#x} (115200-8N1)", UART_BASE);
 }
 
 /// Write one byte to the UART. Blocks until the transmit FIFO has space.
 pub unsafe fn putc(b: u8) {
-    // Wait until TX FIFO is not full (TXFE bit = 1 when empty).
-    while (uart_read8(UART_BASE + UART_FR) & FR_TX_FE) == 0 {
+    while (uart_read8(UART_BASE + UART_FR) & FR_TX_FULL) != 0 {
         core::hint::spin_loop();
     }
     uart_write8(UART_BASE + UART_DR, b);
+}
+
+/// Receive one byte if one is available; does not block.
+pub fn getc() -> Option<u8> {
+    unsafe {
+        if uart_read8(UART_BASE + UART_FR) & FR_RX_EMPTY != 0 {
+            None
+        } else {
+            Some(uart_read8(UART_BASE + UART_DR))
+        }
+    }
 }

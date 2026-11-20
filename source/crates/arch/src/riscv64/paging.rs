@@ -122,13 +122,14 @@ unsafe fn get_or_create_table_entry(
 ) -> Result<usize, &'static str> {
     let ptr = pte_ptr(pgd_phys, idx);
     if pte_is_valid(*ptr) {
-        // Already points to a sub-table; extract its physical address.
-        Ok((*ptr & !0x3FF) as usize)
+        // Recover the sub-table's physical address. RISC-V PTEs store the
+        // PPN (PA >> 12) in bits [53:10] — NOT the raw address like x86.
+        Ok(((*ptr >> 10) << 12) as usize)
     } else {
         // Allocate a new sub-table.
         let phys = alloc_table().ok_or("out of memory")?;
-        // Set PTE as a pointer to the next-level table.
-        *ptr = (phys as u64) | PTE_V;
+        // Set PTE as a pointer to the next-level table: PPN in [53:10] + V.
+        *ptr = (((phys as u64) >> 12) << 10) | PTE_V;
         common::info!("  paging: Sv48 L{}[{}] → table @ {:#x}", level, idx, phys);
         Ok(phys)
     }
@@ -149,8 +150,9 @@ unsafe fn map_page(pgd_phys: usize, virt: usize, phys: usize, flags: u64) -> Res
     if pte_is_valid(*l3_ptr) {
         return Err("page already mapped");
     }
-    // Final-level PTE: PPN of the physical frame + read/write flags.
-    let entry = ((phys as u64) & !(PAGE_MASK as u64)) | flags;
+    // Final-level PTE: RISC-V encodes PPN = PA >> 12 in bits [53:10]
+    // (unlike x86, whose PTE holds the address directly).
+    let entry = (((phys as u64) >> 12) << 10) | flags;
     *l3_ptr = entry;
     Ok(())
 }
@@ -190,13 +192,13 @@ pub unsafe fn unmap_region(virt: usize, size: usize) {
 
         let l0_ptr = pte_ptr(pgd_phys, l0_idx);
         if !pte_is_valid(*l0_ptr) { cur_virt += 1usize << 39; continue; }
-        let l1_phys = (*l0_ptr & !0x3FF) as usize;
+        let l1_phys = ((*l0_ptr >> 10) << 12) as usize;
         let l1_ptr = pte_ptr(l1_phys, l1_idx);
         if !pte_is_valid(*l1_ptr) { cur_virt += 1usize << 30; continue; }
-        let l2_phys = (*l1_ptr & !0x3FF) as usize;
+        let l2_phys = ((*l1_ptr >> 10) << 12) as usize;
         let l2_ptr = pte_ptr(l2_phys, l2_idx);
         if !pte_is_valid(*l2_ptr) { cur_virt += 1usize << 21; continue; }
-        let l3_phys = (*l2_ptr & !0x3FF) as usize;
+        let l3_phys = ((*l2_ptr >> 10) << 12) as usize;
         let l3_ptr = pte_ptr(l3_phys, l3_idx);
 
         if pte_is_valid(*l3_ptr) {
@@ -239,14 +241,19 @@ pub unsafe fn init() {
     }
 
     // QEMU `virt` peripherals the kernel touches once the MMU is on: the
-    // PLIC (0x0c00_0000..0x0c40_0000) and the peripheral block holding the
-    // 16550 UART, the virtio MMIO slots and the RTC (0x1000_0000..0x1010_1000).
-    // Without these mappings the first serial output after `csrw satp`
-    // would take a store page fault and silently lock the kernel up.
+    // PLIC (0x0c00_0000..0x0c40_0000), the peripheral block holding the
+    // 16550 UART, the virtio MMIO slots and the RTC (0x1000_0000..0x1010_1000),
+    // the PCIe ECAM (bus 0-7) and the virtio-vga BARs (BAR0 is an 8 MiB
+    // VRAM aperture at 0x4000_0000 holding the GOP framebuffer the
+    // bootloader recorded in BootInfo::fb; BAR2/BAR4 are the device's
+    // modern virtio-pci registers at 0x4081_0000).  Without these mappings
+    // the first serial/console output after `csrw satp` would take a store
+    // page fault and silently lock the kernel up.
     for &(dev_base, dev_end) in &[
         (0x0c00_0000_usize, 0x0c40_0000_usize), // PLIC
         (0x1000_0000_usize, 0x1010_1000_usize), // UART + virtio + RTC
-        (0x2000_0000_usize, 0x2001_0000_usize), // CLINT (mtime, mtimecmp)
+        (0x3000_0000_usize, 0x3080_0000_usize), // PCIe ECAM (bus 0-7)
+        (0x4000_0000_usize, 0x4082_0000_usize), // virtio-vga VRAM + registers
     ] {
         cur = dev_base;
         while cur < dev_end {

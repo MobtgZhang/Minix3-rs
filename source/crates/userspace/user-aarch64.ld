@@ -1,14 +1,19 @@
 /* Minix3-Rust user program linker script (AArch64).
  *
- * User programs are loaded at 0x4000_0000 (the AArch64 RAM base). The kernel
- * runs at higher addresses using the upper-half identity window; user space
- * occupies the lower half mapped through TTBR0_EL1.
+ * User programs are loaded at 0x1000_0000 — BELOW the RAM identity window.
+ * The kernel image itself is loaded at the RAM base 0x4000_0000 and the
+ * kernel identity-maps all of RAM [0x4000_0000, 0x8000_0000) through the
+ * shared page-table root, so user mappings must never land inside that
+ * window: map_single_page() walking a user VA into the shared tree would
+ * otherwise replace the kernel's own identity-map PTEs and free the kernel's
+ * frames. 0x1000_0000 sits in L1[0]->L2[16], unused by the kernel (MMIO/ECAM
+ * live at L2 idx 72 and 495..510), and below USER_STACK_TOP (0x3FFF_F000).
  */
 ENTRY(_start)
 
 SECTIONS
 {
-    . = 0x40000000;
+    . = 0x10000000;
 
     .text : ALIGN(4096) {
         *(.text .text.*)

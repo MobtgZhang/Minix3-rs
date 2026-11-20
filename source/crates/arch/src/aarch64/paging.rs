@@ -307,11 +307,12 @@ pub unsafe fn init() {
     common::info!("paging: mapped MMIO pages (GIC, UART, RTC)");
 
     // Map the PCIe ECAM region for PCI config space enumeration.
-    // QEMU's `virt` machine places ECAM at 0x3000_0000; map 16 MiB to cover
-    // all buses/devices we might probe (bus 0-7, dev 0-31, func 0).
-    map_region_with_root(pgd_phys, 0x3000_0000, 0x3000_0000, 16 * 1024 * 1024, PTE_ATTR_IDX_DEVICE)
+    // With `highmem-ecam=off` QEMU's `virt` machine places the ECAM at
+    // 0x3f000000; map 16 MiB to cover all buses/devices we might probe
+    // (bus 0-15, dev 0-31, func 0-7).
+    map_region_with_root(pgd_phys, 0x3f00_0000, 0x3f00_0000, 16 * 1024 * 1024, PTE_ATTR_IDX_DEVICE)
         .expect("failed to map PCIe ECAM");
-    common::info!("paging: mapped PCIe ECAM at 0x3000_0000 (+16 MiB)");
+    common::info!("paging: mapped PCIe ECAM at 0x3f00_0000 (+16 MiB)");
 
     // --- TCR_EL1 ---
     // T0SZ = 16 (lower half covers 2^48 bytes)
@@ -341,8 +342,13 @@ pub unsafe fn init() {
     tlbi_vmalle1is();
 
     // --- Enable MMU via SCTLR_EL1 (firmware already enables it; make sure). ---
+    // Also clear PAN (bit 22): EDK2 leaves it set, which traps every EL1
+    // access to an EL0-accessible page. The kernel legitimately writes user
+    // pages through user VAs (exec argv/stack seeding, COW copies), so PAN
+    // must be off.
     let sctlr = read_sysreg("SCTLR_EL1");
-    write_sysreg(sctlr | (1 << 0)  // M = MMU enable
+    write_sysreg(sctlr & !(1 << 22) // PAN = privileged-access-never off
+                      | (1 << 0)  // M = MMU enable
                       | (1 << 1)  // A = alignment check
                       | (1 << 2)  // C = data cache enable
                       | (1 << 12), // I = instruction cache enable

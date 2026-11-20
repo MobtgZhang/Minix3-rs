@@ -21,6 +21,10 @@ pub enum State {
     ReceiveBlocked,
     /// Blocked on IPC send
     SendBlocked,
+    /// Blocked waiting for a child to exit
+    WaitChild,
+    /// Blocked until the scheduler tick reaches the deadline
+    Sleeping(u64),
     /// Stopped (by signal)
     Stopped,
     /// Dead (exited, waiting for wait)
@@ -744,7 +748,7 @@ impl Process {
     /// Lock a page in memory
     pub fn lock_page(&mut self, vaddr: usize) {
         // Calculate page offset from user base
-        let user_base = 0x4000_0000; // Typical user space base
+        let user_base = crate::mm::pmap::user_va_range().0 as usize;
         if vaddr < user_base {
             return; // Kernel address, don't track
         }
@@ -760,7 +764,7 @@ impl Process {
 
     /// Unlock a page from memory
     pub fn unlock_page(&mut self, vaddr: usize) {
-        let user_base = 0x4000_0000;
+        let user_base = crate::mm::pmap::user_va_range().0 as usize;
         if vaddr < user_base {
             return;
         }

@@ -14,10 +14,16 @@ use crate::timer as arch_timer;
 /// Frequency of the system counter (CNTFRQ_EL0), cached after first read.
 static mut CNTFRQ_HZ: u64 = 0;
 
-/// Initialise the generic timer. Reads and caches the counter frequency.
+/// Initialise the generic timer. Reads and caches the counter frequency,
+/// then arms the first 100 Hz tick and enables CNTP interrupts. Without an
+/// armed alarm no timer interrupt ever fires and the idle task's `wfi`
+/// sleeps forever (mirrors the riscv64 SBI set_timer requirement).
 pub unsafe fn init() {
     let freq = arch_asm::read_cntfrq() as u64;
     CNTFRQ_HZ = freq;
+    // Arm the first tick: 10 ms from now.
+    set_alarm((freq / 100) as u32);
+    enable_timer_irq();
     common::info!("timer: aarch64 generic timer @ {} Hz", freq);
 }
 
@@ -48,7 +54,8 @@ pub fn frequency() -> u64 {
 #[inline(always)]
 pub fn set_alarm(ticks: u32) {
     unsafe {
-        asm!("msr cntp_tval_el0, {v:w}", v = in(reg) ticks, options(nomem, nostack, preserves_flags));
+        // MSR to CNT_TVAL takes the 64-bit X view (upper bits ignored).
+        asm!("msr cntp_tval_el0, {v}", v = in(reg) ticks as u64, options(nomem, nostack, preserves_flags));
     }
 }
 
@@ -86,4 +93,13 @@ pub fn get_tpidr_el0() -> u64 {
 /// Called from the timer interrupt handler.
 pub fn on_tick() {
     arch_timer::tick();
+}
+
+/// Re-arm the one-shot CNTP alarm one tick (10 ms) into the future.
+/// Called from the interrupt path for every timer IRQ — the alarm is
+/// one-shot, so each tick must schedule the next one (mirrors the riscv64
+/// SBI set_timer flow).
+pub fn rearm() {
+    let freq = frequency();
+    set_alarm((freq / 100) as u32);
 }

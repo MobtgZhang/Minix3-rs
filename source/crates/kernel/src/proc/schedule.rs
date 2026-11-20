@@ -45,9 +45,10 @@ static CPU_ACTIVE: [AtomicUsize; MAX_SCHED_CPUS] =
 /// The idle task body (runs in slot 0 when nothing else is ready): enable
 /// interrupts and park until the next tick, then try to find work again.
 extern "C" fn idle_main() -> ! {
+    arch::enable_irqs();
     loop {
-        arch::idle();
         schedule();
+        arch::idle();
     }
 }
 
@@ -56,11 +57,17 @@ extern "C" fn idle_main() -> ! {
 fn seed_idle() {
     const IDLE_STACK_SIZE: usize = 16 * 1024;
     // Aligned static stack for the idle task (its address is stable).
+    //
+    // Must be a *writable* global: an immutable zero-initialised static
+    // would be placed in `.rodata`, so the idle task's stack would sit
+    // inside the kernel image's read-only data and every idle-frame push
+    // would corrupt kernel constants. `static mut` keeps it in `.bss`
+    // (same pattern as the boot stack in main.rs).
     #[repr(C, align(16))]
     struct IdleStack([u8; IDLE_STACK_SIZE]);
-    static IDLE_STACK: IdleStack = IdleStack([0; IDLE_STACK_SIZE]);
+    static mut IDLE_STACK: IdleStack = IdleStack([0; IDLE_STACK_SIZE]);
 
-    let base = &IDLE_STACK as *const IdleStack as *const u8 as u64;
+    let base = &raw mut IDLE_STACK as *const u8 as u64;
     let top = (base + IDLE_STACK_SIZE as u64) & !0xF_u64;
 
     let mut table = super::procs_lock();
@@ -85,6 +92,21 @@ fn seed_idle() {
 /// process's kernel stack and is restored when it comes back.
 pub fn schedule() {
     let was_enabled = arch::disable_irqs();
+    // A tick can arrive while the interrupted context holds the process
+    // table lock: kernel syscall paths (fork, wait4, …) hold it across
+    // sections that IRQ entry can preempt. Blocking on the lock here
+    // self-deadlocks the only running CPU — the holder resumes only
+    // when this trap unwinds, and this trap cannot unwind while it
+    // spins. Probe the lock instead: when the table is busy, keep the
+    // current slice and retry on the next tick. The console wake flag
+    // survives untouched, so the blocked waiter is woken by a later
+    // schedule() once the holder releases the table.
+    let probed = super::procs_try_lock();
+    if probed.is_none() {
+        arch::restore_irqs(was_enabled);
+        return;
+    }
+    drop(probed);
     // Deliver any pending console wakeups before picking.
     crate::usys::wake_console_waiter();
 
@@ -124,6 +146,18 @@ pub fn exec_reenter(slot: usize) -> ! {
 
     let next_ctx: *const arch::context::Context = {
         let table = super::procs_lock();
+        // Point the architecture's "current kernel stack" register at the
+        // exec'd image's kernel stack BEFORE entering it. On x86 the TSS
+        // already belongs to `slot` (the execve ran on its own stack), but
+        // on RISC-V `sscratch` still holds whatever stack the exec call
+        // chain ran on — the boot stack for `spawn_init` — and the image's
+        // first trap would otherwise land there, clobbering whatever
+        // statics sit at that stack's tail.
+        let top = {
+            let p = table[slot].as_ref().unwrap();
+            (p.kstack + pcb::KSTACK_SIZE) & !0xF
+        };
+        arch::set_kernel_stack(top as u64);
         &table[slot].as_ref().unwrap().context as *const _
     };
     // `&raw mut` on a `static mut` is a raw borrow and needs no unsafe; the
@@ -134,6 +168,7 @@ pub fn exec_reenter(slot: usize) -> ! {
     }
     unreachable!("scheduler: exec_reenter context_switch returned")
 }
+
 
 fn schedule_inner(force: bool) {
     // Get current CPU ID
@@ -148,7 +183,8 @@ fn schedule_inner(force: bool) {
     // every runnable process gets a round-robin slice.
     let mut next_slot: Option<usize> = None;
     {
-        let table = super::procs_lock();
+        let mut table = super::procs_lock();
+        let now = crate::fault::ticks();
         let mut k = 1;
         while k < pcb::slots() {
             let idx = (curr + k) % pcb::slots();
@@ -159,7 +195,10 @@ fn schedule_inner(force: bool) {
                 k += 1;
                 continue;
             }
-            if let Some(p) = &table[idx] {
+            if let Some(p) = &mut table[idx] {
+                if matches!(p.state, State::Sleeping(deadline) if now >= deadline) {
+                    p.state = State::Ready;
+                }
                 let runnable = (p.state == State::Ready || p.state == State::Running)
                     && arch::context_entry(&p.context) != 0
                     && arch::context_stack(&p.context) != 0;

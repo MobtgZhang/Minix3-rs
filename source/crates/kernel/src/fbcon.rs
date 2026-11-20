@@ -39,6 +39,49 @@ const COLOR_BG: u32 = 0x00000000; // black
 const COLOR_FG: u32 = 0x00C8C8C8; // light grey
 const COLOR_HL: u32 = 0x004A9EFF; // blue accent (unused for now)
 
+pub(crate) struct EditHistory {
+    cells: [usize; 512],
+    next: usize,
+    count: usize,
+    top_row: usize,
+}
+
+impl EditHistory {
+    pub(crate) const fn new() -> Self {
+        Self { cells: [0; 512], next: 0, count: 0, top_row: 0 }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.count = 0;
+        self.top_row = 0;
+    }
+
+    pub(crate) fn scrolled(&mut self) {
+        self.top_row += 1;
+    }
+
+    pub(crate) fn record(&mut self, row: usize, col: usize, cols: usize) {
+        self.cells[self.next] = (self.top_row + row) * cols + col;
+        self.next = (self.next + 1) % self.cells.len();
+        self.count = (self.count + 1).min(self.cells.len());
+    }
+
+    pub(crate) fn erase(
+        &mut self, row: usize, col: usize, cols: usize,
+    ) -> Option<(usize, core::ops::Range<usize>)> {
+        if self.count == 0 {
+            return col.checked_sub(1).map(|start| (row, start..col));
+        }
+        self.next = (self.next + self.cells.len() - 1) % self.cells.len();
+        self.count -= 1;
+        let cell = self.cells[self.next];
+        let start_row = (cell / cols).checked_sub(self.top_row)?;
+        let start_col = cell % cols;
+        let end = if start_row == row { col.min(cols) } else { cols };
+        Some((start_row, start_col..end))
+    }
+}
+
 /// Console state; `None` until `init` with a usable framebuffer.
 static CON: Mutex<Option<Console>> = Mutex::new(None);
 
@@ -60,6 +103,7 @@ struct Console {
     /// Incremental UTF-8 decoder: the console receives a byte stream and
     /// multi-byte sequences (CJK, symbols) must be joined before lookup.
     dec: Utf8Decoder,
+    edit: EditHistory,
 }
 
 impl Console {
@@ -130,23 +174,26 @@ impl Console {
     }
 
     fn clear_screen(&mut self) {
-        self.fill_rect(0, 0, self.fb_w, self.rows * self.cell.h as usize, COLOR_BG);
+        self.fill_rect(0, 0, self.fb_w, self.fb_h, COLOR_BG);
+        self.col = 0;
+        self.row = 0;
+        self.dec.reset();
+        self.edit.reset();
     }
 
     fn scroll(&mut self) {
         let line_bytes = self.cell.h as usize * self.pitch;
-        for r in 1..self.rows {
-            let src = (self.base + r * line_bytes) as *mut u8;
-            let dst = (self.base + (r - 1) * line_bytes) as *mut u8;
-            unsafe {
-                // memmove semantics: regions overlap by one line.
-                core::ptr::copy(src, dst, line_bytes);
-            }
+        let remaining_bytes = self.fb_h * self.pitch - line_bytes;
+        unsafe {
+            core::ptr::copy(
+                (self.base + line_bytes) as *const u8,
+                self.base as *mut u8,
+                remaining_bytes,
+            );
         }
-        // Clear the last line.
         self.fill_rect(
             0,
-            (self.rows - 1) * self.cell.h as usize,
+            self.fb_h - self.cell.h as usize,
             self.fb_w,
             self.cell.h as usize,
             COLOR_BG,
@@ -159,32 +206,44 @@ impl Console {
         if self.row >= self.rows {
             self.row = self.rows - 1;
             self.scroll();
+            self.edit.scrolled();
         }
     }
 
     fn putc(&mut self, b: u8) {
         match b {
-            b'\n' => self.newline(),
-            b'\r' => self.col = 0,
+            b'\n' => {
+                self.dec.reset();
+                self.edit.reset();
+                self.newline();
+            }
+            b'\r' => {
+                self.dec.reset();
+                self.edit.reset();
+                self.col = 0;
+            }
             0x0c => {
                 // Form feed: clear the screen and home the cursor
                 // (this is what the shell's `clear` sends).
                 self.clear_screen();
-                self.col = 0;
-                self.row = 0;
             }
             0x08 => {
-                // Backspace: move back and erase.
-                if self.col > 0 {
-                    self.col -= 1;
-                    self.clear_cell(self.col, self.row);
+                self.dec.reset();
+                if let Some((row, cells)) = self.edit.erase(self.row, self.col, self.cols) {
+                    self.row = row;
+                    self.col = cells.start;
+                    for col in cells {
+                        self.clear_cell(col, row);
+                    }
                 }
             }
             b'\t' => {
-                // Tab: advance to the next 8-column boundary.
-                let target = (self.col + 8) & !7;
-                while self.col < target.min(self.cols) {
-                    self.putc(b' ');
+                self.dec.reset();
+                let target = next_tab(self.col, self.cols);
+                while self.col < target {
+                    self.edit.record(self.row, self.col, self.cols);
+                    self.clear_cell(self.col, self.row);
+                    self.col += 1;
                 }
             }
             _ => {
@@ -196,10 +255,15 @@ impl Console {
                 if self.col >= self.cols {
                     self.newline();
                 }
+                self.edit.record(self.row, self.col, self.cols);
                 self.col += self.draw_glyph(self.col, self.row, ch);
             }
         }
     }
+}
+
+pub(crate) fn next_tab(col: usize, cols: usize) -> usize {
+    ((col + 8) & !7).min(cols)
 }
 
 /// Initialize the early console from the BootInfo framebuffer.
@@ -241,6 +305,7 @@ pub fn init(boot_info: &BootInfo) {
         col: 0,
         row: 0,
         dec: Utf8Decoder::new(),
+        edit: EditHistory::new(),
     };
     con.clear_screen();
     *CON.lock() = Some(con);
@@ -257,6 +322,20 @@ pub fn init(boot_info: &BootInfo) {
 /// True when the framebuffer console is usable.
 pub fn available() -> bool {
     CON.lock().is_some()
+}
+
+pub fn columns() -> Option<usize> {
+    CON.lock().as_ref().map(|console| console.cols)
+}
+
+/// True when the console cursor sits at column 0 (nothing echoed on the
+/// current line yet). Used by the log sink to keep kernel messages on
+/// their own line.
+pub fn at_line_start() -> bool {
+    match CON.lock().as_ref() {
+        Some(con) => con.col == 0,
+        None => true,
+    }
 }
 
 /// Write bytes to the framebuffer console (batched, single lock acquisition).

@@ -25,8 +25,13 @@ pub unsafe fn sbi_call(extension: u64, function: u64, args: [u64; 6]) -> i64 {
 }
 
 /// SBI shutdown – powers off the machine.
+///
+/// SBIv0.2 `SYSTEM_SHUTDOWN` may simply return (unsupported, or QEMU run
+/// with `-no-shutdown`), so this must not rely on the call not returning:
+/// mask interrupts and spin in `wfi` forever afterwards.
 pub fn shutdown() -> ! {
     unsafe { sbi_call(8, 0, [0; 6]); }
+    unsafe { super::asm::disable_irqs() };
     loop { unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) } }
 }
 

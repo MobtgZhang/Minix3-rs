@@ -135,3 +135,25 @@ impl InterruptController for GicV2 {
 pub fn init() {
     <GicV2 as InterruptController>::init()
 }
+
+// --- Raw GICC/GICD accessors for the exception-vector IRQ path. ---
+
+/// Acknowledge the current interrupt: reads GICC_IAR and returns the IRQ
+/// number (0..1019); 1023 means spurious (nothing pending).
+#[inline(always)]
+pub unsafe fn irq_ack() -> u32 {
+    gic_read(GICC_BASE + GICC_IAR) & 0x3FF
+}
+
+/// Signal end-of-interrupt for `irq` (must follow a matching `irq_ack`).
+#[inline(always)]
+pub unsafe fn irq_eoi(irq: u32) {
+    gic_write(GICC_BASE + GICC_EOIR, irq);
+}
+
+/// Disable one interrupt line in the distributor (IRQ storm protection).
+#[inline(always)]
+pub unsafe fn irq_disable_line(irq: u32) {
+    let reg_offset = GICD_ICENABLER + ((irq / 32) as usize) * 4;
+    gic_write(GICD_BASE + reg_offset, 1u32 << (irq % 32));
+}

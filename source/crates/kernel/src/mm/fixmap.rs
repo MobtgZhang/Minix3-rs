@@ -97,6 +97,24 @@ pub enum FixmapIndex {
     CrashKernel = 15,
     /// virtio-gpu MMIO window (mapped at init for non-x86 display output)
     VirtGpuMmio = 16,
+    /// virtio-pci common configuration region
+    VirtGpuCommon = 17,
+    /// virtio-pci ISR status region
+    VirtGpuIsr = 18,
+    /// virtio-gpu device-specific configuration region
+    VirtGpuDevice = 19,
+    /// virtio-pci queue notification region
+    VirtGpuNotify = 20,
+    /// virtio-input (keyboard) common configuration region
+    VirtInputCommon = 21,
+    /// virtio-input ISR status region
+    VirtInputIsr = 22,
+    /// virtio-input queue notification region
+    VirtInputNotify = 23,
+    /// virtio-input eventq descriptor/avail/used ring page
+    VirtInputQueue = 24,
+    /// virtio-input event buffers page
+    VirtInputEvents = 25,
     /// Last entry - count marker
     Count = 32,
 }

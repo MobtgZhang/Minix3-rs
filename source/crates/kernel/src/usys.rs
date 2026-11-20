@@ -29,7 +29,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mm::pmap::{self};
-#[cfg(target_arch = "x86_64")]
 use crate::mm::pmap::PteFlags;
 use crate::proc::pcb::{Process, State, KSTACK_SIZE, free_kstack};
 use crate::proc::schedule;
@@ -95,6 +94,7 @@ pub mod nr {
     pub const SETUID: u64 = 31;
     pub const SETGID: u64 = 32;
     pub const CHOWN: u64 = 33;
+    pub const CONSOLE_COLUMNS: u64 = 34;
 }
 
 /// open(2) flags (subset).
@@ -110,6 +110,7 @@ pub mod oflag {
 // errno
 const ENOENT: i64 = 2;
 const EBADF: i64 = 9;
+const ECHILD: i64 = 10;
 const ENOMEM: i64 = 12;
 #[allow(dead_code)]
 const EACCES: i64 = 13;
@@ -124,14 +125,17 @@ const MAX_FDS: usize = 16;
 #[derive(Copy, Clone, PartialEq)]
 enum FdKind {
     Closed,
-    Console,
-    File(usize), // node index is unstable; store path instead
-    Dir(usize),
+    ConsoleInput,
+    ConsoleOutput,
+    File,
+    Dir,
 }
 
 #[derive(Copy, Clone)]
 struct Fd {
     kind: FdKind,
+    readable: bool,
+    writable: bool,
     offset: u64,
     path: [u8; 64],
     path_len: u8,
@@ -139,7 +143,15 @@ struct Fd {
 
 impl Fd {
     const fn closed() -> Self {
-        Self { kind: FdKind::Closed, offset: 0, path: [0; 64], path_len: 0 }
+        Self { kind: FdKind::Closed, readable: false, writable: false, offset: 0, path: [0; 64], path_len: 0 }
+    }
+    const fn console(kind: FdKind) -> Self {
+        Self {
+            kind,
+            readable: matches!(kind, FdKind::ConsoleInput),
+            writable: matches!(kind, FdKind::ConsoleOutput),
+            ..Self::closed()
+        }
     }
     fn path_str(&self) -> &str {
         match core::str::from_utf8(&self.path[..self.path_len as usize]) {
@@ -214,11 +226,22 @@ pub fn brk_base_of(slot: usize) -> u64 {
     BRK_BASE.lock()[slot]
 }
 
-/// Record that `slot` died (status already stored by the caller). Clears
-/// its console ownership so the kernel console regains the keyboard.
-pub fn note_death(slot: usize) {
+pub fn mark_dead(table: &mut [Option<crate::proc::pcb::Process>], slot: usize, status: u32) -> bool {
+    let Some(process) = &mut table[slot] else { return false };
+    if process.state == State::Dead {
+        return false;
+    }
+    process.state = State::Dead;
+    process.ticks_used = status;
+    let parent = process.parent_idx as usize;
+    if let Some(Some(parent)) = table.get_mut(parent) {
+        if parent.state == State::WaitChild {
+            parent.state = State::Ready;
+        }
+    }
     let _ = CONSOLE_OWNER.compare_exchange(slot, 0, Ordering::Relaxed, Ordering::Relaxed);
-    CONSOLE_WAITER.compare_exchange(slot, 0, Ordering::Relaxed, Ordering::Relaxed).ok();
+    let _ = CONSOLE_WAITER.compare_exchange(slot, 0, Ordering::Relaxed, Ordering::Relaxed);
+    true
 }
 
 /// Slot that owns the console input (0 = kernel console).
@@ -242,13 +265,16 @@ mod heapless_u8 {
             Self { buf: [0; 64], head: 0, tail: 0, len: 0 }
         }
         pub fn push(&mut self, b: u8) -> bool {
-            if self.len == 64 {
+            if self.is_full() {
                 return false;
             }
             self.buf[self.tail] = b;
             self.tail = (self.tail + 1) % 64;
             self.len += 1;
             true
+        }
+        pub fn is_full(&self) -> bool {
+            self.len == self.buf.len()
         }
         pub fn pop(&mut self) -> Option<u8> {
             if self.len == 0 {
@@ -272,13 +298,12 @@ pub fn console_input(ch: u8) {
     let _ = KB_QUEUE.lock().push(ch);
     CONSOLE_PENDING.store(true, Ordering::Relaxed);
 }
-/// Poll COM1 from the timer without waiting on a queue held by interrupted code.
-#[cfg(target_arch = "x86_64")]
+/// Poll the UART without waiting on a queue held by interrupted code.
 pub fn poll_serial_input() {
     if !console_user_mode() { return; }
     let Some(mut queue) = KB_QUEUE.try_lock() else { return; };
-    for _ in 0..64 {
-        match arch::x86_64::serial::getc() {
+    while !queue.is_full() {
+        match arch::current::serial::getc() {
             Some(ch) => {
                 let _ = queue.push(if ch == b'\r' { b'\n' } else { ch });
                 CONSOLE_PENDING.store(true, Ordering::Relaxed);
@@ -384,7 +409,13 @@ pub extern "C" fn user_syscall_dispatch(frame: *const u64) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
+#[no_mangle]
+extern "C" fn portable_user_syscall(number: u64, args: *const u64, frame: *const u64) -> i64 {
+    let [first, second, third] = unsafe { args.cast::<[u64; 3]>().read() };
+    dispatch(number, first, second, third, 0, 0, 0, frame)
+}
+
 fn dispatch(
     nr: u64,
     a1: u64,
@@ -485,10 +516,14 @@ fn dispatch(
             0
         }
         nr::SLEEP => {
-            // ticks are 100 Hz
-            let target = crate::intr::tick_count() + (a1 / 10).max(1);
-            while crate::intr::tick_count() < target {
+            if a1 != 0 {
+                let was_enabled = arch::disable_irqs();
+                let target = crate::fault::ticks().saturating_add(a1.saturating_mul(100));
+                if let Some(process) = &mut crate::proc::procs_lock()[slot] {
+                    process.state = State::Sleeping(target);
+                }
                 schedule::schedule();
+                arch::restore_irqs(was_enabled);
             }
             0
         }
@@ -502,14 +537,13 @@ fn dispatch(
             0
         },
         nr::UNAME => unsafe {
-            // Six fixed 64-byte fields, like struct utsname.
             let out = a1 as *mut u8;
             if out.is_null() {
                 return -EINVAL;
             }
-            let fields: [&[u8]; 2] = [b"Minix3-Rust\0", b"x86_64\0"];
+            let fields = ["Minix3-Rust", arch::name()];
             for (i, f) in fields.iter().enumerate() {
-                for (j, b) in f.iter().enumerate() {
+                for (j, b) in f.as_bytes().iter().chain(core::iter::once(&0)).enumerate() {
                     core::ptr::write_volatile(out.add(i * 64 + j), *b);
                 }
             }
@@ -517,6 +551,18 @@ fn dispatch(
         },
         nr::STAT => unsafe { sys_stat(slot, a1, a2) },
         nr::DUP2 => sys_dup2(slot, a1, a2),
+        nr::CONSOLE_COLUMNS => {
+            let fd = a1 as usize;
+            if fd >= MAX_FDS || FDTABLE.lock()[slot][fd].kind != FdKind::ConsoleOutput {
+                -EBADF
+            } else {
+                match (crate::fbcon::columns(), crate::gpu::columns()) {
+                    (Some(fb), Some(gpu)) => fb.min(gpu) as i64,
+                    (Some(cols), None) | (None, Some(cols)) => cols as i64,
+                    (None, None) => 0,
+                }
+            }
+        }
         nr::KILL => {
             // kill(slot): mark a user process Dead. Slots 0..=2 are the
             // idle task, the legacy system shell and uinit — refuse them.
@@ -525,13 +571,7 @@ fn dispatch(
                 -EINVAL
             } else {
                 let mut table = crate::proc::procs_lock();
-                match table[target].as_mut() {
-                    Some(p) if p.state != State::Dead => {
-                        p.state = State::Dead;
-                        0
-                    }
-                    _ => -EINVAL,
-                }
+                if mark_dead(&mut table[..], target, 128 + 9) { 0 } else { -EINVAL }
             }
         }
         nr::RENAME => {
@@ -627,39 +667,14 @@ fn dispatch(
 fn do_exit(slot: usize, status: i32) -> ! {
     common::info!("usys: slot {} exit({})", slot, status);
     {
-        let mut table = crate::proc::procs_lock();
-        if let Some(p) = &mut table[slot] {
-            p.state = State::Dead;
-            p.ticks_used = status as u32;
-        }
-        // Release console ownership if this was the owner.
-        let _ = CONSOLE_OWNER.compare_exchange(
-            slot,
-            0,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        mark_dead(&mut crate::proc::procs_lock()[..], slot, status as u32);
     }
     // Switch away from this dead process. schedule_force() may return if
     // the scheduler picks the idle task and control somehow comes back;
     // in that case just park forever rather than panicking.
     schedule::schedule_force();
     loop {
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-        #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-        #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-        #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
+        arch::idle();
     }
 }
 
@@ -667,7 +682,6 @@ fn do_exit(slot: usize, status: i32) -> ! {
 // fork
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
 fn sys_fork(parent_slot: usize, frame: *const u64) -> i64 {
     common::info!("usys: sys_fork slot={}", parent_slot);
     let child_pt = pmap::fork_user_pt(parent_slot);
@@ -726,101 +740,22 @@ fn sys_fork(parent_slot: usize, frame: *const u64) -> i64 {
         child_ref.pgid = parent_pgid;
     }
 
-    // Synthesize the child's kernel stack frame so it returns from fork with 0.
-    // The frame layout is arch-specific: x86 uses a 20-qword int-0x80 frame;
-    // AArch64 uses a 9-qword [elr, spsr, usp, x0=0, x1..x5] frame.
-    let base = table[child_slot].as_ref().unwrap().kstack as u64;
-    let top = (base + KSTACK_SIZE as u64) & !0xF;
-    let resume_addr = arch::user_syscall_resume();
+    let child = table[child_slot].as_mut().unwrap();
+    let top = (child.kstack as usize + KSTACK_SIZE) & !0xf;
     #[cfg(target_arch = "x86_64")]
-    {
-        let dst = (top - (FRAME_QWORDS * 8) as u64) as *mut u64;
-        unsafe {
-            for i in 0..FRAME_QWORDS {
-                *dst.add(i) = *frame.add(i);
-            }
-            *dst.add(F_RAX) = 0; // fork() returns 0 in the child
-        }
-        let child_ref = table[child_slot].as_mut().unwrap();
-        arch::set_kernel_context(
-            &mut child_ref.context,
-            resume_addr,
-            dst as u64,
-        );
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // frame points to [x0, x1, x2, x3, x4, x5, elr, usp] on AArch64.
-        let fx = frame as *const u64;
-        let dst = (top - 9 * 8) as *mut u64;
-        unsafe {
-            *dst.add(0) = fx.add(6).read_volatile(); // elr  → ELR_EL1 (user PC)
-            *dst.add(1) = 0x400;                     // spsr → SPSR_EL1 (EL0t)
-            *dst.add(2) = fx.add(7).read_volatile(); // usp  → SP_EL0 (user SP)
-            *dst.add(3) = 0;                         // x0   → fork returns 0
-            *dst.add(4) = fx.add(1).read_volatile(); // x1
-            *dst.add(5) = fx.add(2).read_volatile(); // x2
-            *dst.add(6) = fx.add(3).read_volatile(); // x3
-            *dst.add(7) = fx.add(4).read_volatile(); // x4
-            *dst.add(8) = fx.add(5).read_volatile(); // x5
-        }
-        let child_ref = table[child_slot].as_mut().unwrap();
-        arch::set_kernel_context(
-            &mut child_ref.context,
-            resume_addr,
-            dst as u64,
-        );
-    }
+    let child_frame = unsafe {
+        let dst = (top - FRAME_QWORDS * 8) as *mut u64;
+        core::ptr::copy_nonoverlapping(frame, dst, FRAME_QWORDS);
+        dst.add(F_RAX).write(0);
+        dst as u64
+    };
     #[cfg(target_arch = "riscv64")]
-    {
-        // frame points to [a0, a1, a2, a3, a4, a5, sepc, sstatus, usp].
-        let fx = frame as *const u64;
-        let dst = (top - 9 * 8) as *mut u64;
-        unsafe {
-            *dst.add(0) = fx.add(6).read_volatile(); // sepc → sepc (user PC)
-            *dst.add(1) = fx.add(7).read_volatile(); // sstatus → sstatus
-            *dst.add(2) = fx.add(8).read_volatile(); // usp  → user sp
-            *dst.add(3) = 0;                         // a0   → fork returns 0
-            *dst.add(4) = fx.add(1).read_volatile(); // a1
-            *dst.add(5) = fx.add(2).read_volatile(); // a2
-            *dst.add(6) = fx.add(3).read_volatile(); // a3
-            *dst.add(7) = fx.add(4).read_volatile(); // a4
-            *dst.add(8) = fx.add(5).read_volatile(); // a5
-        }
-        unsafe {
-            let child_ref = table[child_slot].as_mut().unwrap();
-            arch::set_kernel_context(
-                &mut child_ref.context,
-                resume_addr,
-                dst as u64,
-            );
-        }
-    }
+    let child_frame = unsafe { arch::riscv64::usermode::fork_frame(top, frame) };
+    #[cfg(target_arch = "aarch64")]
+    let child_frame = unsafe { arch::aarch64::syscall::fork_frame(top, frame) };
     #[cfg(target_arch = "loongarch64")]
-    {
-        // frame points to [a0, a1, a2, a3, a4, a5, era, prmd, usp].
-        let fx = frame as *const u64;
-        let dst = (top - 9 * 8) as *mut u64;
-        unsafe {
-            *dst.add(0) = fx.add(6).read_volatile(); // era   → user PC
-            *dst.add(1) = fx.add(7).read_volatile(); // prmd  → processor mode
-            *dst.add(2) = fx.add(8).read_volatile(); // usp   → user sp
-            *dst.add(3) = 0;                         // a0    → fork returns 0
-            *dst.add(4) = fx.add(1).read_volatile(); // a1
-            *dst.add(5) = fx.add(2).read_volatile(); // a2
-            *dst.add(6) = fx.add(3).read_volatile(); // a3
-            *dst.add(7) = fx.add(4).read_volatile(); // a4
-            *dst.add(8) = fx.add(5).read_volatile(); // a5
-        }
-        unsafe {
-            let child_ref = table[child_slot].as_mut().unwrap();
-            arch::set_kernel_context(
-                &mut child_ref.context,
-                resume_addr,
-                dst as u64,
-            );
-        }
-    }
+    let child_frame = unsafe { arch::loongarch64::usermode::fork_frame(top, frame) };
+    arch::set_kernel_context(&mut child.context, arch::user_syscall_resume(), child_frame);
     drop(table);
 
     pmap::set_pt(child_slot, child_pt);
@@ -860,24 +795,31 @@ fn sys_fork(parent_slot: usize, frame: *const u64) -> i64 {
 // ---------------------------------------------------------------------------
 
 unsafe fn sys_read(slot: usize, fd: u64, buf: u64, len: u64) -> i64 {
-    if len == 0 || buf == 0 {
+    let fd = fd as usize;
+    if fd >= MAX_FDS {
+        return -EBADF;
+    }
+    let entry = FDTABLE.lock()[slot][fd];
+    if !entry.readable {
+        return -EBADF;
+    }
+    if len == 0 {
+        return 0;
+    }
+    if buf == 0 {
         return -EINVAL;
     }
-    let fds = FDTABLE.lock();
-    let entry = fds[slot][(fd as usize).min(MAX_FDS - 1)];
-    drop(fds);
     match entry.kind {
-        FdKind::Console => {
+        FdKind::ConsoleInput => {
             let out = buf as *mut u8;
             let mut n = 0usize;
             loop {
-                // Poll the queue; if empty, block and let the scheduler run.
-                // IRQ1 also writes this queue. Drop its guard before restoring
-                // interrupts so a keyboard interrupt cannot spin on our lock.
                 let was_enabled = arch::disable_irqs();
-                let next_char = KB_QUEUE.lock().pop();
-                arch::restore_irqs(was_enabled);
+                let mut queue = KB_QUEUE.lock();
+                let next_char = queue.pop();
                 if let Some(ch) = next_char {
+                    drop(queue);
+                    arch::restore_irqs(was_enabled);
                     unsafe { core::ptr::write_volatile(out.add(n), ch) };
                     n += 1;
                     if n >= len as usize {
@@ -889,24 +831,27 @@ unsafe fn sys_read(slot: usize, fd: u64, buf: u64, len: u64) -> i64 {
                     }
                     continue;
                 }
-                CONSOLE_WAITER.store(slot, Ordering::Relaxed);
-                {
-                    let mut table = crate::proc::procs_lock();
-                    if let Some(p) = &mut table[slot] {
-                        p.state = State::ReceiveBlocked;
-                    }
+                if n != 0 {
+                    drop(queue);
+                    arch::restore_irqs(was_enabled);
+                    break;
                 }
+                if let Some(process) = &mut crate::proc::procs_lock()[slot] {
+                    process.state = State::ReceiveBlocked;
+                    CONSOLE_WAITER.store(slot, Ordering::Relaxed);
+                }
+                drop(queue);
                 schedule::schedule();
+                arch::restore_irqs(was_enabled);
             }
             n as i64
         }
-        FdKind::File(_) => {
+        FdKind::File => {
             let path = entry.path_str().to_string();
-            let _off = entry.offset as usize;
             let out = core::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
             let n = rootfs::read(&path, entry.offset, out);
             let mut fds = FDTABLE.lock();
-            fds[slot][(fd as usize).min(MAX_FDS - 1)].offset += n as u64;
+            fds[slot][fd].offset += n as u64;
             n as i64
         }
         _ => -EBADF,
@@ -914,27 +859,35 @@ unsafe fn sys_read(slot: usize, fd: u64, buf: u64, len: u64) -> i64 {
 }
 
 unsafe fn sys_write(slot: usize, fd: u64, buf: u64, len: u64) -> i64 {
-    let src = core::slice::from_raw_parts(buf as *const u8, len as usize);
-    if fd == 1 || fd == 2 {
-        // Output to serial (always available), framebuffer (x86 linear FB),
-        // and GPU driver (non-x86: virtio-gpu, etc.).
-        for &b in src {
-            arch::current::console_putc(b);
-        }
-        crate::fbcon::write_bytes(src);
-        crate::gpu::write_bytes(src);
-        return len as i64;
+    let fd = fd as usize;
+    if fd >= MAX_FDS {
+        return -EBADF;
     }
-    // Regular file write.
-    let fds = FDTABLE.lock();
-    let entry = fds[slot][(fd as usize).min(MAX_FDS - 1)];
-    drop(fds);
+    let entry = FDTABLE.lock()[slot][fd];
+    if !entry.writable {
+        return -EBADF;
+    }
+    if len == 0 {
+        return 0;
+    }
+    if buf == 0 {
+        return -EINVAL;
+    }
+    let src = core::slice::from_raw_parts(buf as *const u8, len as usize);
     match entry.kind {
-        FdKind::File(_) => {
+        FdKind::ConsoleOutput => {
+            for &byte in src {
+                arch::current::console_putc(byte);
+            }
+            crate::fbcon::write_bytes(src);
+            crate::gpu::write_bytes(src);
+            len as i64
+        }
+        FdKind::File => {
             let path = entry.path_str().to_string();
             let n = rootfs::write(&path, entry.offset, src);
             let mut fds = FDTABLE.lock();
-            fds[slot][(fd as usize).min(MAX_FDS - 1)].offset += n as u64;
+            fds[slot][fd].offset += n as u64;
             n as i64
         }
         _ => -EBADF,
@@ -946,7 +899,6 @@ unsafe fn sys_write(slot: usize, fd: u64, buf: u64, len: u64) -> i64 {
 // ---------------------------------------------------------------------------
 
 
-#[allow(dead_code)]
 fn sys_dup2(slot: usize, oldfd: u64, newfd: u64) -> i64 {
     let old = oldfd as usize;
     let new = newfd as usize;
@@ -972,13 +924,17 @@ fn sys_open(slot: usize, path_ptr: u64, flags: u64) -> i64 {
         None => return -EINVAL,
     };
     let abs = resolve(slot, &path);
+    let (readable, writable) = match flags & 0x3 {
+        oflag::RDONLY => (true, false),
+        oflag::WRONLY => (false, true),
+        oflag::RDWR => (true, true),
+        _ => return -EINVAL,
+    };
 
     // Does it exist?
     let is_dir = rootfs::is_dir(&abs);
     let mut exists = rootfs::lookup(&abs).is_some();
     let creat = flags & oflag::CREAT != 0;
-    let writable = (flags & 0x3) != oflag::RDONLY; // WRONLY or RDWR
-
     if !exists && !creat {
         return -ENOENT;
     }
@@ -1011,15 +967,20 @@ fn sys_open(slot: usize, path_ptr: u64, flags: u64) -> i64 {
     pathbuf[..n].copy_from_slice(&bytes[..n]);
     fd.path = pathbuf;
     fd.path_len = n as u8;
-    fd.kind = if is_dir { FdKind::Dir(0) } else { FdKind::File(0) };
+    fd.kind = if is_dir { FdKind::Dir } else { FdKind::File };
+    fd.readable = readable && !is_dir;
+    fd.writable = writable && !is_dir;
     fd.offset = append_off;
     fds[slot][fdnum] = fd;
     fdnum as i64
 }
 
 fn sys_close(slot: usize, fd: u64) -> i64 {
+    let idx = fd as usize;
+    if idx >= MAX_FDS {
+        return -EBADF;
+    }
     let mut fds = FDTABLE.lock();
-    let idx = (fd as usize).min(MAX_FDS - 1);
     if fds[slot][idx].kind == FdKind::Closed {
         return -EBADF;
     }
@@ -1028,13 +989,14 @@ fn sys_close(slot: usize, fd: u64) -> i64 {
 }
 
 /// Fixed 64-byte dirent: [u32 seq][u8 is_dir][u8 pad][name ≤ 58, NUL-padded].
-#[cfg(target_arch = "x86_64")]
 unsafe fn sys_getdents(slot: usize, fd: u64, buf: u64, count: u64) -> i64 {
-    let fds = FDTABLE.lock();
-    let entry = fds[slot][(fd as usize).min(MAX_FDS - 1)];
-    drop(fds);
+    let fd = fd as usize;
+    if fd >= MAX_FDS {
+        return -EBADF;
+    }
+    let entry = FDTABLE.lock()[slot][fd];
     match entry.kind {
-        FdKind::Dir(_) => {
+        FdKind::Dir => {
             let path = entry.path_str().to_string();
             let mut listing: Vec<(String, bool, u64)> = Vec::new();
             rootfs::readdir(&path, &mut listing);
@@ -1048,7 +1010,7 @@ unsafe fn sys_getdents(slot: usize, fd: u64, buf: u64, count: u64) -> i64 {
                 }
                 let rec = unsafe { out.add(written) };
                 unsafe {
-                    core::ptr::write_volatile(rec as *mut u32, i as u32);
+                    core::ptr::copy_nonoverlapping((i as u32).to_le_bytes().as_ptr(), rec, 4);
                     core::ptr::write_volatile(rec.add(4), *is_dir as u8);
                     core::ptr::write_volatile(rec.add(5), 0u8);
                 }
@@ -1063,7 +1025,7 @@ unsafe fn sys_getdents(slot: usize, fd: u64, buf: u64, count: u64) -> i64 {
             // Advance the dir offset.
             let newoff = start + written / 64;
             let mut fds = FDTABLE.lock();
-            fds[slot][(fd as usize).min(MAX_FDS - 1)].offset = newoff as u64;
+            fds[slot][fd].offset = newoff as u64;
             (written / 64) as i64
         }
         _other => {
@@ -1075,7 +1037,6 @@ unsafe fn sys_getdents(slot: usize, fd: u64, buf: u64, count: u64) -> i64 {
 
 /// stat(2) record layout (32 bytes, matches ulib::STAT_SIZE):
 /// [u32 is_dir][u32 pad][u64 size][u64 mode][u64 pad]
-#[cfg(target_arch = "x86_64")]
 unsafe fn sys_stat(slot: usize, path: u64, out: u64) -> i64 {
     let p = unsafe { user_cstr(path) };
     match p {
@@ -1104,34 +1065,45 @@ unsafe fn sys_stat(slot: usize, path: u64, out: u64) -> i64 {
 // ---------------------------------------------------------------------------
 
 fn sys_wait4(slot: usize, _options: u64) -> i64 {
-    // Busy-poll until a child exits (children run via the scheduler).
     loop {
-        {
-            let table = crate::proc::procs_lock();
-            let _parent_ep = match table[slot].as_ref() {
-                Some(p) => p.endpoint,
-                None => return -EINVAL,
-            };
+        let was_enabled = arch::disable_irqs();
+        let child = {
+            let mut table = crate::proc::procs_lock();
+            let mut has_child = false;
+            let mut exited = None;
             for idx in 2..common::consts::NR_PROCS {
                 if let Some(ref p) = table[idx] {
-                    if p.state == State::Dead && p.parent_idx == slot as u16 {
-                        let status = p.ticks_used as i32;
-                        let pid = idx as i64;
-                        drop(table);
-                        pmap::drop_user_pt(idx as usize);
-                        let mut table = crate::proc::procs_lock();
-                        if let Some(p) = table[idx].take() {
-                            free_kstack(p.kstack);
+                    if p.parent_idx == slot as u16 {
+                        has_child = true;
+                        if p.state == State::Dead {
+                            exited = Some((idx, p.ticks_used));
+                            break;
                         }
-                        drop(table);
-                        FDTABLE.lock()[idx] = [Fd::closed(); MAX_FDS];
-                        CWD.lock()[idx] = None;
-                        return (pid << 8) | (status as i64 & 0xFF);
                     }
                 }
             }
+            if !has_child {
+                drop(table);
+                arch::restore_irqs(was_enabled);
+                return -ECHILD;
+            }
+            if exited.is_none() {
+                table[slot].as_mut().unwrap().state = State::WaitChild;
+            }
+            exited
+        };
+        if let Some((idx, status)) = child {
+            arch::restore_irqs(was_enabled);
+            pmap::drop_user_pt(idx);
+            if let Some(process) = crate::proc::procs_lock()[idx].take() {
+                free_kstack(process.kstack);
+            }
+            FDTABLE.lock()[idx] = [Fd::closed(); MAX_FDS];
+            CWD.lock()[idx] = None;
+            return ((idx as i64) << 8) | (status as i64 & 0xFF);
         }
         schedule::schedule();
+        arch::restore_irqs(was_enabled);
     }
 }
 
@@ -1146,7 +1118,11 @@ fn sys_brk(slot: usize, addr: u64) -> i64 {
     if addr == 0 {
         return cur as i64;
     }
-    if addr < cur || addr > cur + 0x4000_0000 {
+    // Refuse shrink, absurd growth and anything leaving the per-process
+    // user VA range: a brk page past the range would collide with the
+    // kernel identity mappings cloned into every user root.
+    let user_top = crate::mm::pmap::user_va_range().1;
+    if addr < cur || addr > cur + 0x4000_0000 || addr > user_top {
         return cur as i64; // refuse shrink / absurd growth
     }
     let pt = pmap::pt_of(slot);
@@ -1253,7 +1229,10 @@ pub fn exec_image(slot: usize, path: &str, argv: &[Vec<u8>]) -> Result<(), i64> 
         let va_start = seg.aligned_start() as usize;
         let va_end = seg.aligned_end() as usize;
 
-        #[cfg(target_arch = "x86_64")]
+        // Allocate, fill and map every page of the segment. The logic is
+        // architecture-neutral; `map_single_page` translates the generic
+        // PteFlags into the hardware encoding (RISC-V PPN/flag layout vs
+        // x86 descriptors).
         {
             let prot = seg.get_prot();
             let mut flags = PteFlags::from_prot(prot);
@@ -1287,13 +1266,6 @@ pub fn exec_image(slot: usize, path: &str, argv: &[Vec<u8>]) -> Result<(), i64> 
                 page += 4096;
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            // Non-x86: record segment info but don't copy data yet.
-            // Proper per-process page tables with user segment mapping
-            // are TODO for non-x86 architectures.
-            let _ = (va_start, va_end, seg.p_filesz, seg.p_offset);
-        }
     }
 
     // Map the user stack (256 KiB) just below the stack top.
@@ -1302,7 +1274,6 @@ pub fn exec_image(slot: usize, path: &str, argv: &[Vec<u8>]) -> Result<(), i64> 
     let stack_bot = stack_top - STACK_SIZE;
     let mut sp = stack_top as u64;
 
-    #[cfg(target_arch = "x86_64")]
     {
         let mut page = stack_bot;
         while page < stack_top {
@@ -1317,19 +1288,6 @@ pub fn exec_image(slot: usize, path: &str, argv: &[Vec<u8>]) -> Result<(), i64> 
                 if pmap::map_single_page(pt as usize, page, frame, flags).is_err() {
                     return Err(-ENOMEM);
                 }
-            }
-            page += 4096;
-        }
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // Non-x86: stack pages are already accessible via the shared
-        // kernel page table (identity map). Just ensure they're zeroed.
-        let mut page = stack_bot;
-        while page < stack_top {
-            unsafe {
-                core::ptr::write_bytes(page as *mut u8, 0, 4096);
             }
             page += 4096;
         }
@@ -1425,7 +1383,6 @@ pub fn exec_image(slot: usize, path: &str, argv: &[Vec<u8>]) -> Result<(), i64> 
 // ---------------------------------------------------------------------------
 
 /// Fixed 32-byte entry: pid u32, state u32, name[16], ticks u64.
-#[cfg(target_arch = "x86_64")]
 unsafe fn sys_psinfo(buf: u64, max: u64) -> i64 {
     let table = crate::proc::procs_lock();
     let out = buf as *mut u8;
@@ -1441,7 +1398,7 @@ unsafe fn sys_psinfo(buf: u64, max: u64) -> i64 {
             let state = match p.state {
                 State::Running => 1u32,
                 State::Ready => 2,
-                State::ReceiveBlocked => 3,
+                State::ReceiveBlocked | State::WaitChild | State::Sleeping(_) => 3,
                 State::SendBlocked => 4,
                 State::Stopped => 5,
                 State::Dead => 6,
@@ -1489,17 +1446,7 @@ pub fn spawn_init() -> Option<usize> {
     match exec_image(INIT_SLOT, "/sbin/uinit", &argv) {
         Ok(()) => {
             CONSOLE_OWNER.store(INIT_SLOT, Ordering::Relaxed);
-            // Give the console a default fd set.
-            {
-                let mut fds = FDTABLE.lock();
-                for fd in 0..3 {
-                    fds[INIT_SLOT][fd] = {
-                        let mut f = Fd::closed();
-                        f.kind = FdKind::Console;
-                        f
-                    };
-                }
-            }
+            init_console_fds(INIT_SLOT);
             common::info!("usys: init spawned in slot {}", INIT_SLOT);
             Some(INIT_SLOT)
         }
@@ -1515,213 +1462,7 @@ pub fn spawn_init() -> Option<usize> {
 /// Give a fresh process the standard fd 0/1/2 console entries.
 pub fn init_console_fds(slot: usize) {
     let mut fds = FDTABLE.lock();
-    for fd in 0..3 {
-        let mut f = Fd::closed();
-        f.kind = FdKind::Console;
-        fds[slot][fd] = f;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// User-syscall wrappers for non-x86 architectures (called from syscall_dispatch)
-// These take individual arguments instead of an x86 register frame.
-// ---------------------------------------------------------------------------
-
-/// Wrapper for exit() syscall. Never returns.
-pub fn syscall_exit(status: i32) -> ! {
-    let slot = schedule::current_idx();
-    do_exit(slot, status);
-}
-
-/// Wrapper for fork() syscall on non-x86 architectures.
-/// Creates a child process without copying the parent's register frame
-/// (the child starts fresh at the user_syscall_resume trampoline).
-pub fn syscall_fork() -> i64 {
-    let parent_slot = schedule::current_idx();
-    let child_pt = pmap::fork_user_pt(parent_slot);
-    if child_pt == 0 {
-        return -ENOMEM;
-    }
-
-    let mut table = crate::proc::procs_lock();
-    let child_slot = match (2..common::consts::NR_PROCS).find(|i| table[*i].is_none()) {
-        Some(s) => s,
-        None => return -ENOMEM,
-    };
-
-    let (parent_endpoint, parent_priority, parent_ruid, parent_euid, parent_pgid,
-         parent_name, parent_name_len) = match table[parent_slot].as_ref() {
-        Some(p) => (
-            p.endpoint,
-            p.priority,
-            p.ruid,
-            p.euid,
-            p.pgid,
-            p.name,
-            p.name_len as usize,
-        ),
-        None => return -EINVAL,
-    };
-
-    let endpoint = common::Endpoint::new(
-        (common::consts::SYSTEM_ENDPOINT as usize + 1 + child_slot) as u32,
-    );
-
-    table[child_slot] = Some(Process::new_user(
-        child_slot,
-        endpoint,
-        parent_endpoint,
-        &parent_name[..parent_name_len],
-    ));
-    if table[child_slot].as_ref().unwrap().kstack == 0 {
-        table[child_slot] = None;
-        return -ENOMEM;
-    }
-    {
-        let child_ref = table[child_slot].as_mut().unwrap();
-        child_ref.parent_idx = parent_slot as u16;
-        child_ref.cr3 = child_pt;
-        child_ref.state = State::Ready;
-        child_ref.priority = parent_priority;
-        child_ref.ruid = parent_ruid;
-        child_ref.euid = parent_euid;
-        child_ref.pgid = parent_pgid;
-    }
-
-    // Synthesize the child's kernel stack frame (arch-specific).
-    let base = table[child_slot].as_ref().unwrap().kstack as u64;
-    let _top = (base + KSTACK_SIZE as u64) & !0xF;
-    let _resume_addr = arch::user_syscall_resume();
-    #[cfg(target_arch = "aarch64")]
-    {
-        // No parent frame to copy; child starts with zeroed registers.
-        let dst = (_top - 9 * 8) as *mut u64;
-        unsafe {
-            *dst.add(0) = 0;           // elr  → will be set by trampoline
-            *dst.add(1) = 0x400;       // spsr → EL0t
-            *dst.add(2) = 0;           // usp  → will be set by trampoline
-            *dst.add(3) = 0;           // x0   → fork returns 0
-            *dst.add(4) = 0;           // x1
-            *dst.add(5) = 0;           // x2
-            *dst.add(6) = 0;           // x3
-            *dst.add(7) = 0;           // x4
-            *dst.add(8) = 0;           // x5
-        }
-        let child_ref = table[child_slot].as_mut().unwrap();
-        arch::set_kernel_context(
-            &mut child_ref.context,
-            _resume_addr,
-            dst as u64,
-        );
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        let dst = (_top - 9 * 8) as *mut u64;
-        unsafe {
-            *dst.add(0) = 0;           // sepc
-            *dst.add(1) = 0;           // sstatus
-            *dst.add(2) = 0;           // usp
-            *dst.add(3) = 0;           // a0 → fork returns 0
-            *dst.add(4) = 0;           // a1
-            *dst.add(5) = 0;           // a2
-            *dst.add(6) = 0;           // a3
-            *dst.add(7) = 0;           // a4
-            *dst.add(8) = 0;           // a5
-        }
-        let child_ref = table[child_slot].as_mut().unwrap();
-        arch::set_kernel_context(
-            &mut child_ref.context,
-            _resume_addr,
-            dst as u64,
-        );
-    }
-    #[cfg(target_arch = "loongarch64")]
-    {
-        let dst = (_top - 9 * 8) as *mut u64;
-        unsafe {
-            *dst.add(0) = 0;           // era
-            *dst.add(1) = 0x1000;      // prmd → U-mode
-            *dst.add(2) = 0;           // usp
-            *dst.add(3) = 0;           // a0 → fork returns 0
-            *dst.add(4) = 0;           // a1
-            *dst.add(5) = 0;           // a2
-            *dst.add(6) = 0;           // a3
-            *dst.add(7) = 0;           // a4
-            *dst.add(8) = 0;           // a5
-        }
-        let child_ref = table[child_slot].as_mut().unwrap();
-        arch::set_kernel_context(
-            &mut child_ref.context,
-            _resume_addr,
-            dst as u64,
-        );
-    }
-    drop(table);
-
-    pmap::set_pt(child_slot, child_pt);
-
-    // Inherit the fd table and cwd.
-    {
-        let mut fds = FDTABLE.lock();
-        let row = fds[parent_slot];
-        for fd in 0..MAX_FDS {
-            fds[child_slot][fd] = row[fd];
-        }
-    }
-    {
-        let mut cwd = CWD.lock();
-        cwd[child_slot] = cwd[parent_slot].clone();
-    }
-    {
-        let mut brk = BRK.lock();
-        brk[child_slot] = brk[parent_slot];
-        let mut brk_base = BRK_BASE.lock();
-        brk_base[child_slot] = brk_base[parent_slot];
-    }
-
-    common::info!("usys: fork parent={} child={} pt={:#x}",
-                  parent_slot, child_slot, child_pt);
-    child_slot as i64
-}
-
-/// Wrapper for read() syscall.
-pub fn syscall_read(fd: u64, buf: u64, len: u64) -> i64 {
-    let slot = schedule::current_idx();
-    unsafe { sys_read(slot, fd, buf, len) }
-}
-
-/// Wrapper for write() syscall.
-pub fn syscall_write(fd: u64, buf: u64, len: u64) -> i64 {
-    let slot = schedule::current_idx();
-    unsafe { sys_write(slot, fd, buf, len) }
-}
-
-/// Wrapper for open() syscall.
-pub fn syscall_open(path_ptr: u64, flags: u64) -> i64 {
-    let slot = schedule::current_idx();
-    sys_open(slot, path_ptr, flags)
-}
-
-/// Wrapper for close() syscall.
-pub fn syscall_close(fd: u64) -> i64 {
-    let slot = schedule::current_idx();
-    sys_close(slot, fd)
-}
-
-/// Wrapper for execve() syscall.
-pub fn syscall_execve(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> i64 {
-    let slot = schedule::current_idx();
-    sys_execve(slot, path_ptr, argv_ptr, envp_ptr)
-}
-
-/// Wrapper for wait4() syscall.
-pub fn syscall_wait4(pid_ptr: u64) -> i64 {
-    let slot = schedule::current_idx();
-    sys_wait4(slot, pid_ptr)
-}
-
-/// Wrapper for brk() syscall.
-pub fn syscall_brk(addr: u64) -> i64 {
-    let slot = schedule::current_idx();
-    sys_brk(slot, addr)
+    fds[slot][0] = Fd::console(FdKind::ConsoleInput);
+    fds[slot][1] = Fd::console(FdKind::ConsoleOutput);
+    fds[slot][2] = Fd::console(FdKind::ConsoleOutput);
 }

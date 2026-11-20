@@ -36,6 +36,11 @@ pub struct LoongArchContext {
     pub era: u64,
     pub prmd: u64,
     pub esp: u64,
+    /// Link-register alias. LoongArch has a single $ra; this mirrors it so
+    /// generic code that reads `ctx.lr` (as on AArch64) sees the return
+    /// address. Appended last so `switch_context`'s fixed offsets for the
+    /// leading fields stay valid.
+    pub lr: u64,
 }
 
 impl LoongArchContext {
@@ -45,7 +50,7 @@ impl LoongArchContext {
             t0: 0, t1: 0, t2: 0, t3: 0, t4: 0, t5: 0, t6: 0, t7: 0, t8: 0,
             s0: 0, s1: 0, s2: 0, s3: 0, s4: 0, s5: 0, s6: 0, s7: 0, s8: 0,
             a0: 0, a1: 0, a2: 0, a3: 0, a4: 0, a5: 0, a6: 0, a7: 0,
-            era: 0, prmd: 0, esp: 0,
+            era: 0, prmd: 0, esp: 0, lr: 0,
         }
     }
 }

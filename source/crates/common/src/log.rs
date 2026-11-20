@@ -13,9 +13,6 @@ pub trait Sink: Sync + Send {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Level { Error = 0, Warn = 1, Info = 2, Debug = 3, Trace = 4 }
 
-/// Compile-time maximum level. Anything above is compiled out.
-pub const MAX_LEVEL: Level = Level::Info;
-
 impl Level {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -28,7 +25,18 @@ impl Level {
     }
 }
 
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
+
+static MAX_LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
+
+pub fn set_max_level(level: Level) {
+    MAX_LEVEL.store(level as u8, Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+pub fn enabled(level: Level) -> bool {
+    level as u8 <= MAX_LEVEL.load(Ordering::Relaxed)
+}
 
 /// Pointer to the data half of the trait object.
 static SINK_DATA: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
@@ -100,7 +108,7 @@ impl core::fmt::Write for LogBuf {
 macro_rules! __minix_log {
     ($lvl:expr, $($arg:tt)+) => {{
         let lvl: $crate::log::Level = $lvl;
-        if lvl as u32 <= $crate::log::MAX_LEVEL as u32 {
+        if $crate::log::enabled(lvl) {
             let mut __buf = $crate::log::LogBuf::new();
             let _ = core::fmt::write(&mut __buf, core::format_args!($($arg)+));
             $crate::log::with_sink(|s| {

@@ -6,10 +6,8 @@ license.workspace = true
 
 [dependencies]
 common = { workspace = true }
-spin = { workspace = true }
-bitflags = { workspace = true }
-cfg-if = { workspace = true }
+[target.'cfg(target_arch = "x86_64")'.dependencies]
 log = { workspace = true }
-page_table_multiarch = { workspace = true }
 page_table_entry = { workspace = true }
 memory_addr = { workspace = true }
+page_table_multiarch = { workspace = true }

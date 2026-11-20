@@ -22,8 +22,6 @@
 // the kernel heap initialized in `mm::heap`.
 extern crate alloc;
 
-use alloc::boxed::Box;
-
 pub mod boot;
 pub mod crashdump;
 pub mod exec;
@@ -59,6 +57,11 @@ pub mod kconsole;   // PS/2 scancodes + VGA text mode
 #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 #[path = "kconsole_portable.rs"]
 pub mod kconsole;
+mod keyboard;
+
+// virtio-input (keyboard) polling driver for the non-x86 consoles.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+pub mod virtinput;
 
 pub mod usys;       // ring-3 syscall ABI (all architectures)
 
@@ -119,8 +122,14 @@ pub unsafe extern "C" fn kmain(boot_info: &'static BootInfo) -> ! {
     //    arch::init(). After this, every log line also lands on screen.
     crate::fbcon::init(boot_info);
 
+    let cmdline = read_cmdline(boot_info);
+    if cmdline.split_whitespace().any(|option| option == "loglevel=7") {
+        common::log::set_max_level(common::Level::Debug);
+        crate::log::set_console_level(common::Level::Debug);
+    }
     crate::log::install();
     common::info!("Minix3-Rust 0.1.0 kernel booting on {}", arch::name());
+    common::debug!("kernel: boot command line: {cmdline}");
 
     // 1. Physical / virtual memory and the kernel heap. This must run
     //    before architecture paging, because AArch64/RISC-V build their
@@ -142,7 +151,7 @@ pub unsafe extern "C" fn kmain(boot_info: &'static BootInfo) -> ! {
     //     can display output on the QEMU display.
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     {
-        match gpu::register_driver(Box::new(gpu::VirtioGpu::new())) {
+        match gpu::register_driver(alloc::boxed::Box::new(gpu::VirtioGpu::new())) {
             Ok(()) => common::info!("gpu: virtio-gpu registered"),
             Err(e) => common::warn!("gpu: virtio-gpu init failed: {:?}", e),
         }
@@ -172,7 +181,6 @@ pub unsafe extern "C" fn kmain(boot_info: &'static BootInfo) -> ! {
         // Minimal kernel command line handling: the boot menu entries may
         // carry `nosmp` (disable SMP entirely) or `smp` (attempt AP
         // bring-up). Default: LAPIC + CPU enumeration online, no AP start.
-        let cmdline = read_cmdline(boot_info);
         let no_smp = cmdline.split_whitespace().any(|w| w == "nosmp");
         let want_aps = cmdline.split_whitespace().any(|w| w == "smp");
 
@@ -238,6 +246,11 @@ pub unsafe extern "C" fn kmain(boot_info: &'static BootInfo) -> ! {
         Some(slot) => common::info!("boot: ring-3 init online in slot {}", slot),
         None => common::warn!("boot: could not spawn ring-3 init; staying on kconsole"),
     }
+    // From here on the visible consoles only mirror WARN and ERROR; the
+    // serial line keeps the configured log level. Kernel chatter (fork/exec/exit
+    // bookkeeping) would otherwise interleave with the interactive
+    // shell's output and make it unreadable.
+    crate::log::set_console_level(common::Level::Warn);
 
     proc::schedule::run()
 }

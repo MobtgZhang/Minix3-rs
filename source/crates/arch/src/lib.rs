@@ -1,7 +1,5 @@
 #![allow(missing_docs)]
 
-#![allow(asm_sub_register)]
-
 //! Architecture abstraction layer for Minix3-Rust.
 //!
 //! This crate is the **single source of truth** for all architecture
@@ -64,15 +62,16 @@ pub mod loongarch64;
 //
 // On x86 we use the legacy I/O ports 0xCF8/0xCFC. On other architectures we
 // use ECAM (Enhanced Configuration Access Mechanism) via MMIO. On QEMU's
-// `virt` machine the ECAM base is 0x3000_0000 for AArch64/RISC-V/LoongArch.
+// `virt` machine the ECAM base differs per architecture: AArch64 0x3f000000
+// (with `highmem-ecam=off`), RISC-V 0x30000000, LoongArch 0x20000000.
 
 /// Read a 32-bit value from a PCI configuration register.
-pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
+pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u16) -> u32 {
     current::pci_cfg_read(bus, dev, func, reg)
 }
 
 /// Write a 32-bit value to a PCI configuration register.
-pub fn pci_cfg_write(bus: u8, dev: u8, func: u8, reg: u8, val: u32) {
+pub fn pci_cfg_write(bus: u8, dev: u8, func: u8, reg: u16, val: u32) {
     current::pci_cfg_write(bus, dev, func, reg, val);
 }
 
@@ -143,6 +142,14 @@ pub fn delay_us(us: u64) {
 /// `prev` and `next` must point to valid, aligned `Context` storage. On
 /// return, `prev` contains the state of the outgoing thread and the CPU
 /// is now running `next`.
+//
+// #[inline(always)]: this wrapper must vanish at call sites. The riscv64
+// backend is a naked `jr` into `switch_context` that preserves the LIVE
+// `ra`/`sp` as the task's resume point, so the only `jalr` allowed in the
+// chain is the caller's own call — an extra wrapper frame would poison the
+// saved `Context.ra` with a `ret` into the wrapper's own epilogue (resume
+// loop). See riscv64::mod context_switch.
+#[inline(always)]
 pub unsafe fn context_switch(prev: *mut context::Context, next: *const context::Context) {
     current::context_switch(prev, next)
 }

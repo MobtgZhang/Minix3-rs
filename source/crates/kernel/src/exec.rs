@@ -249,8 +249,12 @@ pub fn calculate_layout(ehdr: &ElfHeaderInfo, data: &[u8]) -> ExecLayout {
     }
 
     // Stack goes at top of user address space
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
     let stack_top = 0x7FFF_FFFF_FFFF_F000u64;
+    // LoongArch64: user VAs live in VSEG15 (0xFFFF_8000_0000_0000 + 4 GiB),
+    // walked through PGDH/PTW — DMW0 only covers the kernel's VSEG0.
+    #[cfg(target_arch = "loongarch64")]
+    let stack_top = USER_STACK_TOP;
 
     #[cfg(target_arch = "x86")]
     let stack_top = 0xC0000000u64;
@@ -259,7 +263,11 @@ pub fn calculate_layout(ehdr: &ElfHeaderInfo, data: &[u8]) -> ExecLayout {
     let initial_brk = if load_end > 0 {
         load_end + 4096
     } else {
-        0x40000000
+        // Segment-less ELF: fall back to the per-arch user image base.
+        #[cfg(target_arch = "riscv64")]
+        { 0x2400_0000 }
+        #[cfg(not(target_arch = "riscv64"))]
+        { 0x40000000 }
     };
 
     ExecLayout {
@@ -361,13 +369,13 @@ pub fn do_exec(
 pub const USER_STACK_TOP: u64 = 0x87F_FFFF_F000;
 
 #[cfg(target_arch = "aarch64")]
-pub const USER_STACK_TOP: u64 = 0x7FFF_F000; // 1 page below end of 1GiB RAM window (0x80000000)
+pub const USER_STACK_TOP: u64 = 0x3EFF_F000; // 1 page below the PCIe ECAM window (0x3F000000..0x40000000): user VAs must stay outside every kernel identity map
 
 #[cfg(target_arch = "riscv64")]
-pub const USER_STACK_TOP: u64 = 0x7FFF_F000;
+pub const USER_STACK_TOP: u64 = 0x2FFF_F000; // 1 page below the PCIe ECAM (0x3000_0000): user VAs must stay inside the [0x2400_0000, 0x3000_0000) hole — the firmware-assigned PCI BARs (virtio-vga VRAM at 0x4000_0000) live inside every other window below RAM
 
 #[cfg(target_arch = "loongarch64")]
-pub const USER_STACK_TOP: u64 = 0x7FFF_F000;
+pub const USER_STACK_TOP: u64 = 0xFFFF_8000_FFFF_F000; // VSEG15 user region (0xFFFF_8000_0000_0000 + 4 GiB) minus one guard page: user VAs must stay outside DMW0 (VSEG0, PLV0-only) so kernel access to user memory goes through the page tables
 
 /// Initial program break: page-aligned end of the loaded segments plus a
 /// 64 KiB scratch region.

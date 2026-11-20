@@ -37,7 +37,6 @@ pub(crate) fn procs_lock() -> spin::MutexGuard<'static, [Option<Process>; NR_PRO
 /// Try to acquire the global process table lock without blocking. Returns
 /// `None` when the lock is already held (e.g. from IRQ context nesting on a
 /// lock holder); callers should fall back to the pending flag.
-#[allow(dead_code)]
 pub(crate) fn procs_try_lock() -> Option<spin::MutexGuard<'static, [Option<Process>; NR_PROCS]>> {
     PROCS.try_lock()
 }

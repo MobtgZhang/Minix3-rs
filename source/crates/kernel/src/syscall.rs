@@ -19,11 +19,12 @@
 
 use common::consts::MSG_SIZE;
 use common::error::Error;
+use common::sysv_ipc::{
+    IPC_CREAT, IPC_RMID, IPC_SET, IPC_STAT, SHMMAX, SHMMIN, SHMMNI, SHM_RDONLY, SHM_RND,
+};
 use common::{Endpoint, RawMessage};
 
 use crate::ipc;
-use crate::proc::schedule;
-use crate::usys;
 
 /// Syscall numbers (must match `libsys::syscall::kc`).
 pub mod nr {
@@ -208,26 +209,11 @@ pub type SysResult = Result<i32, Error>;
 /// Dispatch a system call from user space.
 #[no_mangle]
 pub extern "C" fn syscall_dispatch(call_nr: u32, args: *const u64) -> i32 {
+    syscall_dispatch_inner(call_nr, args)
+}
+
+fn syscall_dispatch_inner(call_nr: u32, args: *const u64) -> i32 {
     let args = unsafe { core::slice::from_raw_parts(args, MAX_ARGS) };
-    let a = |i: usize| -> u64 { if i < MAX_ARGS { args[i] } else { 0 } };
-
-    // --- User-space syscalls (ulib ABI: EXIT=1, FORK=2, READ=3, ...) ---
-    // These overlap with kernel syscall numbers but take priority since
-    // user programs invoke them via svc/ecall/syscall instructions.
-    match call_nr as usize {
-        1 => { usys::syscall_exit(a(0) as i32); }   // EXIT (never returns)
-        2 => return usys::syscall_fork() as i32,    // FORK
-        3 => return usys::syscall_read(a(0), a(1), a(2)) as i32,  // READ
-        4 => return usys::syscall_write(a(0), a(1), a(2)) as i32, // WRITE
-        5 => return usys::syscall_open(a(0), a(1)) as i32,   // OPEN
-        6 => return usys::syscall_close(a(0)) as i32,        // CLOSE
-        7 => return usys::syscall_execve(a(0), a(1), a(2)) as i32, // EXECVE
-        8 => return schedule::current_idx() as i32,     // GETPID
-        9 => return usys::syscall_wait4(a(2)) as i32,   // WAIT4
-        10 => return usys::syscall_brk(a(0)) as i32,    // BRK
-        _ => {}
-    }
-
     let res: SysResult = match call_nr as usize {
         nr::SYS_NOOP => Ok(0),
         nr::SYS_EXIT => sys_exit(args),
@@ -812,7 +798,15 @@ fn sys_runctl(args: &[u64]) -> SysResult {
         2 => {
             // RUNCTL_GET - 获取进程状态
             if let Some(Some(ref p)) = proc {
-                return Ok(p.state as i32);
+                use crate::proc::pcb::State;
+                return Ok(match p.state {
+                    State::Running => 0,
+                    State::Ready => 1,
+                    State::ReceiveBlocked | State::WaitChild | State::Sleeping(_) => 2,
+                    State::SendBlocked => 3,
+                    State::Stopped => 4,
+                    State::Dead => 5,
+                });
             }
             Err(Error::NoEnt)
         }
@@ -2860,21 +2854,6 @@ const AF_INET: i32 = 2;
 /// IPC private key for unnamed segments
 const IPC_PRIVATE: i32 = 0;
 
-/// Shared memory flags
-const SHM_RDONLY: usize = 0o1000;
-const SHM_RND: usize = 0o2000;
-
-/// IPC command values
-const IPC_RMID: i32 = 0;
-const IPC_SET: i32 = 1;
-const IPC_STAT: i32 = 2;
-const IPC_CREAT: usize = 0o1000;
-
-/// Maximum shared memory segments
-const SHMMNI: usize = 128;
-const SHMMAX: usize = 16 * 1024 * 1024; // 16MB max segment
-const SHMMIN: usize = 1;
-
 /// Maximum pages per shared memory segment (16MB / 4KB = 4096)
 const SHM_MAX_PAGES: usize = 4096;
 
@@ -3073,7 +3052,7 @@ fn sys_shmget(args: &[u64]) -> SysResult {
     }
 
     // Create new segment if IPC_CREAT is set
-    if shmflg & IPC_CREAT != 0 {
+    if shmflg & IPC_CREAT as usize != 0 {
         let mut table = SHM_TABLE.lock();
         if let Some((id, _addr)) = table.alloc(key, size, 0) {
             return Ok(id as i32);
@@ -3107,7 +3086,7 @@ fn sys_shmat(args: &[u64]) -> SysResult {
     };
 
     // Calculate attach address
-    let addr = if shmflg & SHM_RND != 0 && shmaddr != 0 {
+    let addr = if shmflg & SHM_RND as usize != 0 && shmaddr != 0 {
         // Round address to SHMLBA boundary
         (shmaddr / 4096) * 4096
     } else if shmaddr != 0 {
@@ -3164,7 +3143,7 @@ fn sys_shmat(args: &[u64]) -> SysResult {
     // Now map the shared memory pages into the process's page table
     let slot = crate::proc::schedule::current_idx();
     let pt_root = crate::mm::pmap::pt_of(slot);
-    let readonly = (shmflg & SHM_RDONLY) != 0;
+    let readonly = (shmflg & SHM_RDONLY as usize) != 0;
     
     // Create page table flags
     let mut prot = mmap_prot::PROT_READ;
@@ -3284,7 +3263,7 @@ fn sys_shmdt(args: &[u64]) -> SysResult {
 /// args: (shmid, cmd, buf)
 fn sys_shmctl(args: &[u64]) -> SysResult {
     let shmid = args[0] as i32;
-    let cmd = args[1] as i32;
+    let cmd = args[1] as u32;
     let _buf = args[2] as usize;
 
     common::info!("sys_shmctl: shmid={} cmd={}", shmid, cmd);

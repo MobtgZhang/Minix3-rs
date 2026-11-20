@@ -29,12 +29,43 @@ pub fn init() {
         serial::init();
         timer::init();
         syscall::init();
+        // Install the EL1 exception vector table. Without it every SVC,
+        // IRQ and abort fell through to the (U)EFI firmware handler,
+        // which just spun: the timer never ticked and the scheduler
+        // starved in its `wfi` idle loop.
+        asm::write_vbar(usermode::vector_table());
+        asm::isb();
+        // CPACR_EL1.FPEN = 0b11: explicitly enable the FP unit for EL0 and
+        // EL1. The firmware (UEFI) happens to leave it enabled, but we must
+        // not rely on that: the GPU console's fontlib scaling path executes
+        // FP instructions in kernel mode, and FPEN=Off turns every one of
+        // them into a trap (the riscv64 boot did exactly that until its
+        // sstatus.FS was enabled explicitly).
+        core::arch::asm!(
+            "mrs {v}, cpacr_el1",
+            "orr {v}, {v}, #0x300000", // FPEN bits [23:22] = 0b11
+            "msr cpacr_el1, {v}",
+            v = out(reg) _,
+            options(nostack, preserves_flags)
+        );
+        core::arch::asm!("isb", options(nostack, preserves_flags));
     }
     common::info!("arch: aarch64 online");
 }
 
+/// Unrecoverable stop. This must never return and must never depend on
+/// firmware cooperation: QEMU's `-no-shutdown` makes PSCI SYSTEM_OFF a
+/// no-op that *returns* (the firmware logs the request and hands control
+/// straight back), which used to turn every panic into an endless
+/// fault-and-continue loop that walked the stack down through the kernel
+/// image. Mask everything and spin in low power forever instead.
 pub fn halt() -> ! {
-    psci::system_off()
+    unsafe {
+        asm::disable_irqs();
+        loop {
+            core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+        }
+    }
 }
 
 /// Wait for the next interrupt and return so the scheduler can re-check
@@ -55,11 +86,41 @@ pub fn delay_us(us: u64) {
     while read_timestamp() < target { core::hint::spin_loop(); }
 }
 
-pub unsafe fn context_switch(
-    prev: *mut crate::context::Context,
-    next: *const crate::context::Context,
-) {
-    asm::switch_context(prev, next)
+// Naked tail jump into `asm::switch_context`, in assembly so it can never
+// gain a prologue or be compiled as a non-tail `bl`.
+//
+// `switch_context` has no prologue and stores the LIVE x30 and sp into
+// `*prev` as the task's resume point (the resumed task `ret`s to the saved
+// x30 with the saved sp). The chain
+// `schedule_inner -> context_switch -> switch_context` must therefore
+// preserve the caller's x30 exactly like the riscv64 tail jump preserves
+// `ra`: a plain Rust wrapper `bl`s `switch_context`, which clobbers x30
+// with the wrapper's own resume address — and every context saved from
+// then on resumed into whatever the linker placed right after the
+// 8-byte wrapper (`arch::aarch64::init` in the current layout), looping
+// arch::init forever and leaking a PGD per pass until the frame
+// allocator ran dry. `b` writes nothing.
+core::arch::global_asm!(
+    ".text
+    .globl minix_aarch64_ctxsw
+minix_aarch64_ctxsw:
+    b   {inner}
+    ",
+    inner = sym asm::switch_context,
+);
+
+extern "C" {
+    #[link_name = "minix_aarch64_ctxsw"]
+    // Tail jump into `switch_context` preserving x0/x1 (the argument
+    // registers) and x30 (the outer caller's resume address, which
+    // `switch_context` stores into `*prev` as the resume point). Declared
+    // `extern "C"` so the compiler must emit a real call (setting x30 to
+    // the caller's resume address) and can never inline a frame or a
+    // non-tail `bl` into the chain. Call within `unsafe`.
+    pub fn context_switch(
+        prev: *mut crate::context::Context,
+        next: *const crate::context::Context,
+    );
 }
 
 pub fn kernel_phys_base() -> usize { 0x40000000 }
@@ -98,16 +159,11 @@ pub fn context_stack(ctx: &crate::context::Context) -> u64 {
     ctx.sp
 }
 
-/// Resume address for a forked child: enters `svc_trampoline`, which builds
-/// the user entry frame on the kernel stack and `eret`s to EL0.
 pub fn user_syscall_resume() -> u64 {
-    usermode::svc_trampoline as *const () as u64
+    syscall::trap_resume as *const () as u64
 }
 
-/// Seed a user context. Builds a 5-qword user entry frame on the process
-/// kernel stack: `[elr, spsr, usp, argc, argv]`. `context_switch` restores
-/// `sp` from this frame and `ret`s into `svc_trampoline`, which loads
-/// ELR_EL1/SPSR_EL1/SP_EL0 and `eret`s to EL0 at `entry`.
+/// Seed the register frame for the first return to EL0.
 pub unsafe fn seed_user_context(
     ctx: &mut crate::context::Context,
     kstack: *mut u8,
@@ -117,23 +173,9 @@ pub unsafe fn seed_user_context(
     argc: u64,
     argv_base: u64,
 ) {
-    // Stack grows down: place the 5-qword user entry frame at the top.
-    let top = (kstack as u64 + kstack_size as u64) & !0xF_u64;
-    let frame = (top - 5 * 8) as *mut u64;
-    unsafe {
-        *frame.add(0) = entry;      // elr  → ELR_EL1 (user PC)
-        *frame.add(1) = 0x400;      // spsr → SPSR_EL1 (EL0t)
-        *frame.add(2) = user_sp;    // usp  → SP_EL0  (user stack)
-        *frame.add(3) = argc;       // x0   → argc
-        *frame.add(4) = argv_base;  // x1   → argv
-    }
-    ctx.pc = usermode::svc_trampoline as *const () as u64;
-    ctx.lr = usermode::svc_trampoline as *const () as u64;
-    ctx.sp = frame as u64;
-    ctx.elr = entry;
-    ctx.spsr = 0x400;
-    ctx.gpr[0] = argc;
-    ctx.gpr[1] = argv_base;
+    let top = (kstack as usize + kstack_size) & !0xf;
+    let frame = unsafe { syscall::TrapFrame::user(entry, user_sp, argc, argv_base).push(top) };
+    set_kernel_context(ctx, user_syscall_resume(), frame);
 }
 
 /// Map one fixmap page into the kernel TTBR1 tree.
@@ -150,11 +192,13 @@ pub fn fixmap_clear(virt: usize) {
     unsafe { paging::unmap_region(virt, 4096) }
 }
 
-/// Get current TTBR1_EL1 (page table root).
+/// Get the current process page-table root. Like x86_64's CR3, this is the
+/// root the *user half* is mapped through — TTBR0_EL1 on AArch64. TTBR1
+/// stays on the shared kernel root and only serves upper-half accesses.
 pub fn get_cr3() -> u64 {
     let v: u64;
     unsafe {
-        core::arch::asm!("mrs {v}, ttbr1_el1", v = out(reg) v,
+        core::arch::asm!("mrs {v}, ttbr0_el1", v = out(reg) v,
                          options(nomem, nostack, preserves_flags));
     }
     v & 0xFFFF_FFFF_F000
@@ -169,10 +213,12 @@ pub fn flush_tlb() {
 }
 
 /// PCIe ECAM base on QEMU's `virt` machine (AArch64).
-const PCI_ECAM_BASE: usize = 0x3000_0000;
+/// With `highmem-ecam=off` the ECAM sits at 0x3f000000 (16 MiB, one MiB
+/// per bus), just below the RAM window at 0x40000000.
+const PCI_ECAM_BASE: usize = 0x3f00_0000;
 
 /// Read a 32-bit PCI configuration register via ECAM MMIO.
-pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
+pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u16) -> u32 {
     let addr = PCI_ECAM_BASE
         + ((bus as usize) << 20)
         + ((dev as usize) << 15)
@@ -182,7 +228,7 @@ pub fn pci_cfg_read(bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
 }
 
 /// Write a 32-bit value to a PCI configuration register via ECAM MMIO.
-pub fn pci_cfg_write(bus: u8, dev: u8, func: u8, reg: u8, val: u32) {
+pub fn pci_cfg_write(bus: u8, dev: u8, func: u8, reg: u16, val: u32) {
     let addr = PCI_ECAM_BASE
         + ((bus as usize) << 20)
         + ((dev as usize) << 15)

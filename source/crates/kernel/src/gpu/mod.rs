@@ -9,9 +9,8 @@
 //! linear FB), so a kernel-side driver is required to draw anything on
 //! screen.
 
-#![allow(static_mut_refs)]
-
 use alloc::boxed::Box;
+use spin::Mutex;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -66,6 +65,14 @@ pub trait GpuDriver: Send {
 
     /// True once `init()` has succeeded and the display is usable.
     fn available(&self) -> bool;
+
+    fn columns(&self) -> Option<usize>;
+
+    /// True when the console cursor sits at column 0 (current line is
+    /// untouched). Drivers without a text cursor report `true`.
+    fn at_line_start(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -73,78 +80,106 @@ pub trait GpuDriver: Send {
 // ---------------------------------------------------------------------------
 
 /// The currently active GPU driver (None until successfully initialised).
-static mut CURRENT_GPU: Option<Box<dyn GpuDriver + Send>> = None;
+static CURRENT_GPU: Mutex<Option<Box<dyn GpuDriver>>> = Mutex::new(None);
+
+fn with_gpu<R>(access: impl FnOnce(&mut Option<Box<dyn GpuDriver>>) -> R) -> R {
+    let was_enabled = arch::disable_irqs();
+    let result = access(&mut CURRENT_GPU.lock());
+    arch::restore_irqs(was_enabled);
+    result
+}
 
 /// Register and initialise a GPU driver. Returns `Ok` on success.
-pub fn register_driver(driver: Box<dyn GpuDriver + Send>) -> GpuResult<()> {
-    unsafe {
-        if CURRENT_GPU.is_some() {
-            return Err(GpuError::Unsupported); // already have one
-        }
-        let mut d = driver;
-        match d.init() {
-            Ok(()) => {
-                CURRENT_GPU = Some(d);
-                common::info!(
-                    "gpu: {} active",
-                    CURRENT_GPU.as_ref().unwrap().name()
-                );
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+pub fn register_driver(mut driver: Box<dyn GpuDriver>) -> GpuResult<()> {
+    if with_gpu(|slot| slot.is_some()) {
+        return Err(GpuError::Unsupported);
     }
+    driver.init()?;
+    let name = driver.name();
+    with_gpu(|slot| *slot = Some(driver));
+    common::info!("gpu: {} active", name);
+    Ok(())
 }
 
 /// Write one byte to the active GPU (no-op when no driver is active).
 pub fn putc(b: u8) {
-    unsafe {
-        if let Some(d) = CURRENT_GPU.as_mut() {
-            d.putc(b);
+    with_gpu(|slot| {
+        if let Some(driver) = slot {
+            driver.putc(b);
         }
-    }
+    });
 }
 
 /// Write a byte slice to the active GPU (no-op when no driver is active).
 pub fn write_bytes(buf: &[u8]) {
-    unsafe {
-        if let Some(d) = CURRENT_GPU.as_mut() {
-            d.write_bytes(buf);
+    with_gpu(|slot| {
+        if let Some(driver) = slot {
+            driver.write_bytes(buf);
         }
-    }
+    });
+}
+
+/// Write a `&str` to the active GPU (no-op when no driver is active).
+pub fn write_str(s: &str) {
+    write_bytes(s.as_bytes());
 }
 
 /// Flush the active GPU (no-op when no driver is active).
 pub fn flush() {
-    unsafe {
-        if let Some(d) = CURRENT_GPU.as_mut() {
-            d.flush();
+    with_gpu(|slot| {
+        if let Some(driver) = slot {
+            driver.flush();
         }
-    }
+    });
 }
 
 /// Clear the screen on the active GPU (no-op when no driver is active).
 pub fn clear_screen() {
-    unsafe {
-        if let Some(d) = CURRENT_GPU.as_mut() {
-            d.clear_screen();
+    with_gpu(|slot| {
+        if let Some(driver) = slot {
+            driver.clear_screen();
         }
-    }
+    });
 }
 
 /// True when a GPU driver has been successfully initialised.
 pub fn available() -> bool {
-    unsafe { CURRENT_GPU.is_some() && CURRENT_GPU.as_ref().unwrap().available() }
+    with_gpu(|slot| slot.as_ref().is_some_and(|driver| driver.available()))
+}
+
+pub fn columns() -> Option<usize> {
+    with_gpu(|slot| slot.as_ref().and_then(|driver| driver.columns()))
 }
 
 /// Width of the active display (0 when no driver).
 pub fn width() -> u32 {
-    unsafe { CURRENT_GPU.as_ref().map(|d| d.width()).unwrap_or(0) }
+    with_gpu(|slot| slot.as_ref().map_or(0, |driver| driver.width()))
 }
 
 /// Height of the active display (0 when no driver).
 pub fn height() -> u32 {
-    unsafe { CURRENT_GPU.as_ref().map(|d| d.height()).unwrap_or(0) }
+    with_gpu(|slot| slot.as_ref().map_or(0, |driver| driver.height()))
+}
+
+/// Mirror diagnostics without recursing into a driver that faulted while drawing.
+pub fn try_log(prefix: Option<&str>, text: &str) {
+    let was_enabled = arch::disable_irqs();
+    if let Some(mut slot) = CURRENT_GPU.try_lock() {
+        if let Some(driver) = slot.as_mut() {
+            if let Some(prefix) = prefix {
+                if !driver.at_line_start() {
+                    driver.write_bytes(b"\n");
+                }
+                driver.write_bytes(prefix.as_bytes());
+                driver.write_bytes(b": ");
+            }
+            driver.write_bytes(text.as_bytes());
+            if prefix.is_some() {
+                driver.write_bytes(b"\n");
+            }
+        }
+    }
+    arch::restore_irqs(was_enabled);
 }
 
 // ---------------------------------------------------------------------------
@@ -152,6 +187,7 @@ pub fn height() -> u32 {
 // ---------------------------------------------------------------------------
 
 mod virtio;
+mod console;
 
 /// Virtio-GPU driver implementation.
 pub use self::virtio::VirtioGpu;

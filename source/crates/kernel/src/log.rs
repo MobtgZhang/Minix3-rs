@@ -3,23 +3,62 @@
 //! Implements [`common::Sink`] by writing through `arch::console_putc`.
 //! Installed via `common::set_sink` during `_start`. Every other crate
 //! that does `common::info!(...)` ends up here.
+//!
+//! The serial line always receives every message (it is the development
+//! channel). The *visible* consoles (VGA fbcon and the GPU console) honor
+//! a runtime level: during boot everything is shown, and once ring-3 is
+//! online the level drops to [`Level::Warn`] so kernel chatter never
+//! interleaves with the interactive shell's output.
 
 use common::{Level, Sink};
+
+/// Maximum level mirrored to the visible consoles (fbcon + GPU).
+/// Messages more verbose than this go to serial only.
+static CONSOLE_LEVEL: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(Level::Info as u8);
+
+/// Change what the visible consoles mirror. `Level::Info` (the default)
+/// shows everything; `Level::Warn` shows only warnings and errors, keeping
+/// the interactive console readable.
+pub fn set_console_level(level: Level) {
+    CONSOLE_LEVEL.store(level as u8, core::sync::atomic::Ordering::Relaxed);
+}
 
 pub struct KernelSink;
 
 impl Sink for KernelSink {
     fn write(&self, level: Level, msg: &str) {
-        // Serial + framebuffer console + GPU driver (non-x86: virtio-gpu).
+        // Serial: the development channel — always every message.
+        // Visible consoles (fbcon + GPU): honor the runtime level, so
+        // after boot the interactive shell output is not interleaved
+        // with kernel chatter.
+        let to_console = (level as u8)
+            <= CONSOLE_LEVEL.load(core::sync::atomic::Ordering::Relaxed);
+
+        // Serial FIRST and unconditionally: it is the development channel,
+        // and the visible-console writers below can themselves fault (e.g.
+        // a GPU driver problem). Serial must never lose a message to a
+        // faulting console path.
         arch::serial::write_str(level.as_str());
         arch::serial::write_str(": ");
         arch::serial::write_str(msg);
         arch::serial::write_str("\n");
-        crate::fbcon::write_str(msg);
-        crate::gpu::write_bytes(msg.as_bytes());
+
+        if to_console {
+            // The visible console may be mid-line (a user-space prompt
+            // was already echoed); start the message on a fresh line so
+            // kernel output never glues itself onto user output.
+            if !crate::fbcon::at_line_start() {
+                crate::fbcon::write_str("\n");
+            }
+            crate::fbcon::write_str(level.as_str());
+            crate::fbcon::write_str(": ");
+            crate::fbcon::write_str(msg);
+            crate::fbcon::write_str("\n");
+            crate::gpu::try_log(Some(level.as_str()), msg);
+        }
     }
 }
-
 pub static KERNEL_SINK: KernelSink = KernelSink;
 
 /// Install the kernel sink.
@@ -31,7 +70,7 @@ pub fn install() {
 pub fn write_str(s: &str) {
     arch::serial::write_str(s);
     crate::fbcon::write_str(s);
-    crate::gpu::write_bytes(s.as_bytes());
+    crate::gpu::try_log(None, s);
 }
 
 pub fn write_byte(b: u8) { arch::console_putc(b); }

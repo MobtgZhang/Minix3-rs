@@ -6,11 +6,9 @@
 
 
 
-static mut TICK_COUNTER: u64 = 0;
-
 /// Returns the number of timer ticks since boot (used by `clock_gettime`).
 pub fn tick_count() -> u64 {
-    unsafe { TICK_COUNTER }
+    crate::fault::ticks()
 }
 
 pub fn init() {
@@ -27,13 +25,6 @@ pub fn init() {
     common::info!("intr: trap dispatch online");
 }
 
-/// Called by the timer interrupt handler. Drives the round-robin
-/// scheduler and tracks uptime.
-pub fn timer_tick() {
-    unsafe { TICK_COUNTER += 1 };
-    crate::proc::schedule();
-}
-
 /// Keyboard interrupt (IRQ 1).
 ///
 /// The scancode is read here and fed to the kernel console (echo +
@@ -44,10 +35,11 @@ pub fn timer_tick() {
 ///
 /// Note: `common::consts::INPUT_ENDPOINT` uses the high-bit kernel-task
 /// numbering scheme and does not match the user driver endpoint.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub fn keyboard_irq() {
     const INPUT_ENDPOINT: u32 = 0x33;
     if let Some(sc) = crate::kconsole::read_scancode() {
-        crate::kconsole::key(sc);
+        crate::keyboard::ps2(sc);
     }
     let _ = crate::ipc::notify(INPUT_ENDPOINT);
 }

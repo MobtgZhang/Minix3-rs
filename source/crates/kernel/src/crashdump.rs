@@ -198,9 +198,16 @@ fn dump_byte(b: u8) {
     log::write_byte(b);
 }
 
-/// Write a string to the crash dump output
+/// Write a string to the crash dump output.
+///
+/// Byte-at-a-time through [`dump_byte`] (serial only): the full console
+/// path (`log::write_str`) also feeds the fbcon and virtio-GPU sinks, and
+/// a virtio operation inside the panic path can block, fault, or re-enable
+/// interrupts — exactly what a crash reporter must never do.
 fn dump_str(s: &str) {
-    log::write_str(s);
+    for b in s.as_bytes() {
+        dump_byte(*b);
+    }
 }
 
 /// Write a hex number
@@ -394,6 +401,43 @@ pub fn dump_crash_info(header: &CrashDumpHeader) {
     dump_str("        KERNEL CRASH DUMP\n\r");
     dump_str("========================================\n\r");
     dump_str("\n\r");
+
+    // The CrashRegisters capture is x86-only; on RISC-V read the trap
+    // CSRs directly so the dump shows the real faulting PC and address.
+    #[cfg(target_arch = "riscv64")]
+    {
+        let sepc: u64;
+        let scause: u64;
+        let stval: u64;
+        let sp: u64;
+        let ra: u64;
+        unsafe {
+            core::arch::asm!(
+                "csrr {0}, sepc",
+                "csrr {1}, scause",
+                "csrr {2}, stval",
+                "mv {3}, sp",
+                "mv {4}, ra",
+                out(reg) sepc,
+                out(reg) scause,
+                out(reg) stval,
+                out(reg) sp,
+                out(reg) ra,
+                options(nomem, nostack)
+            );
+        }
+        dump_str("sepc  = ");
+        dump_hex(sepc);
+        dump_str("\n\rscause = ");
+        dump_hex(scause);
+        dump_str("\n\rstval = ");
+        dump_hex(stval);
+        dump_str("\n\rsp    = ");
+        dump_hex(sp);
+        dump_str("\n\rra    = ");
+        dump_hex(ra);
+        dump_str("\n\r\n\r");
+    }
 
     // Dump kernel info
     dump_str("Kernel: ");
@@ -611,9 +655,19 @@ fn store_crash_dump(header: &CrashDumpHeader) {
     // The crash dump region is at a fixed physical address
     // This can be read by a separate crash analysis tool
     const CRASH_DUMP_ADDR: usize = 0x100000; // 1 MiB, right after kernel
-    
+
+    // The "1 MiB after the kernel" dump region is an x86 assumption: on
+    // other ISAs the kernel loads far above 1 MiB (riscv64 at 0x84000000)
+    // and VA 0x100000 is simply unmapped — storing there would take a
+    // page fault *inside* the panic path. Skip on non-x86 targets.
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         let ptr = CRASH_DUMP_ADDR as *mut CrashDumpHeader;
         ptr.write_volatile(core::ptr::read(header));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = header;
+        let _ = CRASH_DUMP_ADDR;
     }
 }

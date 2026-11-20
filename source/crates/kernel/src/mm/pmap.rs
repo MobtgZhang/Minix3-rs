@@ -236,7 +236,11 @@ impl FrameRefArray {
                 }
             }
         }
-        true // Not tracked, assume can be freed
+        // Not tracked: never report "last reference". Untracked frames are
+        // kernel-owned (identity map, page tables, boot structures) — a
+        // caller walking user PTEs over the shared page-table root could
+        // otherwise free the kernel's own frames (AArch64 exec crash).
+        false
     }
 
     /// Get reference count for a frame
@@ -297,32 +301,226 @@ pub fn kernel_pt() -> u64 {
 
 /// Extract the frame address from a page table entry
 pub fn pte_to_frame(pte: usize) -> usize {
-    (pte & 0x000FFFFFFFFFF000usize) as usize
+    #[cfg(target_arch = "riscv64")]
+    let frame = (((pte as u64) >> 10) << 12) as usize;
+    #[cfg(not(target_arch = "riscv64"))]
+    let frame = (pte & 0x000FFFFFFFFFF000usize) as usize;
+    frame
+}
+
+/// Bit that marks a PTE writable in the *hardware* encoding of the active
+/// architecture (x86 R/W at bit 1; RISC-V W at bit 2; AArch64 AP[2] at bit 7,
+/// where SET means read-only — see `pte_writable` for the inverted semantics).
+#[cfg(target_arch = "riscv64")]
+const PTE_HW_WRITABLE: u64 = 1 << 2;
+#[cfg(target_arch = "aarch64")]
+const PTE_HW_WRITABLE: u64 = 1 << 7; // AP[2]: 0 = writable, 1 = read-only (both ELs)
+// LoongArch64 (PTW mode): W (bit 8) marks a writable leaf.  Note V/D
+// (bits 0/1) are the hardware-managed A/D bits, NOT permission bits.
+#[cfg(target_arch = "loongarch64")]
+const PTE_HW_WRITABLE: u64 = 1 << 8;
+#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "loongarch64")))]
+const PTE_HW_WRITABLE: u64 = PteFlags::WRITABLE;
+
+/// Bit that marks a PTE user-accessible in the *hardware* encoding
+/// (x86 U/S at bit 2; RISC-V U at bit 4; AArch64 AP[1] at bit 6: 1 = EL0
+/// access allowed).
+#[cfg(target_arch = "riscv64")]
+const PTE_HW_USER: u64 = 1 << 4;
+#[cfg(target_arch = "aarch64")]
+const PTE_HW_USER: u64 = 1 << 6; // AP[1]: 1 = EL0 may access
+// LoongArch64: real user leaves encode access level in PLV bits[3:2]
+// (0b11 = any level), which would collide with the table-PA bits — so
+// `pte_is_user` on *root* entries reads the RPLV marker (bit 63) that
+// `table_pte(_, true)` plants instead.  The PTW walker ignores RPLV on
+// intermediate entries (only HUGE (bit 6) matters), and the palen mask
+// strips it from the next-table address.
+#[cfg(target_arch = "loongarch64")]
+const PTE_HW_USER: u64 = 1 << 63;
+#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "loongarch64")))]
+const PTE_HW_USER: u64 = PteFlags::USER;
+
+/// Hardware PTE for a *non-leaf* (next-level table) entry.
+///
+/// On RISC-V a non-leaf entry must have R/W/X = 0 — any of those bits makes
+/// the MMU treat it as a huge leaf pointing at the table itself — so V alone
+/// is the correct pointer encoding. x86 needs present+writable so the MMU
+/// accepts the walk; `user` must additionally be set at *every* level when
+/// the leaf mapping is ring-3 accessible (x86 ANDs the U bit across the
+/// whole walk: a supervisor-only intermediate level makes the leaf fault
+/// with "present, not writable" from user mode).
+fn table_pte(table_pa: usize, user: bool) -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    let pte = ((table_pa as u64) >> 12) << 10 | (1 << 0);
+    // AArch64 stage-1 table descriptor: OA[47:12] + 0b11; bits [11:2] are
+    // RES0 and must stay clear (AF/SH from the generic flags would land
+    // there). EL0 access through a table is controlled by the leaf AP bits
+    // (no per-level USER equivalent exists for table descriptors with the
+    // permissions we use).
+    #[cfg(target_arch = "aarch64")]
+    let pte = (table_pa as u64 & 0x000F_FFFF_FFFF_F000u64) | 0b11;
+    // x86_64 ANDs the U bit across the whole walk: the user flag must be
+    // set at *every* level when the leaf mapping is ring-3 accessible.
+    #[cfg(target_arch = "x86_64")]
+    let pte = {
+        let mut flags = PteFlags::new().with_present().with_writable();
+        if user {
+            flags = flags.with_user();
+        }
+        frame_to_pte(table_pa, flags)
+    };
+    // LoongArch64: the PTW walker reads intermediate entries as *raw*
+    // next-table physical addresses (`base &= palen_mask`; only HUGE
+    // (bit 6) is inspected) — any flag bit inside the PA would corrupt
+    // the table address.  The user marker goes in RPLV (bit 63), which
+    // the palen mask strips out again (see PTE_HW_USER above).
+    #[cfg(target_arch = "loongarch64")]
+    let pte = (table_pa as u64 & 0x000F_FFFF_FFFF_F000u64)
+        | if user { 1u64 << 63 } else { 0 };
+    // `user` only shapes the entry on x86_64 (see above); the other
+    // architectures control access at the leaf alone. Consume it here so
+    // the unused-parameter condition is explicit rather than accidental.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = user;
+    }
+    pte
 }
 
 /// Create a PTE from a frame address and flags
+///
+/// `flags` uses the generic (x86-semantics) PteFlags; this function is the
+/// single translation point into the hardware encoding. On RISC-V the leaf
+/// PTE stores PPN = PA >> 12 in bits [53:10] — NOT the raw address like x86
+/// — and flags are translated: PRESENT→V(+A), WRITABLE→R|W(+D), !NX→X,
+/// USER→U. Every valid leaf is mapped readable; RISC-V has no "write-only".
 pub fn frame_to_pte(frame: usize, flags: PteFlags) -> u64 {
-    (frame as u64 & 0x000FFFFFFFFFF000u64) | (flags.bits & 0xFFF0000000000FFFu64)
+    #[cfg(target_arch = "riscv64")]
+    let pte = {
+        let mut bits: u64 =
+            (1 << 0) // V
+            | (1 << 1) // R (any mapped page is readable)
+            | (1 << 6); // A (set eagerly: no first-access fault)
+        if (flags.bits & PteFlags::WRITABLE) != 0 {
+            bits |= (1 << 2) | (1 << 7); // W + D
+        }
+        if (flags.bits & PteFlags::NX) == 0 {
+            bits |= 1 << 3; // X
+        }
+        if (flags.bits & PteFlags::USER) != 0 {
+            bits |= 1 << 4; // U
+        }
+        ((frame as u64) >> 12) << 10 | bits
+    };
+    #[cfg(target_arch = "aarch64")]
+    let pte = {
+        // AArch64 stage-1 L3 page descriptor built from the generic flags:
+        //   [1:0]  = 0b11  VALID + page descriptor (never a block at L3)
+        //   [4:2]  = MT[2:0] = 0 -> MAIR index 0 (Normal, WB) — device only
+        //            when the caller asked for uncached memory
+        //   [7:6]  = AP[2:1]: AP[2] (bit 7) set = read-only for BOTH ELs;
+        //            AP[1] (bit 6) set = EL0 access allowed. 00 = EL1 RW,
+        //            01 = EL1+EL0 RW, 10 = EL1 RO, 11 = EL1+EL0 RO
+        //   [9:8]  = SH = Inner Shareable
+        //   [10]   = AF (set eagerly: no access-flag fault on first touch)
+        //   [54]   = XN when the generic NX flag is requested
+        let mut bits: u64 = 0b11 | (1 << 10) | (3 << 8);
+        if (flags.bits & PteFlags::USER) != 0 {
+            bits |= 1 << 6;
+        }
+        if (flags.bits & PteFlags::WRITABLE) == 0 {
+            bits |= 1 << 7;
+        }
+        if (flags.bits & (PteFlags::CACHE_DISABLE | PteFlags::WRITE_THROUGH)) != 0 {
+            bits |= 1 << 2; // MT[0] = 1 -> MAIR index 1 = Device-nGnRnE
+        }
+        if (flags.bits & PteFlags::NX) != 0 {
+            bits |= 1 << 54; // XN
+        }
+        (frame as u64 & 0x000F_FFFF_FFFF_F000u64) | bits
+    };
+    // LoongArch64 leaf TLBENTRY in PTW mode (QEMU cpu-mmu.h/cpu-csr.h):
+    //   PPN  bits[47:12] = raw physical address;
+    //   P    bit 7 = present (PTW mode uses P, not V);
+    //   W    bit 8 = writable;
+    //   PLV  bits[3:2] = minimum access level (0b11 = ring 3 included);
+    //   MAT  bits[5:4] = 01 (CC) for normal memory, 00 (SUC) for device;
+    //   V/D  bits 0/1 = hardware-managed A/D — pre-set so the walker skips
+    //        its read-modify-write of the PTE (write permission is W);
+    //   NX   bit 62; NR bit 61 and RPLV bit 63 stay clear (RPLV doubles as
+    //        the root-level user marker, see table_pte).
+    #[cfg(target_arch = "loongarch64")]
+    let pte = {
+        let mut bits: u64 = (1 << 0) | (1 << 1) | (1 << 7); // V + D + P
+        if (flags.bits & PteFlags::WRITABLE) != 0 {
+            bits |= 1 << 8; // W
+        }
+        if (flags.bits & PteFlags::USER) != 0 {
+            bits |= 0b11 << 2; // PLV3: user may access
+        }
+        if (flags.bits & (PteFlags::CACHE_DISABLE | PteFlags::WRITE_THROUGH)) == 0 {
+            bits |= 0b01 << 4; // MAT = CC
+        }
+        if (flags.bits & PteFlags::NX) != 0 {
+            bits |= 1u64 << 62; // NX
+        }
+        (frame as u64 & 0x000F_FFFF_FFFF_F000u64) | bits
+    };
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "loongarch64")))]
+    let pte = (frame as u64 & 0x000FFFFFFFFFF000u64) | (flags.bits & 0xFFF0000000000FFFu64);
+    pte
 }
 
 /// Check if a PTE is present
 pub fn pte_present(pte: u64) -> bool {
-    (pte & PteFlags::PRESENT) != 0
+    // LoongArch64: "present" here means "this slot is live" — table
+    // entries are raw PAs (bit 0 clear) and leaves always have V|D set,
+    // so a non-zero entry is meaningful and a zero entry is empty.
+    #[cfg(target_arch = "loongarch64")]
+    {
+        pte != 0
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        (pte & PteFlags::PRESENT) != 0
+    }
 }
 
 /// Check if a PTE is writable
 pub fn pte_writable(pte: u64) -> bool {
-    (pte & PteFlags::WRITABLE) != 0
+    #[cfg(target_arch = "aarch64")]
+    {
+        // AArch64: writable = AP[2] (bit 7) clear.
+        pte_present(pte) && (pte & PTE_HW_WRITABLE) == 0
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (pte & PTE_HW_WRITABLE) != 0
+    }
 }
 
 /// Mark a PTE as read-only (for COW)
 pub fn pte_make_ro(pte: u64) -> u64 {
-    pte & !PteFlags::WRITABLE
+    #[cfg(target_arch = "aarch64")]
+    {
+        pte | PTE_HW_WRITABLE // set AP[2] = read-only for both ELs
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        pte & !PTE_HW_WRITABLE
+    }
 }
 
 /// Mark a PTE as writable
 pub fn pte_make_rw(pte: u64) -> u64 {
-    pte | PteFlags::WRITABLE
+    #[cfg(target_arch = "aarch64")]
+    {
+        pte & !PTE_HW_WRITABLE // clear AP[2]
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        pte | PTE_HW_WRITABLE
+    }
 }
 
 /// Check if a PTE is a COW page (present but read-only, with shared frame)
@@ -332,12 +530,12 @@ pub fn pte_is_cow(pte: u64) -> bool {
 
 /// Check if a PTE is user-accessible
 pub fn pte_is_user(pte: u64) -> bool {
-    (pte & PteFlags::USER) != 0
+    (pte & PTE_HW_USER) != 0
 }
 
 /// Mark a PTE as user-accessible
 pub fn pte_make_user(pte: u64) -> u64 {
-    pte | PteFlags::USER
+    pte | PTE_HW_USER
 }
 
 /// Get page table indices for a virtual address
@@ -349,7 +547,150 @@ pub fn get_page_indices(vaddr: usize) -> (usize, usize, usize, usize) {
     (pml4_idx, pdpt_idx, pd_idx, pt_idx)
 }
 
-/// Align address to page boundary
+// ---------------------------------------------------------------------------
+// Per-process user address-space range
+// ---------------------------------------------------------------------------
+//
+// Non-x86 architectures run every process on its own page-table root
+// (`new_user_pt` / `fork_user_pt` below), with the kernel subtree shared
+// verbatim. The user half of each root is private: `execve` maps the new
+// image into it, `fork` COW-copies the parent's, and the fault handler
+// resolves COW write faults. Every root therefore shares exactly one rule:
+// which subtree ranges may hold user mappings. They are the ranges below —
+// chosen so no user VA can ever collide with a kernel identity mapping
+// (see the USER_STACK_TOP comments in exec.rs for the per-arch reasoning).
+//
+// `new_user_pt` deep-clones the kernel subtrees along every path that can
+// later reach a user VA (the shared tables must never grow user entries),
+// shares everything else verbatim, and `free_user_level` / `cow_copy_user_
+// level` restrict themselves to the same ranges.
+
+/// The user virtual-address range `[start, end)` of a per-process root.
+pub fn user_va_range() -> (u64, u64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Applets are pre-linked at 0x10000000; the stack ends one page
+        // below the PCIe ECAM window.
+        (0x1000_0000, 0x3F00_0000)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // Applets at 0x24000000 (QEMU `virt` hole between the UEFI flash
+        // banks and the PCIe ECAM), stack just below 0x30000000. The
+        // kernel identity-maps PLIC/UART/ECAM below 0x24000000, the
+        // firmware-assigned PCI BARs at 0x40000000+ and RAM at
+        // 0x80000000+, so no user VA may leave this hole — otherwise
+        // execve/map_single_page would overwrite the shared subtree's
+        // device PTEs (observed: kernel fbcon store faults through a
+        // user root right after exec).
+        (0x2400_0000, 0x3000_0000)
+    }
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // VSEG15 user window (0xFFFF_8000_0000_0000 + 4 GiB); DMW0 keeps
+        // the kernel's direct map out of the page-table walk.
+        (0xFFFF_8000_0000_0000, 0xFFFF_8001_0000_0000)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // User space lives in PML4 entry 16 (see exec.rs).
+        (0x800_0000_0000, 0x880_0000_0000)
+    }
+}
+
+/// Whether the table subtree at `(level, idx)` can reach a user VA. `level`
+/// uses the cow_copy_level convention: 3 = PML4, 2 = PDPT, 1 = PD, 0 = PT.
+#[cfg(not(target_arch = "x86_64"))]
+fn entry_range(base: u64, level: usize, idx: usize) -> (u64, u64) {
+    let shift = match level {
+        3 => PML4_SHIFT,
+        2 => PDPT_SHIFT,
+        1 => PD_SHIFT,
+        _ => PT_SHIFT,
+    };
+    let start = base + ((idx as u64) << shift);
+    (start, start + (1u64 << shift))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn intersects_user(start: u64, end: u64) -> bool {
+    const VA_MASK: u64 = (1 << (PML4_SHIFT + 9)) - 1;
+    let (us, ue) = user_va_range();
+    start < (ue & VA_MASK) && (us & VA_MASK) < end
+}
+
+// Walk the hardware page table and return the leaf PTE covering `vaddr`
+// (huge-page leaves included), or 0 when no valid entry covers it.
+//
+// Used by the fault dispatcher to derive `present` on architectures whose
+// trap reason does not encode an x86-style error code (riscv64 passes
+// `scause`, which says nothing about whether a PTE exists). Reads go
+// through the kernel identity map, exactly like every other pmap walker.
+#[cfg(target_arch = "riscv64")]
+pub fn walk_leaf(pt_root: u64, vaddr: u64) -> u64 {
+    if pt_root == 0 {
+        return 0;
+    }
+    // Sv48 uses the same index shifts as the x86 4-level table
+    // (39/30/21/12), so get_page_indices applies unchanged.
+    let (l3, l2, l1, l0) = get_page_indices(vaddr as usize);
+    let indices = [l3, l2, l1, l0];
+    let mut pa = pt_root as usize;
+    for (level, &idx) in indices.iter().enumerate() {
+        let pte = unsafe { core::ptr::read_volatile((pa + idx * 8) as *const u64) };
+        if pte & 1 == 0 {
+            return 0; // V=0: nothing mapped here
+        }
+        if pte & 0xE != 0 {
+            return pte; // leaf (R|W|X set): huge page or final level
+        }
+        if level == 3 {
+            return 0; // a level-0 "pointer" entry is malformed, not a leaf
+        }
+        // Non-leaf pointer entry: PPN = PA >> 12 in bits [53:10].
+        pa = (((pte >> 10) << 12) as usize) & !0xFFF;
+    }
+    0
+}
+
+/// Walk the AArch64 page table and return the leaf descriptor covering
+// `vaddr` (block descriptors included), or 0 when no valid entry covers
+// it. Same role as the riscv64 `walk_leaf` above: the fault dispatcher
+// needs to know whether a mapping exists, which the ESR syndrome alone
+// cannot tell it.
+#[cfg(target_arch = "aarch64")]
+pub fn walk_leaf(pt_root: u64, vaddr: u64) -> u64 {
+    if pt_root == 0 {
+        return 0;
+    }
+    // Level shifts match the x86 4-level layout (39/30/21/12), so
+    // get_page_indices applies unchanged.
+    let (l3, l2, l1, l0) = get_page_indices(vaddr as usize);
+    let indices = [l3, l2, l1, l0];
+    let mut pa = pt_root as usize;
+    for (level, &idx) in indices.iter().enumerate() {
+        let pte = unsafe { core::ptr::read_volatile((pa + idx * 8) as *const u64) };
+        if pte & 1 == 0 {
+            return 0; // Valid=0: nothing mapped here
+        }
+        let desc = pte & 0x3;
+        if level == 3 {
+            // Level 3 only holds page descriptors (0b11).
+            return if desc == 0b11 { pte } else { 0 };
+        }
+        if desc == 0b01 {
+            return pte; // block descriptor: 1 GiB (L1) or 2 MiB (L2) leaf
+        }
+        if desc != 0b11 {
+            return 0; // reserved encoding: treat as unmapped
+        }
+        // Table descriptor: next-level table address in bits [47:12].
+        pa = (pte & 0x0000_FFFF_FFFF_F000) as usize;
+    }
+    0
+}
+
+// Align address to page boundary
 pub fn page_align(addr: usize) -> usize {
     addr & !PAGE_MASK
 }
@@ -420,14 +761,77 @@ pub fn new_user_pt() -> u64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        // Non-x86 architectures: share the kernel page table root.
-        // User segments are mapped into the same address space; kernel
-        // mappings in the upper half remain protected by the architecture's
-        // privilege bits (AP/XN etc.). This is sufficient for initial
-        // ring-3 bring-up; a proper per-process page table can be added
-        // later.
-        kernel_pt()
+        // Non-x86: allocate a private root and share the kernel subtree.
+        // Unlike the x86 loop above, the copy must DEEP-CLONE every table
+        // along a path that can later reach a user VA: execve maps user
+        // pages through this root, and two processes sharing an
+        // intermediate table frame would otherwise scribble over each
+        // other's leaf entries (on aarch64 the user half and the kernel's
+        // MMIO identity even live under the same PDPT entry). Subtrees
+        // that cannot reach a user VA are shared verbatim, exactly like
+        // the x86 upper half.
+        let frame = crate::mm::alloc_frame().unwrap_or(0);
+        if frame == 0 {
+            return 0;
+        }
+        unsafe {
+            core::ptr::write_bytes(frame as *mut u8, 0, 4096);
+        }
+        let kpml4 = kernel_pt();
+        if kpml4 != 0 && frame as u64 != kpml4 {
+            if !unsafe { clone_kernel_subtrees(kpml4 as usize, frame as usize, 3, 0) } {
+                unsafe { drop_user_pt_tables(frame as u64) };
+                return 0;
+            }
+        }
+        frame as u64
     }
+}
+
+/// Copy the kernel-owned parts of `src`'s subtree into the freshly zeroed
+/// table `dst`. Subtrees that can reach a user VA are deep-cloned (fresh
+/// frames, kernel-owned entries only — the user parts of a kernel root are
+/// always empty); everything else is shared verbatim. Returns false on OOM.
+///
+/// # Safety
+/// `src` and `dst` must be physical table frames (identity map); `dst` must
+/// not be shared with any other address space.
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn clone_kernel_subtrees(src: usize, dst: usize, level: usize, base: u64) -> bool {
+    for i in 0..512usize {
+        let e = unsafe { *(src as *const u64).add(i) };
+        if !pte_present(e) {
+            continue;
+        }
+        let (start, end) = entry_range(base, level, i);
+        if level > 0 && !pte_huge(e) && intersects_user(start, end) {
+            // The child may map user pages under this entry: give it a
+            // private copy of the table, keeping only kernel-owned parts.
+            let src_child = pte_to_frame(e as usize);
+            let child = match crate::mm::alloc_frame() {
+                Some(f) => f,
+                None => return false,
+            };
+            unsafe {
+                core::ptr::write_bytes(child as *mut u8, 0, 4096);
+            }
+            unsafe {
+                core::ptr::write_volatile(
+                    (dst as *mut u64).add(i),
+                    table_pte(child, false),
+                );
+            }
+            if !unsafe { clone_kernel_subtrees(src_child, child, level - 1, start) } {
+                return false;
+            }
+        } else {
+            // Kernel-owned subtree or leaf outside the user range: share.
+            unsafe {
+                core::ptr::write_volatile((dst as *mut u64).add(i), e);
+            }
+        }
+    }
+    true
 }
 
 /// Copy the user half of a parent PML4 (entries 0..256) into a freshly
@@ -466,9 +870,108 @@ pub fn fork_user_pt(_parent_slot: usize) -> u64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        // Non-x86: share the kernel page table; no user mappings to COW.
-        new_user_pt()
+        // Non-x86: the child gets its own root (kernel subtree shared via
+        // new_user_pt) and the parent's user range is COW-copied into it:
+        // writable leaves become read-only in BOTH roots and their frames
+        // are reference-counted, so the first write on either side takes a
+        // COW fault and gets a private copy — real fork semantics, same as
+        // x86_64.
+        let parent_slot = _parent_slot;
+        let parent_pt = pt_of(parent_slot);
+        let child = new_user_pt();
+
+        if child == 0 || parent_pt == 0 {
+            return child;
+        }
+        if parent_pt == kernel_pt() {
+            // A kernel-era task (never exec'd) has no user mappings.
+            return child;
+        }
+
+        unsafe {
+            if !cow_copy_user_level(parent_pt as usize, child as usize, 3, 0) {
+                drop_user_pt_tables(child);
+                return 0;
+            }
+        }
+        // The parent's leaves were downgraded to read-only; drop any
+        // stale writable translations it may still hold.
+        arch::flush_tlb();
+        child
     }
+}
+
+/// COW-copy the user-range subtrees of `src` into the freshly zeroed table
+/// `dst`. Writable leaves are made read-only in *both* tables and shared
+/// with an incremented frame reference; read-only leaves are shared as-is.
+/// Entries outside the user range are skipped: the child already received
+/// the kernel's copies from `new_user_pt`. Returns false on OOM.
+///
+/// # Safety
+/// Both addresses must be physical table frames (identity map) and `dst`
+/// must not be shared with any other address space.
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn cow_copy_user_level(src: usize, dst: usize, level: usize, base: u64) -> bool {
+    for i in 0..512usize {
+        let src_e = unsafe { *(src as *const u64).add(i) };
+        if !pte_present(src_e) {
+            continue;
+        }
+        let (start, end) = entry_range(base, level, i);
+        if !intersects_user(start, end) {
+            // Kernel-owned: the child shares the kernel's copy already.
+            continue;
+        }
+        if level > 0 && !pte_huge(src_e) {
+            let src_child = pte_to_frame(src_e as usize);
+            // Reuse the table `new_user_pt`'s kernel-subtree clone already
+            // installed here: it carries the kernel-owned entries of this
+            // path (identity map, MMIO) that the user-range walk below
+            // must NOT drop. Allocating a fresh table would orphan the
+            // clone's copy — and with it every non-user entry of the
+            // child's address space (crash: vector fetch aborts).
+            let dst_child = {
+                let dst_e = unsafe { *(dst as *const u64).add(i) };
+                if pte_present(dst_e) && !pte_huge(dst_e) {
+                    pte_to_frame(dst_e as usize)
+                } else {
+                    match crate::mm::alloc_frame() {
+                        Some(f) => {
+                            unsafe {
+                                core::ptr::write_bytes(f as *mut u8, 0, 4096);
+                            }
+                            f
+                        }
+                        None => return false,
+                    }
+                }
+            };
+            unsafe {
+                core::ptr::write_volatile(
+                    (dst as *mut u64).add(i),
+                    table_pte(dst_child, true),
+                );
+            }
+            if !unsafe { cow_copy_user_level(src_child, dst_child, level - 1, start) } {
+                return false;
+            }
+        } else {
+            // Leaf (page or huge page): share the frame COW.
+            let frame = pte_to_frame(src_e as usize);
+            let mut entry = src_e;
+            if pte_writable(src_e) {
+                entry = pte_make_ro(src_e);
+                unsafe {
+                    core::ptr::write_volatile((src as *mut u64).add(i), entry);
+                }
+            }
+            unsafe {
+                core::ptr::write_volatile((dst as *mut u64).add(i), entry);
+            }
+            inc_frame_ref(frame);
+        }
+    }
+    true
 }
 
 /// Recursively copy one page-table level from `src` to `dst`.
@@ -552,7 +1055,10 @@ pub unsafe fn drop_user_pt_tables(pt: u64) {
         return;
     }
     unsafe {
+        #[cfg(target_arch = "x86_64")]
         free_level(pt as usize, 3);
+        #[cfg(not(target_arch = "x86_64"))]
+        free_user_level(pt as usize, 3, 0);
         crate::mm::dealloc_frame(pt as usize);
     }
     // Flush the TLB if we just destroyed the active address space.
@@ -565,6 +1071,7 @@ pub unsafe fn drop_user_pt_tables(pt: u64) {
 /// At the PML4 level, entries without the USER bit belong to the kernel
 /// subtree that `new_user_pt()` copied verbatim (the UEFI identity map and
 /// other shared kernel mappings) — they must never be freed here.
+#[cfg(target_arch = "x86_64")]
 unsafe fn free_level(table: usize, level: usize) {
     let range = if level == 3 { 256 } else { 512 };
     for i in 0..range {
@@ -588,15 +1095,67 @@ unsafe fn free_level(table: usize, level: usize) {
     }
 }
 
+/// Recursively free the user-range subtrees of a non-x86 per-process root.
+/// Subtrees that cannot reach a user VA are shared with the kernel root and
+/// must never be freed; the private tables along user paths (allocated by
+/// `clone_kernel_subtrees` / `cow_copy_user_level`) are released, and data
+/// frames drop their references (shared COW frames survive their co-owners).
+///
+/// # Safety
+/// `table` must be a physical table frame owned by a root no other process
+/// shares, and the current active root must not be `table` (or the TLB must
+/// be flushed afterwards).
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn free_user_level(table: usize, level: usize, base: u64) {
+    for i in 0..512usize {
+        let e = unsafe { *(table as *const u64).add(i) };
+        if !pte_present(e) {
+            continue;
+        }
+        let (start, end) = entry_range(base, level, i);
+        if !intersects_user(start, end) {
+            // Kernel-owned subtree: shared with every other root.
+            continue;
+        }
+        let frame = pte_to_frame(e as usize);
+        if level > 0 && !pte_huge(e) {
+            unsafe { free_user_level(frame, level - 1, start) };
+            crate::mm::dealloc_frame(frame);
+        } else {
+            // Leaf: drop the shared reference; free when the last one.
+            if dec_frame_ref(frame) {
+                crate::mm::dealloc_frame(frame);
+            }
+        }
+    }
+}
+
 /// Check if a PTE is a huge page
 fn pte_huge(pte: u64) -> bool {
-    (pte & (1 << 7)) != 0 // PS bit (Page Size)
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // LoongArch: HUGE shares bit 6 with the leaf G bit; intermediate
+        // entries with HUGE set are huge leaves.  (Table PAs are 4 KiB
+        // aligned, so bit 6 can only ever be a flag, never an address bit.)
+        (pte & (1 << 6)) != 0
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        pte & 0b11 == 0b01
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        pte & 0b1110 != 0
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        (pte & (1 << 7)) != 0 // PS bit (Page Size)
+    }
 }
 
 /// Handle a COW page fault - allocate a new frame and copy page contents
 /// Returns true if the fault was handled, false if error or needs VMREQUEST
 pub fn handle_cow_fault(vaddr: usize, pt_root: usize) -> Result<bool, CowFaultAction> {
-
     // 1. Walk the page table to find the faulting PTE
     let vaddr_page = vaddr & !0xFFF;
 
@@ -661,8 +1220,11 @@ pub fn handle_cow_fault(vaddr: usize, pt_root: usize) -> Result<bool, CowFaultAc
     let refc = get_frame_ref(old_frame);
 
     if refc <= 1 {
-        // Sole owner: make the page writable in place.
-        let writable = pt_entry | PteFlags::WRITABLE;
+        // Sole owner: make the page writable in place. `pte_make_rw` is
+        // the single arch-aware translation point — on aarch64 writability
+        // is the *absence* of AP[2] (bit 7), so a generic flag-OR could
+        // never enable the write.
+        let writable = pte_make_rw(pt_entry);
         unsafe {
             core::ptr::write_volatile(pt_ptr, writable);
         }
@@ -684,8 +1246,40 @@ pub fn handle_cow_fault(vaddr: usize, pt_root: usize) -> Result<bool, CowFaultAc
             );
         }
 
-        let old_flags = pt_entry & (PteFlags::ACCESSED | PteFlags::DIRTY | PteFlags::USER);
-        let new_pte = (new_frame as u64) | PteFlags::PRESENT | PteFlags::WRITABLE | old_flags;
+        #[cfg(target_arch = "aarch64")]
+        let new_pte = {
+            // Rebuild the leaf in the hardware encoding: keep every
+            // attribute bit (MT[4:2], AP[1] user, SH, AF, NX), swap the
+            // frame, and clear AP[2] so the private copy is writable.
+            (new_frame as u64 & 0x000F_FFFF_FFFF_F000u64)
+                | (pt_entry & !(0x000F_FFFF_FFFF_F000u64) & !(1u64 << 7))
+        };
+        #[cfg(target_arch = "riscv64")]
+        let new_pte = {
+            // V|R|W with the old X/U/G/A/D attribute bits; PPN comes from
+            // the new frame.
+            (((new_frame as u64) >> 12) << 10)
+                | (1 << 0)
+                | (1 << 1)
+                | (1 << 2)
+                | (pt_entry & ((1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7)))
+        };
+        #[cfg(target_arch = "loongarch64")]
+        let new_pte = {
+            // Rebuild the leaf in the hardware encoding: keep the old
+            // MAT/PLV/NX attributes, add V/D/P/W (freshly writable).
+            let old_attrs = pt_entry & ((0b11u64 << 2) | (0b11u64 << 4) | (1u64 << 62));
+            (new_frame as u64 & 0x000F_FFFF_FFFF_F000u64)
+                | (1 << 0) | (1 << 1) | (1 << 7) | (1 << 8)
+                | old_attrs
+        };
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )))]
+        let new_pte = (new_frame as u64) | PteFlags::PRESENT | PteFlags::WRITABLE
+            | (pt_entry & (PteFlags::ACCESSED | PteFlags::DIRTY | PteFlags::USER));
 
         unsafe {
             core::ptr::write_volatile(pt_ptr, new_pte);
@@ -851,16 +1445,11 @@ pub fn map_region(
 pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFlags) -> Result<(), ()> {
     let (pml4_idx, pdpt_idx, pd_idx, pt_idx) = get_page_indices(vaddr);
 
-    // Flags for *intermediate* levels. The x86 MMU ANDs the permission
-    // bits of every level, so an intermediate entry copied from the first
-    // leaf mapped under it (e.g. a read-only text page) would make every
-    // page below it read-only or non-executable. Intermediate entries must
-    // therefore be maximally permissive: present + writable, never NX,
-    // and USER only when the leaf mapping is user-accessible.
-    let mut mid_flags = PteFlags::new().with_present().with_writable();
-    if (flags.bits & PteFlags::USER) != 0 {
-        mid_flags = mid_flags.with_user();
-    }
+    // Intermediate levels are written through `table_pte`, which emits the
+    // correct non-leaf encoding per architecture: on RISC-V a pointer entry
+    // must carry V only (R/W/X would make the MMU treat it as a huge leaf
+    // pointing at the table itself), while x86 needs present+writable so
+    // permission-ANDing across levels stays maximally permissive.
 
     // Get PML4 entry
     let pml4_ptr = unsafe { (pt_root as *mut u64).add(pml4_idx) };
@@ -876,7 +1465,7 @@ pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFla
                 unsafe {
                     core::ptr::write_bytes(pdpt_virt as *mut u8, 0, PAGE_SIZE);
                 }
-                let new_entry = frame_to_pte(pdpt_virt, mid_flags);
+                let new_entry = table_pte(pdpt_virt, (flags.bits & PteFlags::USER) != 0);
                 unsafe {
                     core::ptr::write_volatile(pml4_ptr, new_entry as u64);
                 }
@@ -899,7 +1488,7 @@ pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFla
                 unsafe {
                     core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE);
                 }
-                let new_entry = frame_to_pte(frame, mid_flags);
+                let new_entry = table_pte(frame, (flags.bits & PteFlags::USER) != 0);
                 unsafe {
                     core::ptr::write_volatile(pdpt_ptr, new_entry as u64);
                 }
@@ -922,7 +1511,7 @@ pub fn map_single_page(pt_root: usize, vaddr: usize, paddr: usize, flags: PteFla
                 unsafe {
                     core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE);
                 }
-                let new_entry = frame_to_pte(frame, mid_flags);
+                let new_entry = table_pte(frame, (flags.bits & PteFlags::USER) != 0);
                 unsafe {
                     core::ptr::write_volatile(pd_ptr, new_entry as u64);
                 }
@@ -1090,8 +1679,11 @@ fn update_page_flags(pt_root: usize, vaddr: usize, new_flags: PteFlags) -> Resul
 
     // Update the flags while preserving the frame address
     let frame = pte_to_frame(pt_entry as usize);
-    let accessed_dirty = pt_entry & (PteFlags::ACCESSED | PteFlags::DIRTY);
-    let new_pte = frame_to_pte(frame, new_flags) | accessed_dirty;
+    #[cfg(target_arch = "loongarch64")]
+    let new_pte = frame_to_pte(frame, new_flags);
+    #[cfg(not(target_arch = "loongarch64"))]
+    let new_pte = frame_to_pte(frame, new_flags)
+        | (pt_entry & (PteFlags::ACCESSED | PteFlags::DIRTY));
 
     unsafe {
         core::ptr::write_volatile(pt_ptr, new_pte as u64);
