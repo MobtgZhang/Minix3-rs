@@ -52,6 +52,8 @@ use common::info;
 use servers_common::run_server;
 use common::message::callnr::*;
 use libsys::ipc as sysipc;
+mod read_window;
+use read_window::{read_window, READ_BUFFER_SIZE, SECTOR_SIZE};
 
 // ─── CD-ROM/ATA Driver Interface ─────────────────────────────────────────────
 
@@ -81,25 +83,26 @@ fn ascii_lowercase(s: &str) -> String {
 const D_GEOMETRY: u32 = 0x0004;
 
 /// Read sectors from CD-ROM/ATA device (ISO uses 2048-byte sectors)
-fn cdrom_read_sectors(buf_ptr: usize, lba: u32, count: u32) -> i32 {
+fn cdrom_read_sectors(buf: &mut [u8], lba: u32) -> i32 {
+    let Ok(byte_count) = u32::try_from(buf.len()) else { return -1 };
+    let Some(position) = lba.checked_mul(SECTOR_SIZE as u32) else { return -1 };
+    let Ok(buffer) = u32::try_from(buf.as_mut_ptr() as usize) else { return -1 };
+    if byte_count == 0 || byte_count % SECTOR_SIZE as u32 != 0 {
+        return -1;
+    }
     let mut msg = RawMessage::zeroed();
     msg.set_m_type(D_TRANSFER);
     msg.set_u32(4, 0);                    // device/minor (slave for CD-ROM at secondary channel)
     msg.set_u32(8, 0);                    // 0 = read
-    msg.set_u32(12, lba);                 // LBA sector number
-    msg.set_u32(16, count * 2048);        // byte count (ISO sectors are 2048 bytes)
-    msg.set_u32(20, buf_ptr as u32);      // buffer pointer
+    msg.set_u32(12, position);            // byte offset
+    msg.set_u32(16, byte_count);
+    msg.set_u32(20, buffer);
     
     if sysipc::sendrec(CDROM, &mut msg).is_err() {
         return -1;
     }
     
-    let result = msg.get_u32(4) as i32;
-    if result < 0 {
-        result
-    } else {
-        0
-    }
+    if msg.get_u32(4) == byte_count { 0 } else { -1 }
 }
 
 /// Get CD-ROM device geometry
@@ -500,11 +503,8 @@ impl IsoFsState {
     /// Parse volume descriptors from disk via CD-ROM driver
     fn read_volume_descriptors(&mut self, device: u32) -> Result<(), Error> {
         // Read Primary Volume Descriptor from sector 16 (first VD sector)
-        static mut VD_BUFFER: [u8; 2048] = [0u8; 2048];
-        
-        let result = unsafe {
-            cdrom_read_sectors(VD_BUFFER.as_ptr() as usize, 16, 1)
-        };
+        let mut buf = [0; SECTOR_SIZE];
+        let result = cdrom_read_sectors(&mut buf, 16);
         
         if result != 0 {
             // Fallback to default values if read fails (no CD-ROM)
@@ -550,8 +550,7 @@ impl IsoFsState {
             info!("isofs: using default volume descriptor (no CD-ROM)");
         } else {
             // Parse volume descriptor from disk
-            unsafe {
-                let buf = &VD_BUFFER;
+            {
                 
                 // Verify magic number
                 if &buf[1..6] != b"CD001" {
@@ -658,52 +657,55 @@ impl IsoFsState {
 
     /// Read directory records from an extent
     fn read_directory(&mut self, extent: u32, size: u32) -> Vec<DirectoryRecord> {
+        if size == 0 {
+            return Vec::new();
+        }
         let mut records = Vec::new();
         
         // In a real implementation, read from block device
         // Generate skeleton directory entries
         if extent == self.root_extent {
             // Root directory
-            records.push(self.make_record(1, "bin", true, 17, 2048));
-            records.push(self.make_record(2, "etc", true, 18, 2048));
-            records.push(self.make_record(3, "dev", true, 19, 2048));
-            records.push(self.make_record(4, "usr", true, 20, 2048));
-            records.push(self.make_record(5, "lib", true, 21, 2048));
-            records.push(self.make_record(6, "boot", true, 22, 2048));
-            records.push(self.make_record(7, "sbin", true, 23, 2048));
-            records.push(self.make_record(8, "var", true, 24, 2048));
-            records.push(self.make_record(9, "tmp", true, 25, 1024));
-            records.push(self.make_record(10, "home", true, 26, 1024));
+            records.push(self.make_record("bin", true, 17, 2048));
+            records.push(self.make_record("etc", true, 18, 2048));
+            records.push(self.make_record("dev", true, 19, 2048));
+            records.push(self.make_record("usr", true, 20, 2048));
+            records.push(self.make_record("lib", true, 21, 2048));
+            records.push(self.make_record("boot", true, 22, 2048));
+            records.push(self.make_record("sbin", true, 23, 2048));
+            records.push(self.make_record("var", true, 24, 2048));
+            records.push(self.make_record("tmp", true, 25, 1024));
+            records.push(self.make_record("home", true, 26, 1024));
         } else if extent == 17 {
             // /bin
-            records.push(self.make_record(11, "sh", false, 100, 16384));
-            records.push(self.make_record(12, "cat", false, 101, 8192));
-            records.push(self.make_record(13, "ls", false, 102, 12288));
-            records.push(self.make_record(14, "mount", false, 103, 4096));
-            records.push(self.make_record(15, "ps", false, 104, 4096));
-            records.push(self.make_record(16, "mkdir", false, 105, 4096));
-            records.push(self.make_record(17, "kill", false, 106, 4096));
+            records.push(self.make_record("sh", false, 100, 16384));
+            records.push(self.make_record("cat", false, 101, 8192));
+            records.push(self.make_record("ls", false, 102, 12288));
+            records.push(self.make_record("mount", false, 103, 4096));
+            records.push(self.make_record("ps", false, 104, 4096));
+            records.push(self.make_record("mkdir", false, 105, 4096));
+            records.push(self.make_record("kill", false, 106, 4096));
         } else if extent == 18 {
             // /etc
-            records.push(self.make_record(18, "passwd", false, 200, 256));
-            records.push(self.make_record(19, "fstab", false, 201, 256));
-            records.push(self.make_record(20, "group", false, 202, 128));
-            records.push(self.make_record(21, "rc", false, 203, 1024));
+            records.push(self.make_record("passwd", false, 200, 256));
+            records.push(self.make_record("fstab", false, 201, 256));
+            records.push(self.make_record("group", false, 202, 128));
+            records.push(self.make_record("rc", false, 203, 1024));
         } else if extent == 19 {
             // /dev
-            records.push(self.make_device_record(22, "console", 5, 1)); // major 5, minor 1
-            records.push(self.make_device_record(23, "null", 1, 3));    // major 1, minor 3
-            records.push(self.make_device_record(24, "zero", 1, 5));    // major 1, minor 5
-            records.push(self.make_device_record(25, "random", 1, 8));   // major 1, minor 8
-            records.push(self.make_device_record(26, "tty", 5, 0));     // major 5, minor 0
-            records.push(self.make_device_record(27, "hda", 3, 0));      // IDE disk
-            records.push(self.make_device_record(28, "hda1", 3, 1));     // First partition
+            records.push(self.make_device_record(22, "console"));
+            records.push(self.make_device_record(23, "null"));
+            records.push(self.make_device_record(24, "zero"));
+            records.push(self.make_device_record(25, "random"));
+            records.push(self.make_device_record(26, "tty"));
+            records.push(self.make_device_record(27, "hda"));
+            records.push(self.make_device_record(28, "hda1"));
         }
 
         records
     }
 
-    fn make_record(&self, inode: u32, name: &str, is_dir: bool, extent: u32, size: u32) -> DirectoryRecord {
+    fn make_record(&self, name: &str, is_dir: bool, extent: u32, size: u32) -> DirectoryRecord {
         let file_id = Vec::from(name.as_bytes());
         let file_id_len = file_id.len().min(255) as u8;
         let mut record = DirectoryRecord {
@@ -730,8 +732,8 @@ impl IsoFsState {
         record
     }
 
-    fn make_device_record(&self, inode: u32, name: &str, major: u32, minor: u32) -> DirectoryRecord {
-        let mut record = self.make_record(inode, name, false, inode, 0);
+    fn make_device_record(&self, inode: u32, name: &str) -> DirectoryRecord {
+        let mut record = self.make_record(name, false, inode, 0);
         record.file_flags = 0;
         record
     }
@@ -1158,12 +1160,10 @@ fn handle_bread(msg: &RawMessage) -> RawMessage {
     let req_num = msg.get_u32(8);
     
     // Read block from CD-ROM device
-    let mut read_buf = [0u8; 2048];
+    let mut read_buf = [0; SECTOR_SIZE];
 
     // ISO uses 2048-byte sectors, so block number = LBA
-    let result = unsafe {
-        cdrom_read_sectors(read_buf.as_mut_ptr() as usize, block, 1)
-    };
+    let result = cdrom_read_sectors(&mut read_buf, block);
 
     if result == 0 {
         reply.set_u32(4, 0);
@@ -1293,10 +1293,9 @@ fn handle_getdents(msg: &RawMessage) -> RawMessage {
         
         let name = record.file_id_str();
         let name_len = name.len().min(255);
-        let file_type = if record.is_directory() { ISO2_FT_DIR } else { ISO2_FT_REG_FILE };
         
         // Calculate record length (aligned to 4 bytes)
-        let rec_len = ((8 + name_len + 3) & !3) as u16;
+        let rec_len = (15 + name_len).next_multiple_of(4) as u16;
         let needed = rec_len as usize;
         
         if pos + needed > buf_size as usize || pos + needed > 4096 {
@@ -1364,25 +1363,19 @@ fn handle_read(msg: &RawMessage) -> RawMessage {
     
     // Calculate how many bytes we can read
     let remaining = size - off;
-    let to_read = len.min(remaining as u32).min(4096) as usize;
-    
-    // Read from CD-ROM
-    let mut read_buf = [0u8; 4096];
-    
-    // Each ISO sector is 2048 bytes
-    let start_sector = extent + (off / 2048);
-    let end_sector = extent + ((off + to_read as u32 + 2047) / 2048);
-    let sectors_to_read = (end_sector - start_sector).max(1);
-    
-    let result = unsafe {
-        cdrom_read_sectors(read_buf.as_mut_ptr() as usize, start_sector, sectors_to_read)
+    let (offset_in_sector, actual_len, sector_bytes) = read_window(off, len.min(remaining) as usize);
+    if actual_len == 0 {
+        return reply;
+    }
+    let Some(start_sector) = extent.checked_add(off / SECTOR_SIZE as u32) else {
+        reply.set_u32(4, Error::Inval.errno() as u32);
+        return reply;
     };
+    let mut read_buf = [0; READ_BUFFER_SIZE];
+    let result = cdrom_read_sectors(&mut read_buf[..sector_bytes], start_sector);
     
     if result == 0 {
         // Copy data to user buffer
-        let offset_in_sector = (off % 2048) as usize;
-        let actual_len = to_read.min(4096 - offset_in_sector);
-        
         if buf_ptr != 0 {
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -1517,11 +1510,10 @@ fn handle_stat(msg: &RawMessage) -> RawMessage {
     reply.set_m_type(REQ_STAT);
     let inode = msg.get_u32(4);
     
-    let (extent, size) = if inode == 1 {
-        let state = STATE.lock();
-        (state.root_extent, state.root_size)
+    let size = if inode == 1 {
+        STATE.lock().root_size
     } else {
-        inode_to_extent(inode)
+        inode_to_extent(inode).1
     };
     
     let is_dir = matches!(inode, 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10);

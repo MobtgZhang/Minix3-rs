@@ -162,7 +162,7 @@ impl SectorCache {
             return self.sectors[i].data;
         }
         let mut data = [0u8; 512];
-        if unsafe { ata_read_sectors(data.as_mut_ptr() as usize, sector, 1) } != 0 {
+        if ata_read_sectors(data.as_mut_ptr() as usize, sector, 1) != 0 {
             // Read error: return zeros rather than failing everything.
             return [0u8; 512];
         }
@@ -182,9 +182,7 @@ impl SectorCache {
 
     /// Write a dirty sector straight through to the device.
     fn write_through(&mut self, sector: u32, data: &[u8; 512]) {
-        unsafe {
-            ata_write_sectors(data.as_ptr() as usize, sector, 1);
-        }
+        ata_write_sectors(data.as_ptr() as usize, sector, 1);
         self.insert(sector, data, false);
     }
 
@@ -201,7 +199,7 @@ impl SectorCache {
         if self.sectors[idx].valid && self.sectors[idx].dirty {
             let d = self.sectors[idx].data;
             let s = self.sectors[idx].sector;
-            unsafe { ata_write_sectors(d.as_ptr() as usize, s, 1); }
+            ata_write_sectors(d.as_ptr() as usize, s, 1);
         }
         self.sectors[idx] = CacheSlot {
             sector,
@@ -215,7 +213,7 @@ impl SectorCache {
     fn flush(&mut self) {
         for slot in &self.sectors {
             if slot.valid && slot.dirty {
-                unsafe { ata_write_sectors(slot.data.as_ptr() as usize, slot.sector, 1); }
+                ata_write_sectors(slot.data.as_ptr() as usize, slot.sector, 1);
             }
         }
         for slot in &mut self.sectors {
@@ -708,7 +706,6 @@ impl FatState {
     /// offset of the 32-byte short entry within the directory chain and
     /// inode_entry describes the file.
     fn find_entry(&mut self, dir_first: u32, name: &str) -> Option<(u32, InodeEntry)> {
-        let cs = self.bpb.cluster_size();
         let total = self.dir_chain_size(dir_first);
         let mut offset = 0u32;
         let mut lfn_run: Vec<[u8; 32]> = Vec::new();
@@ -1453,7 +1450,7 @@ fn handle_open(msg: &RawMessage) -> RawMessage {
     reply.set_m_type(REQ_OPEN);
     let inode = msg.get_u32(4);
 
-    let mut state = STATE.lock();
+    let state = STATE.lock();
     if state.mounted && state.get_inode(inode).is_none() && inode != ROOT_INO {
         // Allow opening unknown inodes (VFS caches them) but record nothing.
         reply.set_u32(4, 0);
@@ -2034,7 +2031,7 @@ fn handle_chmod(msg: &RawMessage) -> RawMessage {
     reply
 }
 
-fn handle_chown(msg: &RawMessage) -> RawMessage {
+fn handle_chown() -> RawMessage {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(REQ_CHOWN);
     // FAT stores no owner information; succeed without effect.
@@ -2042,7 +2039,7 @@ fn handle_chown(msg: &RawMessage) -> RawMessage {
     reply
 }
 
-fn handle_utime(msg: &RawMessage) -> RawMessage {
+fn handle_utime() -> RawMessage {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(REQ_UTIME);
     // FAT timestamps have 2s granularity; updating them is optional.
@@ -2267,8 +2264,8 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         REQ_SYMLINK => Some(handle_symlink(msg)),
         REQ_READLINK => Some(handle_readlink(msg)),
         REQ_CHMOD => Some(handle_chmod(msg)),
-        REQ_CHOWN => Some(handle_chown(msg)),
-        REQ_UTIME => Some(handle_utime(msg)),
+        REQ_CHOWN => Some(handle_chown()),
+        REQ_UTIME => Some(handle_utime()),
         REQ_TRUNCATE => Some(handle_truncate(msg)),
         REQ_FTRUNCATE => Some(handle_ftruncate(msg)),
         REQ_STAT => Some(handle_stat(msg)),

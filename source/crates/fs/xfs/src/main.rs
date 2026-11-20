@@ -49,7 +49,6 @@ static mut HEAP_SPACE: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HE
 #[global_allocator]
 static ALLOC: LockedHeap = LockedHeap::empty();
 
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -162,7 +161,7 @@ impl SectorCache {
             return self.sectors[i].data;
         }
         let mut data = [0u8; 512];
-        if unsafe { ata_read_sectors(data.as_mut_ptr() as usize, sector, 1) } != 0 {
+        if ata_read_sectors(data.as_mut_ptr() as usize, sector, 1) != 0 {
             // Read error: return zeros rather than failing everything.
             return [0u8; 512];
         }
@@ -182,9 +181,7 @@ impl SectorCache {
 
     /// Write a dirty sector straight through to the device.
     fn write_through(&mut self, sector: u32, data: &[u8; 512]) {
-        unsafe {
-            ata_write_sectors(data.as_ptr() as usize, sector, 1);
-        }
+        ata_write_sectors(data.as_ptr() as usize, sector, 1);
         self.insert(sector, data, false);
     }
 
@@ -201,7 +198,7 @@ impl SectorCache {
         if self.sectors[idx].valid && self.sectors[idx].dirty {
             let d = self.sectors[idx].data;
             let s = self.sectors[idx].sector;
-            unsafe { ata_write_sectors(d.as_ptr() as usize, s, 1); }
+            ata_write_sectors(d.as_ptr() as usize, s, 1);
         }
         self.sectors[idx] = CacheSlot {
             sector,
@@ -215,7 +212,7 @@ impl SectorCache {
     fn flush(&mut self) {
         for slot in &self.sectors {
             if slot.valid && slot.dirty {
-                unsafe { ata_write_sectors(slot.data.as_ptr() as usize, slot.sector, 1); }
+                ata_write_sectors(slot.data.as_ptr() as usize, slot.sector, 1);
             }
         }
         for slot in &mut self.sectors {
@@ -585,7 +582,7 @@ impl XfsState {
     }
 
     /// Walk the data fork of a dinode and return its file extents.
-    fn walk_data_fork(&mut self, ino: u64, dinode: &[u8]) -> Option<Vec<Extent>> {
+    fn walk_data_fork(&mut self, dinode: &[u8]) -> Option<Vec<Extent>> {
         let fmt = dinode[5];
         let core = Self::dinode_core_size(dinode);
         match fmt {
@@ -803,10 +800,10 @@ impl XfsState {
         } else {
             magic == XFS_ABTB_MAGIC_V4
         };
-        if !valid {
+        let blk_level = be_u16(&block, 4) as usize;
+        if !valid || blk_level + 1 != level {
             return None;
         }
-        let blk_level = be_u16(&block, 4) as usize;
         let numrecs = be_u16(&block, 6) as usize;
         let hdr = sblock_hdr_size(self.sb.is_v5);
 
@@ -835,6 +832,9 @@ impl XfsState {
     /// Allocate one free data block: walk the bnobt of each AG, find a run
     /// covering it, and update the record in place (shrink by one).
     fn alloc_block(&mut self) -> Result<u64, Error> {
+        if self.sb.is_v5 {
+            return Err(Error::ROfs);
+        }
         for agno in 0..self.sb.agcount as u64 {
             let agf = match self.read_agf(agno) {
                 Some(a) => a,
@@ -845,6 +845,9 @@ impl XfsState {
             }
             let root = be_u32(&agf, 16) as u64;
             let level = be_u32(&agf, 28) as usize;
+            if level != 1 {
+                continue;
+            }
 
             let mut runs = Vec::new();
             if self.walk_bnobt(self.sb.fsb_of(agno, root), level, &mut runs).is_none() {
@@ -854,14 +857,17 @@ impl XfsState {
             // trimming any run.
             if let Some(idx) = runs.iter().position(|&r| r.1 == 1) {
                 let (sb_, _bc) = runs[idx];
-                if self.trim_bnobt_record(agno, root, level, sb_, 1) {
+                if self.trim_bnobt_record(agno, root, sb_, 1) {
                     return Ok(self.sb.fsb_of(agno, sb_ as u64));
                 }
             }
             for &(sb_, bc) in runs.iter() {
                 if bc > 1 {
-                    if self.trim_bnobt_record(agno, root, level, sb_ + bc - 1, 1) {
-                        return Ok(self.sb.fsb_of(agno, (sb_ + bc - 1) as u64));
+                    let Some(last) = sb_.checked_add(bc - 1) else {
+                        continue;
+                    };
+                    if self.trim_bnobt_record(agno, root, last, 1) {
+                        return Ok(self.sb.fsb_of(agno, u64::from(last)));
                     }
                 }
             }
@@ -869,22 +875,29 @@ impl XfsState {
         Err(Error::NoSpc)
     }
 
-    /// Remove `count` blocks starting at `startblock` from the bnobt,
-    /// updating or splitting the owning record in place. Returns false when
-    /// the update would need a record split (caller leaks the block).
+    /// Trim a run from the right of a non-CRC bnobt leaf. Internal nodes
+    /// and CRC-enabled blocks require metadata updates this path cannot do.
     fn trim_bnobt_record(
         &mut self,
         agno: u64,
         root: u64,
-        level: usize,
         startblock: u32,
         count: u32,
     ) -> bool {
+        if self.sb.is_v5 || count == 0 {
+            return false;
+        }
+        let Some(end) = startblock.checked_add(count) else {
+            return false;
+        };
         let fsb = self.sb.fsb_of(agno, root);
         let mut block = match self.read_block(fsb) {
             Some(b) => b,
             None => return false,
         };
+        if be_u32(&block, 0) != XFS_ABTB_MAGIC_V4 || be_u16(&block, 4) != 0 {
+            return false;
+        }
         let numrecs = be_u16(&block, 6) as usize;
         let hdr = sblock_hdr_size(self.sb.is_v5);
 
@@ -895,7 +908,7 @@ impl XfsState {
             }
             let sb_ = be_u32(&block, off);
             let bc = be_u32(&block, off + 4);
-            if sb_ <= startblock && startblock + count <= sb_ + bc {
+            if sb_ <= startblock && sb_.checked_add(bc) == Some(end) {
                 // Found the covering record. Shrink it from the right.
                 if bc == count {
                     // Whole record consumed: zero it (leaks the slot rather
@@ -913,8 +926,6 @@ impl XfsState {
                 return true;
             }
         }
-        // Deeper levels are not updated (single-AG small volumes keep the
-        // bnobt one level tall in practice).
         false
     }
 
@@ -1126,7 +1137,7 @@ impl XfsState {
             2 | 3 => {
                 // EXTENTS/BTREE of dir2 blocks: read every data block and
                 // collect entries (ignoring leaf blocks).
-                let extents = match self.walk_data_fork(ino, &dinode) {
+                let extents = match self.walk_data_fork(&dinode) {
                     Some(e) => e,
                     None => return Err(Error::Io),
                 };
@@ -1394,7 +1405,7 @@ impl XfsState {
         // parent from a prior lookup (unknown => root).
         let mut parent = self.sb.rootino;
         let mut extents = None;
-        let mut dir_fmt = fmt;
+        let dir_fmt = fmt;
 
         if is_dir {
             if fmt == 1 {
@@ -1408,7 +1419,7 @@ impl XfsState {
                 }
             }
         } else {
-            extents = self.walk_data_fork(ino, &dinode);
+            extents = self.walk_data_fork(&dinode);
         }
 
         let ie = CachedInode {
@@ -1486,7 +1497,6 @@ impl XfsState {
         let mut done = 0usize;
 
         while done < buf.len() && pos < ie.size {
-            let fblock = pos / bs;
             let in_block = (pos % bs) as usize;
             let to_copy = (bs as usize - in_block)
                 .min(buf.len() - done)
@@ -1580,7 +1590,7 @@ impl XfsState {
             return Err(Error::NoSys);
         }
 
-        let mut extents = match self.walk_data_fork(ino, &dinode) {
+        let mut extents = match self.walk_data_fork(&dinode) {
             Some(e) => e,
             None => return Err(Error::Io),
         };
@@ -1671,7 +1681,7 @@ impl XfsState {
         }
         let fmt = dinode[5];
         if fmt == 2 || fmt == 3 {
-            if let Some(extents) = self.walk_data_fork(ino, &dinode) {
+            if let Some(extents) = self.walk_data_fork(&dinode) {
                 for e in &extents {
                     for b in 0..e.blockcount {
                         self.free_block(e.startblock + b);
@@ -3121,7 +3131,7 @@ fn handle_truncate(msg: &RawMessage) -> RawMessage {
     // Shrink: free blocks beyond the new size and rewrite the fork.
     let keep_blocks = ((new_size + bs - 1) / bs) as usize;
     if fmt == 2 || fmt == 3 {
-        let mut extents = match state.walk_data_fork(ino, &dinode) {
+        let extents = match state.walk_data_fork(&dinode) {
             Some(e) => e,
             None => {
                 reply.set_u32(4, Error::Io as u32);

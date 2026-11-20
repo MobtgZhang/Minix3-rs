@@ -11,7 +11,6 @@
 //! - Commit blocks
 //! - Revoke blocks (for ext4)
 
-#![no_std]
 
 use alloc::vec::Vec;
 use common::error::Error;

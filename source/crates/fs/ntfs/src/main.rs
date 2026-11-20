@@ -52,7 +52,6 @@ static mut HEAP_SPACE: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HE
 #[global_allocator]
 static ALLOC: LockedHeap = LockedHeap::empty();
 
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -165,7 +164,7 @@ impl SectorCache {
             return self.sectors[i].data;
         }
         let mut data = [0u8; 512];
-        if unsafe { ata_read_sectors(data.as_mut_ptr() as usize, sector, 1) } != 0 {
+        if ata_read_sectors(data.as_mut_ptr() as usize, sector, 1) != 0 {
             // Read error: return zeros rather than failing everything.
             return [0u8; 512];
         }
@@ -185,9 +184,7 @@ impl SectorCache {
 
     /// Write a dirty sector straight through to the device.
     fn write_through(&mut self, sector: u32, data: &[u8; 512]) {
-        unsafe {
-            ata_write_sectors(data.as_ptr() as usize, sector, 1);
-        }
+        ata_write_sectors(data.as_ptr() as usize, sector, 1);
         self.insert(sector, data, false);
     }
 
@@ -204,7 +201,7 @@ impl SectorCache {
         if self.sectors[idx].valid && self.sectors[idx].dirty {
             let d = self.sectors[idx].data;
             let s = self.sectors[idx].sector;
-            unsafe { ata_write_sectors(d.as_ptr() as usize, s, 1); }
+            ata_write_sectors(d.as_ptr() as usize, s, 1);
         }
         self.sectors[idx] = CacheSlot {
             sector,
@@ -218,7 +215,7 @@ impl SectorCache {
     fn flush(&mut self) {
         for slot in &self.sectors {
             if slot.valid && slot.dirty {
-                unsafe { ata_write_sectors(slot.data.as_ptr() as usize, slot.sector, 1); }
+                ata_write_sectors(slot.data.as_ptr() as usize, slot.sector, 1);
             }
         }
         for slot in &mut self.sectors {
@@ -1268,7 +1265,6 @@ impl NtfsState {
             return Err(Error::NoEnt);
         }
         let attrs = parse_attrs(&rec);
-        let flags = u16::from_le_bytes([rec[0x16], rec[0x17]]);
         let links = u16::from_le_bytes([rec[0x12], rec[0x13]]);
         let seq = u16::from_le_bytes([rec[0x10], rec[0x11]]);
         let rs = self.record_size() as usize;
@@ -2350,7 +2346,7 @@ fn new_dir_blobs(dir: u32, name: &str) -> Vec<Vec<u8>> {
     let si_value = [0u8; 48];
     let fn_key = make_file_name_key(dir, name, None);
 
-    let mut state = STATE.lock();
+    let state = STATE.lock();
     let block_size = state.index_block_size() as u32;
     let cs = state.cluster_size();
     let bpc = ((block_size as u64) / cs).max(1) as u8;

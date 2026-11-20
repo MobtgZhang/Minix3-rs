@@ -4,9 +4,10 @@
 //! whenever the buffer is empty/full and the other side is still
 //! open; this scaffold returns ENODATA if no peer is connected.
 
-#![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
@@ -22,7 +23,9 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 use common::error::Error;
-use common::{Endpoint, RawMessage};
+use common::consts::MSG_SIZE;
+use common::RawMessage;
+use common::Endpoint;
 use common::info;
 use servers_common::run_server;
 
@@ -30,12 +33,12 @@ const PFS_ENDPOINT: Endpoint = Endpoint::new(0x40);
 
 const MAX_PIPES: usize = 16;
 const PIPE_SIZE: usize = 1024;
+const READ_DATA_START: usize = 12;
+const WRITE_DATA_START: usize = 16;
 
 #[derive(Copy, Clone)]
 struct Pipe {
     active: bool,
-    readers: u32,
-    writers: u32,
     head: usize,
     tail: usize,
     data: [u8; PIPE_SIZE],
@@ -45,8 +48,6 @@ impl Pipe {
     const fn empty() -> Self {
         Self {
             active: false,
-            readers: 0,
-            writers: 0,
             head: 0,
             tail: 0,
             data: [0; PIPE_SIZE],
@@ -54,93 +55,108 @@ impl Pipe {
     }
 }
 
-static mut PIPES: [Pipe; MAX_PIPES] = [Pipe::empty(); MAX_PIPES];
-
-#[no_mangle]
+#[cfg_attr(not(test), no_mangle)]
 pub extern "C" fn _start() -> ! {
     info!("pfs: pipe file system starting (endpoint {:?})", PFS_ENDPOINT);
-    run_server(handle)
+    let mut pipes = [Pipe::empty(); MAX_PIPES];
+    run_server(|msg| handle(&mut pipes, msg))
 }
 
-fn alloc_pipe() -> Option<usize> {
-    unsafe {
-        for (i, p) in PIPES.iter().enumerate() {
-            if !p.active {
-                PIPES[i].active = true;
-                PIPES[i].readers = 0;
-                PIPES[i].writers = 0;
-                PIPES[i].head = 0;
-                PIPES[i].tail = 0;
-                return Some(i);
-            }
-        }
-    }
-    None
+fn alloc_pipe(pipes: &mut [Pipe]) -> Option<usize> {
+    let (index, pipe) = pipes.iter_mut().enumerate().find(|(_, pipe)| !pipe.active)?;
+    *pipe = Pipe { active: true, ..Pipe::empty() };
+    Some(index)
 }
 
-fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
+fn handle(pipes: &mut [Pipe], msg: &RawMessage) -> Option<RawMessage> {
     let mut reply = RawMessage::zeroed();
     let call = msg.m_type();
+    reply.set_m_type(call);
     match call {
         0x0001 => {
-            // open
-            let _flags = msg.get_u32(4);
-            let slot = alloc_pipe().unwrap_or(0);
-            reply.set_m_type(0x0001);
-            reply.set_u32(4, slot as u32);
+            let result = alloc_pipe(pipes).map_or((-Error::NoSpc.errno()) as u32, |slot| slot as u32);
+            reply.set_u32(4, result);
         }
-        0x0002 => {
-            // read
-            let pipe = msg.get_u32(4) as usize;
+        0x0002..=0x0004 => {
+            let index = msg.get_u32(4) as usize;
+            let Some(pipe) = pipes.get_mut(index).filter(|pipe| pipe.active) else {
+                reply.set_u32(4, (-Error::BadF.errno()) as u32);
+                return Some(reply);
+            };
             let count = msg.get_u32(8) as usize;
-            let mut i = 0;
-            unsafe {
-                if pipe < PIPES.len() && PIPES[pipe].active {
-                    while i < count && PIPES[pipe].head != PIPES[pipe].tail {
-                        reply.data[4 + i] = PIPES[pipe].data[PIPES[pipe].tail];
-                        PIPES[pipe].tail = (PIPES[pipe].tail + 1) % PIPE_SIZE;
-                        i += 1;
-                    }
-                }
-            }
-            reply.set_m_type(0x0002);
-            reply.set_u32(4, i as u32);
-        }
-        0x0003 => {
-            // write
-            let pipe = msg.get_u32(4) as usize;
-            let count = msg.get_u32(8) as usize;
-            let mut i = 0;
-            unsafe {
-                if pipe < PIPES.len() && PIPES[pipe].active {
-                    while i < count {
-                        let next = (PIPES[pipe].head + 1) % PIPE_SIZE;
-                        if next == PIPES[pipe].tail {
+            let mut transferred = 0;
+            match call {
+                0x0002 => {
+                    let count = count.min(MSG_SIZE - READ_DATA_START);
+                    for byte in &mut reply.data[READ_DATA_START..READ_DATA_START + count] {
+                        if pipe.head == pipe.tail {
                             break;
                         }
-                        PIPES[pipe].data[PIPES[pipe].head] = msg.data[12 + i];
-                        PIPES[pipe].head = next;
-                        i += 1;
+                        *byte = pipe.data[pipe.tail];
+                        pipe.tail = (pipe.tail + 1) % PIPE_SIZE;
+                        transferred += 1;
                     }
                 }
-            }
-            reply.set_m_type(0x0003);
-            reply.set_u32(4, i as u32);
-        }
-        0x0004 => {
-            // close
-            let pipe = msg.get_u32(4) as usize;
-            unsafe {
-                if pipe < PIPES.len() {
-                    PIPES[pipe].active = false;
+                0x0003 => {
+                    let count = count.min(MSG_SIZE - WRITE_DATA_START);
+                    for &byte in &msg.data[WRITE_DATA_START..WRITE_DATA_START + count] {
+                        let next = (pipe.head + 1) % PIPE_SIZE;
+                        if next == pipe.tail {
+                            break;
+                        }
+                        pipe.data[pipe.head] = byte;
+                        pipe.head = next;
+                        transferred += 1;
+                    }
                 }
+                _ => pipe.active = false,
             }
-            reply.set_m_type(0x0004);
-            reply.set_u32(4, 0);
+            reply.set_u32(4, transferred);
         }
         _ => {
             reply.set_m_type(Error::NoSys as u32);
         }
     }
     Some(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(call: u32, slot: u32, count: u32) -> RawMessage {
+        let mut msg = RawMessage::zeroed();
+        msg.set_m_type(call);
+        msg.set_u32(4, slot);
+        msg.set_u32(8, count);
+        msg
+    }
+
+    #[test]
+    fn inline_pipe_data_does_not_overlap_metadata() {
+        let mut pipes = [Pipe::empty(); MAX_PIPES];
+        let slot = handle(&mut pipes, &request(1, 0, 0)).unwrap().get_u32(4);
+        let mut write = request(3, slot, u32::MAX);
+        let payload = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV";
+        write.data[WRITE_DATA_START..].copy_from_slice(payload);
+        assert_eq!(handle(&mut pipes, &write).unwrap().get_u32(4), payload.len() as u32);
+
+        let reply = handle(&mut pipes, &request(2, slot, u32::MAX)).unwrap();
+        assert_eq!(reply.m_type(), 2);
+        assert_eq!(reply.get_u32(4), payload.len() as u32);
+        assert_eq!(&reply.data[READ_DATA_START..READ_DATA_START + payload.len()], payload);
+        assert_eq!(handle(&mut pipes, &request(2, slot, 1)).unwrap().get_u32(4), 0);
+    }
+
+    #[test]
+    fn a_full_pipe_table_does_not_alias_a_live_slot() {
+        let mut pipes = [Pipe::empty(); MAX_PIPES];
+        for index in 0..MAX_PIPES {
+            assert_eq!(handle(&mut pipes, &request(1, 0, 0)).unwrap().get_u32(4), index as u32);
+        }
+        assert_eq!(handle(&mut pipes, &request(1, 0, 0)).unwrap().get_u32(4) as i32, -Error::NoSpc.errno());
+        assert_eq!(handle(&mut pipes, &request(4, 0, 0)).unwrap().get_u32(4), 0);
+        assert_eq!(handle(&mut pipes, &request(2, 0, 1)).unwrap().get_u32(4) as i32, -Error::BadF.errno());
+        assert_eq!(handle(&mut pipes, &request(1, 0, 0)).unwrap().get_u32(4), 0);
+    }
 }

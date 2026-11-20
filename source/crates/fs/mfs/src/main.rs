@@ -541,7 +541,7 @@ impl MfsState {
     }
 
     /// Allocate a new inode.
-    fn alloc_inode(&self, mode: u16) -> Result<u32, Error> {
+    fn alloc_inode(&self) -> Result<u32, Error> {
         let mut bitmap = self.inode_bitmap.lock();
         let mut next = self.next_inode.lock();
 
@@ -611,7 +611,7 @@ impl MfsState {
             // Single indirect.
             if inode.indirect == 0 {
                 let zone = self.alloc_zone()?;
-                let mut data = [0u8; 512];
+                let data = [0u8; 512];
                 self.cache.put(zone, &data);
                 inode.indirect = zone;
                 inode.total_zones += 1;
@@ -904,7 +904,7 @@ impl MfsState {
 
     /// Remove a directory entry.
     fn remove_dir_entry(&mut self, dir_inode_nr: u32, name: &str) -> Result<u32, Error> {
-        let mut inode = match self.get_inode(dir_inode_nr) {
+        let inode = match self.get_inode(dir_inode_nr) {
             Some(i) => i,
             None => return Err(Error::NoEnt),
         };
@@ -1373,7 +1373,7 @@ fn handle_bread(msg: &RawMessage) -> RawMessage {
     let block_num = msg.get_u32(4);
     let req_num = msg.get_u32(8);
 
-    let mut state = STATE.lock();
+    let state = STATE.lock();
     reply.set_u32(4, 0);
     reply.set_u32(8, req_num);
 
@@ -1437,7 +1437,7 @@ fn handle_getnode(msg: &RawMessage) -> RawMessage {
     // Try to read inode from disk.
     let mut found = false;
     {
-        let mut state = STATE.lock();
+        let state = STATE.lock();
         let sb = &state.sb;
         // Inode table starts at block (sb.first_data + sb.num_bmaps + sb.num_zmaps).
         // Each block holds 512 / 64 = 8 inodes.
@@ -1464,7 +1464,7 @@ fn handle_getnode(msg: &RawMessage) -> RawMessage {
 
     // Track open inode for later PUTNODE.
     {
-        let mut state = STATE.lock();
+        let state = STATE.lock();
         let mut guard = state.open_inodes.lock();
         if *state.open_inodes_len.lock() < 256 {
             guard[*state.open_inodes_len.lock()] = (inode_nr, 1);
@@ -1486,7 +1486,7 @@ fn handle_putnode(msg: &RawMessage) -> RawMessage {
     let inode_nr = msg.get_u32(4);
     let count = msg.get_u32(8);
 
-    let mut state = STATE.lock();
+    let state = STATE.lock();
     let guard = state.open_inodes.lock();
     let _ = (inode_nr, count);
     let _ = guard;
@@ -1522,7 +1522,7 @@ fn handle_lookup(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let mut state = STATE.lock();
+    let state = STATE.lock();
 
     // Handle "." and "..".
     if name == "." {
@@ -1620,7 +1620,7 @@ fn handle_creat(msg: &RawMessage) -> RawMessage {
     }
 
     // Allocate new inode.
-    let inode_nr = match state.alloc_inode(mode as u16) {
+    let inode_nr = match state.alloc_inode() {
         Ok(nr) => nr,
         Err(_) => {
             reply.set_u32(4, Error::NoSpc as u32);
@@ -1630,7 +1630,7 @@ fn handle_creat(msg: &RawMessage) -> RawMessage {
 
     // Create inode structure.
     let now = 0u32; // Would get actual time in real implementation.
-    let mut inode = Inode {
+    let inode = Inode {
         mode: ((mode & (S_MODE as u32)) as u16) | S_IFREG,
         uid: 0,
         size: 0,
@@ -1696,7 +1696,7 @@ fn handle_read(msg: &RawMessage) -> RawMessage {
         return reply;
     }
 
-    let mut state = STATE.lock();
+    let state = STATE.lock();
 
     let inode = match state.get_inode(inode_nr) {
         Some(i) => i,
@@ -1737,7 +1737,7 @@ fn handle_read(msg: &RawMessage) -> RawMessage {
 
     // Update atime.
     drop(state);
-    let mut state = STATE.lock();
+    let state = STATE.lock();
     *state.update_atime.lock() = true;
 
     reply
@@ -1891,7 +1891,7 @@ fn handle_mknod(msg: &RawMessage) -> RawMessage {
     }
 
     // Allocate new inode.
-    let inode_nr = match state.alloc_inode(mode as u16) {
+    let inode_nr = match state.alloc_inode() {
         Ok(nr) => nr,
         Err(_) => {
             reply.set_u32(4, Error::NoSpc as u32);
@@ -1901,7 +1901,7 @@ fn handle_mknod(msg: &RawMessage) -> RawMessage {
 
     // Create special file inode.
     let now = 0u32;
-    let mut inode = Inode {
+    let inode = Inode {
         mode: mode as u16,
         uid: 0,
         size: 0,
@@ -1972,7 +1972,7 @@ fn handle_mkdir(msg: &RawMessage) -> RawMessage {
     }
 
     // Allocate new inode for directory.
-    let inode_nr = match state.alloc_inode(mode as u16) {
+    let inode_nr = match state.alloc_inode() {
         Ok(nr) => nr,
         Err(_) => {
             reply.set_u32(4, Error::NoSpc as u32);
@@ -2008,7 +2008,7 @@ fn handle_mkdir(msg: &RawMessage) -> RawMessage {
 
     // Create directory inode.
     let now = 0u32;
-    let mut inode = Inode {
+    let inode = Inode {
         mode: ((mode & (S_MODE as u32)) as u16) | S_IFDIR,
         uid: 0,
         size: 128, // Two entries, 64 bytes each.
@@ -2430,7 +2430,7 @@ fn handle_symlink(msg: &RawMessage) -> RawMessage {
     }
 
     // Allocate new inode.
-    let inode_nr = match state.alloc_inode(S_IFLNK as u16) {
+    let inode_nr = match state.alloc_inode() {
         Ok(nr) => nr,
         Err(_) => {
             reply.set_u32(4, Error::NoSpc as u32);
@@ -2515,7 +2515,7 @@ fn handle_readlink(msg: &RawMessage) -> RawMessage {
 
     let inode_nr = msg.get_u32(4);
 
-    let mut state = STATE.lock();
+    let state = STATE.lock();
 
     let inode = match state.get_inode(inode_nr) {
         Some(i) => i,
@@ -2785,7 +2785,7 @@ fn handle_fstat(_msg: &RawMessage) -> RawMessage {
 fn handle_statvfs(_msg: &RawMessage) -> RawMessage {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(REQ_STATVFS);
-    let mut state = STATE.lock();
+    let state = STATE.lock();
     // f_files = number of inodes, f_ffree = free inodes, f_favail = same
     reply.set_u32(4, 0);
     reply.set_u32(8, 1024u32);  // f_files
