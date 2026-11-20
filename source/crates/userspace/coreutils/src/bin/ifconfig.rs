@@ -41,15 +41,10 @@ const TTY: Endpoint = Endpoint::new(0x32);
 const NET_IOCTL: u32 = 0x0005;
 const NET_GETSTAT: u32 = 0x0006;
 const NET_SET_IP: u32 = 0x0007;
-const NET_SET_NETMASK: u32 = 0x0008;
-const NET_SET_BROADCAST: u32 = 0x0009;
 const NET_GET_IP: u32 = 0x000A;
 
 const NET_IOCTL_LINK_STATE: u32 = 0x101;
 const NET_IOCTL_MAC: u32 = 0x200;
-const NET_IOCTL_IP: u32 = 0x201;
-const NET_IOCTL_NETMASK: u32 = 0x202;
-const NET_IOCTL_BROADCAST: u32 = 0x203;
 
 fn write_byte(b: u8) {
     let mut m = RawMessage::zeroed();
@@ -288,28 +283,7 @@ fn get_ip() -> Option<[u8; 4]> {
     ])
 }
 
-/// Calculate broadcast address
-fn calc_broadcast(ip: &[u8; 4], netmask: &[u8; 4]) -> [u8; 4] {
-    [
-        ip[0] | !netmask[0],
-        ip[1] | !netmask[1],
-        ip[2] | !netmask[2],
-        ip[3] | !netmask[3],
-    ]
-}
 
-/// Calculate netmask prefix length
-fn netmask_prefix(netmask: &[u8; 4]) -> u32 {
-    let mut prefix = 0u32;
-    for &b in netmask {
-        let mut mask = b;
-        while mask != 0 {
-            prefix += (mask & 1) as u32;
-            mask >>= 1;
-        }
-    }
-    prefix
-}
 
 /// Display interface info
 fn show_interface(iface: &str) {
@@ -402,7 +376,7 @@ fn show_usage() {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 256];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
 
     let (iface, cmd, ip, _netmask) = parse_args(&payload);

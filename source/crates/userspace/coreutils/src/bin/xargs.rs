@@ -27,12 +27,11 @@ unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
 }
 
 use core::ffi::CStr;
-use log::info;
 
 extern crate alloc;
 // Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
 extern crate ucoreutils;
-use alloc::{vec::Vec, string::String, format};
+use alloc::{vec::Vec, format};
 
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
@@ -116,7 +115,6 @@ unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
 }
 
 const MAX_ARGS: usize = 256;
-const MAX_LINE: usize = 4096;
 
 /// xargs options
 #[derive(Debug)]
@@ -129,8 +127,6 @@ struct XargsOptions {
     replace_str: Option<Vec<u8>>,
     /// Exit on first error
     exit_on_error: bool,
-    /// Run command once with all arguments
-    max_replaced: usize,
     /// Prompt before execution
     prompt: bool,
     /// Null-terminated input
@@ -146,7 +142,6 @@ impl XargsOptions {
             max_chars: 0, // 0 means unlimited
             replace_str: None,
             exit_on_error: false,
-            max_replaced: 5,
             prompt: false,
             null_terminated: false,
             no_run_if_empty: true,
@@ -156,6 +151,10 @@ impl XargsOptions {
 
 /// Tokenize input line
 fn tokenize_line(line: &[u8], options: &XargsOptions) -> Vec<Vec<u8>> {
+    if options.null_terminated {
+        return alloc::vec![line.to_vec()];
+    }
+
     let mut tokens = Vec::new();
     let mut current = Vec::new();
     let mut in_quote = false;
@@ -256,7 +255,6 @@ fn run_xargs(
     loop {
         let len = match vfs_read(fd, &mut buf) {
             Ok(l) => l,
-            Err(_) => break, // stdin not available
             Err(e) => {
                 write_str("xargs: read error: ");
                 write_dec(e as u64);
@@ -280,15 +278,19 @@ fn run_xargs(
             
             if byte == delimiter {
                 // Process accumulated line
-                if !line_buf.is_empty() {
+                if options.null_terminated || !line_buf.is_empty() {
                     let tokens = tokenize_line(&line_buf, options);
                     all_args.extend(tokens);
                     line_buf.clear();
                 }
-            } else if byte != b'\r' {
+            } else if options.null_terminated || byte != b'\r' {
                 line_buf.push(byte);
             }
         }
+    }
+
+    if !line_buf.is_empty() {
+        all_args.extend(tokenize_line(&line_buf, options));
     }
     
     // Check if there's anything to execute

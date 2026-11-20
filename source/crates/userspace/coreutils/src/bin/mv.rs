@@ -171,7 +171,6 @@ fn do_stat(inode: u32) -> Option<FileStat> {
     
     Some(FileStat {
         mode: m.get_u32(12),
-        size: m.get_u64(16),
     })
 }
 
@@ -192,7 +191,7 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
         return entries;
     }
     
-    let count = m.get_u32(8) as usize;
+    let count = (m.get_u32(8) as usize).min(m.data.len() - 16);
     if count == 0 {
         return entries;
     }
@@ -201,15 +200,17 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
     m.read_bytes(12, &mut data);
     
     let mut pos = 0;
-    while pos + 8 < count {
+    while pos + 15 <= count {
         let inode = u32::from_le_bytes([data[pos], data[pos+1], data[pos+2], data[pos+3]]);
-        let reclen = u16::from_le_bytes([data[pos+12], data[pos+13]]);
+        let reclen = usize::from(u16::from_le_bytes([data[pos+12], data[pos+13]]));
         let name_len = data[pos+14];
-        
-        if reclen as usize > 15 && name_len > 0 && (name_len as usize) < 256 {
+
+        if reclen < 15 || reclen > count - pos {
+            break;
+        }
+        if name_len > 0 && usize::from(name_len) <= reclen - 15 {
             let mut entry = DirEntry {
                 inode,
-                reclen,
                 name_len,
                 name: [0u8; 256],
             };
@@ -217,10 +218,7 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
             entries.push(entry);
         }
         
-        if reclen == 0 {
-            break;
-        }
-        pos += reclen as usize;
+        pos += reclen;
     }
     
     entries
@@ -229,7 +227,6 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
 #[derive(Debug)]
 struct FileStat {
     mode: u32,
-    size: u64,
 }
 
 impl FileStat {
@@ -248,7 +245,6 @@ impl FileStat {
 
 struct DirEntry {
     inode: u32,
-    reclen: u16,
     name_len: u8,
     name: [u8; 256],
 }
@@ -711,7 +707,7 @@ fn move_single(src: &str, dst: &str, config: &MvConfig) -> bool {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 512];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
     
     let (config, files) = parse_args(&payload);

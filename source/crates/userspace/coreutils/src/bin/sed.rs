@@ -27,13 +27,11 @@ unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
 }
 
 use core::ffi::CStr;
-use log::info;
 
 extern crate alloc;
 // Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
 extern crate ucoreutils;
-use alloc::{vec::Vec, string::String, format};
-use alloc::string::ToString;
+use alloc::vec::Vec;
 
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
@@ -139,8 +137,6 @@ unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
-const MAX_PATTERN: usize = 4096;
-const MAX_BUFFER: usize = 8192;
 
 /// sed command type
 #[derive(Debug, Clone, Copy)]
@@ -172,8 +168,6 @@ struct SedFlags {
     ignore_case: bool,
     /// Print only on match
     print_only: bool,
-    /// In-place edit
-    in_place: bool,
 }
 
 impl SedFlags {
@@ -182,7 +176,6 @@ impl SedFlags {
             global: false,
             ignore_case: false,
             print_only: false,
-            in_place: false,
         }
     }
 }
@@ -213,8 +206,6 @@ impl SedSubCommand {
 struct SedExpr {
     /// Line number (0 = all)
     line_num: usize,
-    /// Address pattern
-    address: Option<Vec<u8>>,
     /// Command type
     command: SedCommand,
     /// For substitute
@@ -229,7 +220,6 @@ impl SedExpr {
     pub fn new() -> Self {
         Self {
             line_num: 0,
-            address: None,
             command: SedCommand::Print,
             sub: None,
             file: None,
@@ -244,8 +234,6 @@ struct SedState {
     commands: Vec<SedExpr>,
     /// Current line number
     line_num: usize,
-    /// Hold buffer
-    hold_buffer: Vec<u8>,
     /// Pattern space
     pattern_space: Vec<u8>,
 }
@@ -255,13 +243,12 @@ impl SedState {
         Self {
             commands: Vec::new(),
             line_num: 0,
-            hold_buffer: Vec::new(),
             pattern_space: Vec::new(),
         }
     }
     
     /// Execute commands on a line
-    fn process_line(&mut self, line: &[u8]) -> Vec<u8> {
+    fn process_line(&mut self, line: &[u8], quiet: bool) -> Vec<u8> {
         self.pattern_space = line.to_vec();
         self.line_num += 1;
         
@@ -269,7 +256,13 @@ impl SedState {
         // the loop (execute_command mutates pattern_space); put it back after.
         let cmds = core::mem::take(&mut self.commands);
         let mut out: Option<Vec<u8>> = None;
+        let mut print = !quiet;
         for cmd in &cmds {
+            if (cmd.line_num == 0 || cmd.line_num == self.line_num)
+                && matches!(cmd.command, SedCommand::Print)
+            {
+                print = true;
+            }
             if let Some(result) = self.execute_command(cmd) {
                 if !result.is_empty() {
                     out = Some(result.clone());
@@ -284,7 +277,7 @@ impl SedState {
         }
         
         // Default: print if no delete
-        self.pattern_space.clone()
+        if print { self.pattern_space.clone() } else { Vec::new() }
     }
     
     /// Execute a single command
@@ -333,28 +326,18 @@ impl SedState {
     
     /// Perform substitution
     fn substitute(&mut self, pattern: &[u8], replacement: &[u8], global: bool) -> bool {
-        if pattern.is_empty() {
+        let Ok(pattern) = core::str::from_utf8(pattern) else { return false };
+        let Ok(line) = core::str::from_utf8(&self.pattern_space) else { return false };
+        let Ok(replacement) = core::str::from_utf8(replacement) else { return false };
+        if pattern.is_empty() || !line.contains(pattern) {
             return false;
         }
-        
-        let line = core::str::from_utf8(&self.pattern_space)
-            .unwrap_or("");
-        
-        let repl = core::str::from_utf8(replacement)
-            .unwrap_or("");
-        
-        // Simple string replacement (not full regex)
-        if let Some(pos) = line.find(core::str::from_utf8(pattern).unwrap_or("")) {
-            // Replace first occurrence
-            let mut new_line = line[..pos].to_string();
-            new_line.push_str(repl);
-            new_line.push_str(&line[pos + pattern.len()..]);
-            
-            self.pattern_space = new_line.into_bytes();
-            return true;
-        }
-        
-        false
+        self.pattern_space = if global {
+            line.replace(pattern, replacement)
+        } else {
+            line.replacen(pattern, replacement, 1)
+        }.into_bytes();
+        true
     }
     
     /// Read from file
@@ -555,7 +538,7 @@ fn skip_ws(script: &[u8], i: &mut usize) {
 }
 
 /// Process input with sed
-fn process_stream(input_fd: i32, output_fd: i32, state: &mut SedState) {
+fn process_stream(input_fd: i32, output_fd: i32, state: &mut SedState, quiet: bool) {
     let mut line_buf = Vec::new();
     let mut byte_buf = [0u8; 1024];
     
@@ -564,7 +547,7 @@ fn process_stream(input_fd: i32, output_fd: i32, state: &mut SedState) {
             Ok(0) => {
                 // Process last line
                 if !line_buf.is_empty() {
-                    let output = state.process_line(&line_buf);
+                    let output = state.process_line(&line_buf, quiet);
                     if !output.is_empty() {
                         let _ = vfs_write(output_fd, &output);
                         let _ = vfs_write(output_fd, b"\n");
@@ -576,7 +559,7 @@ fn process_stream(input_fd: i32, output_fd: i32, state: &mut SedState) {
             Ok(n) => {
                 for &byte in &byte_buf[..n] {
                     if byte == b'\n' {
-                        let output = state.process_line(&line_buf);
+                        let output = state.process_line(&line_buf, quiet);
                         if !output.is_empty() {
                             let _ = vfs_write(output_fd, &output);
                             let _ = vfs_write(output_fd, b"\n");
@@ -599,7 +582,6 @@ fn show_usage() {
     write_line("Options:");
     write_line("  -n, --quiet        Suppress automatic printing");
     write_line("  -e SCRIPT          Add SCRIPT to commands");
-    write_line("  -i                 Edit files in place");
     write_line("  -e EXPRESSION      Add EXPRESSION to commands");
 }
 
@@ -661,6 +643,11 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
     };
     
     let (commands, files, quiet, in_place) = parse_args(args);
+
+    if in_place {
+        write_line("sed: in-place editing is unavailable");
+        exit(1);
+    }
     
     if commands.is_empty() {
         show_usage();
@@ -674,7 +661,7 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
     
     if files.is_empty() {
         // Process stdin
-        process_stream(0, output_fd, &mut state);
+        process_stream(0, output_fd, &mut state, quiet);
     } else {
         for file in files {
             let input_fd = if file == b"-" {
@@ -686,7 +673,7 @@ pub extern "C" fn _start(argc: i32, argv: *const *const u8) -> ! {
                 }
             };
             
-            process_stream(input_fd, output_fd, &mut state);
+            process_stream(input_fd, output_fd, &mut state, quiet);
             
             if input_fd != 0 {
                 let _ = vfs_close(input_fd);

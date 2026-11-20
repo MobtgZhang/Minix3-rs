@@ -188,8 +188,8 @@ fn pm_kill(pid: u32, sig: u32) -> i32 {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 64];
-    let mut msg = RawMessage::zeroed();
-    unsafe { msg.read_bytes(0, &mut payload); }
+    let msg = RawMessage::zeroed();
+    msg.read_bytes(0, &mut payload);
 
     match parse_args(&payload) {
         Some((pid, sig)) => {

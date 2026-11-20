@@ -30,7 +30,6 @@ use common::{Endpoint, RawMessage};
 
 const TTY: Endpoint = Endpoint::new(0x32);
 const VFS: Endpoint = Endpoint::new(0x14);
-const PM: Endpoint = Endpoint::new(0x12);
 
 const VFS_OPEN: u32 = 0x0003;
 const VFS_CLOSE: u32 = 0x0004;
@@ -68,25 +67,6 @@ impl Buffer {
         }
     }
 
-    fn insert_line(&mut self, line_num: usize, content: &[u8]) {
-        if self.count >= MAX_LINES {
-            return;
-        }
-        
-        // Shift lines down
-        for i in (line_num..self.count).rev() {
-            self.lines[i + 1] = self.lines[i];
-            self.lengths[i + 1] = self.lengths[i];
-        }
-        
-        // Insert new line
-        let len = content.len().min(MAX_LINE_LEN - 1);
-        self.lines[line_num][..len].copy_from_slice(&content[..len]);
-        self.lengths[line_num] = len;
-        self.count += 1;
-        self.modified = true;
-    }
-
     fn delete_line(&mut self, line_num: usize) {
         if line_num >= self.count {
             return;
@@ -114,7 +94,6 @@ impl Buffer {
 struct Editor {
     buffer: Buffer,
     cursor_line: usize,
-    cursor_col: usize,
     filename: Option<[u8; 64]>,
 }
 
@@ -123,7 +102,6 @@ impl Editor {
         Self {
             buffer: Buffer::new(),
             cursor_line: 0,
-            cursor_col: 0,
             filename: None,
         }
     }
@@ -182,34 +160,6 @@ fn clear_screen() {
     // ANSI escape code to clear screen
     write_str("\x1b[2J");
     write_str("\x1b[H");
-}
-
-fn show_status(filename: &[u8; 64], line: usize, modified: bool) {
-    // Move to bottom line
-    write_str("\x1b[");
-    write_dec(24);
-    write_str(";0H");
-    
-    // Clear line
-    write_str("\x1b[2K");
-    
-    // Show status
-    write_str("\"");
-    let name_len = filename.iter().position(|&b| b == 0).unwrap_or(64);
-    for &b in &filename[..name_len] {
-        write_byte(b);
-    }
-    write_str("\" ");
-    
-    if modified {
-        write_str("[Modified]");
-    }
-    
-    write_str(" | Line ");
-    write_dec((line + 1) as u64);
-    
-    // Move back to cursor position
-    write_str("\x1b[1;0H");
 }
 
 fn show_help() {
@@ -292,8 +242,8 @@ fn open_file(filename: &str, editor: &mut Editor) -> bool {
     let fd = result as u32;
 
     // Read file contents
-    let mut read_buf = [0u8; MAX_LINE_LEN];
-    let mut line_start = 0;
+    let read_buf = [0u8; MAX_LINE_LEN];
+    let line_start = 0;
     let mut line_len = 0;
 
     loop {
@@ -514,7 +464,7 @@ fn run_editor(filename: Option<&str>) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 256];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
 
     // Find filename in payload

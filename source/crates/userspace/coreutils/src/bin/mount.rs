@@ -77,28 +77,6 @@ fn print_dec(mut n: i32) {
     }
 }
 
-/// Get mount information from VFS
-fn get_mounts() -> usize {
-    let mut m = RawMessage::zeroed();
-    m.set_m_type(callnr::VFS_STATVFS);
-    m.set_u32(4, 0); // root path pointer (unused by the stub)
-
-    // Pass a real fs-specific buffer for the statvfs reply.
-    let mut buf = [0u8; 128];
-    m.set_u32(8, buf.as_ptr() as u32);
-
-    if libsys::ipc::sendrec(VFS, &mut m).is_err() {
-        return 0;
-    }
-
-    let errno = m.get_u32(4) as i32;
-    if errno < 0 {
-        return 0;
-    }
-
-    // Just return 1 to indicate we have mounts
-    1
-}
 
 /// Call VFS_MOUNT.
 fn vfs_mount(fstype: &[u8], device: &[u8], mountpoint: &[u8], flags: u32) -> i32 {
@@ -126,20 +104,6 @@ fn vfs_mount(fstype: &[u8], device: &[u8], mountpoint: &[u8], flags: u32) -> i32
     msg.get_u32(4) as i32
 }
 
-/// Call VFS_UMOUNT.
-fn vfs_umount(mountpoint: &[u8]) -> i32 {
-    let mut msg = RawMessage::zeroed();
-    msg.set_m_type(callnr::VFS_UMOUNT);
-
-    // mountpoint path at offset 0 (up to 47 bytes)
-    let n = mountpoint.len().min(47);
-    msg.write_bytes(0, &mountpoint[..n]);
-
-    if libsys::ipc::sendrec(VFS, &mut msg).is_err() {
-        return -5; // EIO
-    }
-    msg.get_u32(4) as i32
-}
 
 /// Parse mount arguments from payload.
 fn parse_mount_args(payload: &[u8]) -> Option<(Option<&[u8]>, Option<&[u8]>, Option<&[u8]>, bool)> {
@@ -208,7 +172,7 @@ fn list_mounts() {
 /// Mount a single filesystem
 fn do_mount(fstype: &[u8], device: &[u8], mountpoint: &[u8]) -> i32 {
     // Parse flags
-    let mut flags: u32 = 0;
+    let flags: u32 = 0;
     
     // Common mount flags (simplified)
     let fstype_str = core::str::from_utf8(fstype).unwrap_or("");
@@ -233,8 +197,8 @@ fn do_mount(fstype: &[u8], device: &[u8], mountpoint: &[u8]) -> i32 {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 128];
-    let mut msg = RawMessage::zeroed();
-    unsafe { msg.read_bytes(0, &mut payload); }
+    let msg = RawMessage::zeroed();
+    msg.read_bytes(0, &mut payload);
 
     match parse_mount_args(&payload) {
         Some((None, None, None, true)) => {

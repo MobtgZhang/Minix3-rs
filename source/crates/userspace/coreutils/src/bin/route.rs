@@ -38,13 +38,9 @@ const NET: Endpoint = Endpoint::new(0x35);
 const TTY: Endpoint = Endpoint::new(0x32);
 
 // Network IOCTL requests
-const NET_IOCTL: u32 = 0x0005;
 const NET_ROUTE_ADD: u32 = 0x0010;
 const NET_ROUTE_DEL: u32 = 0x0011;
-const NET_ROUTE_GET: u32 = 0x0012;
-const NET_ROUTE_LIST: u32 = 0x0013;
 
-const NET_IOCTL_ROUTE: u32 = 0x300;
 
 /// Route entry
 #[derive(Debug)]
@@ -58,7 +54,6 @@ struct RouteEntry {
     /// Interface name
     iface: [u8; 16],
     /// Flags
-    flags: u32,
     /// Metric
     metric: u32,
 }
@@ -71,20 +66,11 @@ impl RouteEntry {
             gateway: [0; 4],
             prefix: 0,
             iface: [0; 16],
-            flags: 0,
             metric: 0,
         }
     }
     
-    /// Check if this is a default route
-    fn is_default(&self) -> bool {
-        self.prefix == 0
-    }
     
-    /// Check if this is a host route
-    fn is_host(&self) -> bool {
-        self.prefix == 32
-    }
 }
 
 /// Write a single character
@@ -130,36 +116,7 @@ fn write_dec(mut n: u64) {
     }
 }
 
-/// Write hexadecimal
-fn write_hex(mut val: u32) {
-    if val == 0 {
-        write_str("0x0");
-        return;
-    }
-    let mut buf = [0u8; 8];
-    let mut len = 0;
-    let hex_chars = b"0123456789ABCDEF";
-    while val > 0 && len < 8 {
-        buf[len] = hex_chars[(val & 0xF) as usize];
-        val >>= 4;
-        len += 1;
-    }
-    for i in (0..len).rev() {
-        write_byte(buf[i]);
-    }
-}
 
-/// Format MAC address
-fn format_mac(mac: &[u8; 6]) {
-    for (i, &b) in mac.iter().enumerate() {
-        if i > 0 {
-            write_byte(b':');
-        }
-        let hex = b"0123456789ABCDEF";
-        write_byte(hex[(b >> 4) as usize]);
-        write_byte(hex[(b & 0xF) as usize]);
-    }
-}
 
 /// Format IPv4 address
 fn format_ip(addr: &[u8; 4]) {
@@ -410,7 +367,7 @@ fn show_route(dest: &[u8; 4]) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 256];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
 
     let (cmd, _subcmd, entry) = parse_args(&payload);

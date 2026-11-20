@@ -10,6 +10,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use common::{Endpoint, RawMessage};
 use libsys::ipc as sysipc;
 
+#[cfg(test)]
+mod gzip;
+
 pub const VFS: Endpoint = Endpoint::new(0x14);
 pub const TTY: Endpoint = Endpoint::new(0x32);
 
@@ -43,6 +46,7 @@ unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
 }
 
+#[cfg(target_os = "none")]
 #[global_allocator]
 static ALLOC: BumpAllocator = BumpAllocator;
 

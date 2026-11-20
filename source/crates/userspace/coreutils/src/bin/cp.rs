@@ -141,7 +141,6 @@ fn do_stat(inode: u32) -> Option<FileStat> {
     
     Some(FileStat {
         mode: m.get_u32(12),
-        size: m.get_u64(16),
     })
 }
 
@@ -162,7 +161,7 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
         return entries;
     }
     
-    let count = m.get_u32(8) as usize;
+    let count = (m.get_u32(8) as usize).min(m.data.len() - 16);
     if count == 0 {
         return entries;
     }
@@ -171,17 +170,17 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
     m.read_bytes(12, &mut data);
     
     let mut pos = 0;
-    while pos + 8 < count {
+    while pos + 15 <= count {
         let inode = u32::from_le_bytes([data[pos], data[pos+1], data[pos+2], data[pos+3]]);
-        let offset = u64::from_le_bytes([data[pos+4], data[pos+5], data[pos+6], data[pos+7], data[pos+8], data[pos+9], data[pos+10], data[pos+11]]);
-        let reclen = u16::from_le_bytes([data[pos+12], data[pos+13]]);
+        let reclen = usize::from(u16::from_le_bytes([data[pos+12], data[pos+13]]));
         let name_len = data[pos+14];
-        
-        if reclen as usize > 15 && name_len > 0 && (name_len as usize) < 256 {
+
+        if reclen < 15 || reclen > count - pos {
+            break;
+        }
+        if name_len > 0 && usize::from(name_len) <= reclen - 15 {
             let mut entry = DirEntry {
                 inode,
-                offset,
-                reclen,
                 name_len,
                 name: [0u8; 256],
             };
@@ -189,10 +188,7 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
             entries.push(entry);
         }
         
-        if reclen == 0 {
-            break;
-        }
-        pos += reclen as usize;
+        pos += reclen;
     }
     
     entries
@@ -201,7 +197,6 @@ fn getdents(inode: u32) -> Vec<DirEntry> {
 #[derive(Debug)]
 struct FileStat {
     mode: u32,
-    size: u64,
 }
 
 impl FileStat {
@@ -213,10 +208,6 @@ impl FileStat {
         (self.mode & 0o170000) == 0o100000
     }
     
-    fn is_lnk(&self) -> bool {
-        (self.mode & 0o170000) == 0o120000
-    }
-    
     fn perms(&self) -> u32 {
         self.mode & 0o777
     }
@@ -224,8 +215,6 @@ impl FileStat {
 
 struct DirEntry {
     inode: u32,
-    offset: u64,
-    reclen: u16,
     name_len: u8,
     name: [u8; 256],
 }
@@ -369,7 +358,6 @@ fn copy_single_file(src: &str, dst: &str) -> bool {
     
     // Copy data
     let mut buf = [0u8; COPY_BUFFER_SIZE];
-    let mut total = 0u64;
     
     loop {
         let n = match vfs_read(src_fd, &mut buf) {
@@ -408,8 +396,6 @@ fn copy_single_file(src: &str, dst: &str) -> bool {
             write_line("'");
             return false;
         }
-        
-        total += n as u64;
     }
     
     vfs_close(src_fd);
@@ -491,7 +477,7 @@ fn copy_directory(src: &str, dst: &str, recursive: bool) -> bool {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 512];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
     
     let (recursive, _force, _interactive, files) = parse_args(&payload);

@@ -31,7 +31,6 @@ extern crate alloc;
 extern crate ucoreutils;
 use alloc::vec::Vec;
 
-use common::message::callnr;
 use common::{Endpoint, RawMessage};
 
 const VFS: Endpoint = Endpoint::new(0x14);
@@ -178,7 +177,7 @@ fn read_file(fd: u32, buf: &mut [u8]) -> Option<usize> {
 }
 
 /// Count lines, words, and bytes in a file
-fn count_file(fd: u32, show_lines: bool, show_words: bool, show_chars: bool) -> (u64, u64, u64) {
+fn count_file(fd: u32) -> (u64, u64, u64) {
     let mut buf = [0u8; BUFFER_SIZE];
     let mut lines: u64 = 0;
     let mut words: u64 = 0;
@@ -245,33 +244,34 @@ fn print_counts(show_lines: bool, show_words: bool, show_chars: bool,
 }
 
 /// Process a file
-fn wc_file(path: &str, show_lines: bool, show_words: bool, show_chars: bool) {
+fn wc_file(path: &str, show_lines: bool, show_words: bool, show_chars: bool) -> Option<(u64, u64, u64)> {
     let fd = match open_file(path) {
         Some(fd) => fd,
         None => {
             write_str("wc: cannot open '");
             write_str(path);
             write_line("' for reading");
-            return;
+            return None;
         }
     };
 
-    let (lines, words, chars) = count_file(fd, show_lines, show_words, show_chars);
+    let (lines, words, chars) = count_file(fd);
     close_file(fd);
 
     print_counts(show_lines, show_words, show_chars, lines, words, chars, Some(path));
+    Some((lines, words, chars))
 }
 
 /// Process stdin
 fn wc_stdin(show_lines: bool, show_words: bool, show_chars: bool) {
-    let (lines, words, chars) = count_file(0, show_lines, show_words, show_chars);
+    let (lines, words, chars) = count_file(0);
     print_counts(show_lines, show_words, show_chars, lines, words, chars, None);
 }
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 256];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
 
     let (show_lines, show_words, show_chars, files) = parse_args(&payload);
@@ -301,19 +301,11 @@ pub extern "C" fn _start() -> ! {
         let mut total_chars: u64 = 0;
 
         for file in &files {
-            let fd = match open_file(file) {
-                Some(fd) => fd,
-                None => continue,
-            };
-
-            let (lines, words, chars) = count_file(fd, show_lines, show_words, show_chars);
-            close_file(fd);
-
-            total_lines += lines;
-            total_words += words;
-            total_chars += chars;
-
-            print_counts(show_lines, show_words, show_chars, lines, words, chars, Some(file));
+            if let Some((lines, words, chars)) = wc_file(file, show_lines, show_words, show_chars) {
+                total_lines += lines;
+                total_words += words;
+                total_chars += chars;
+            }
         }
 
         // Print totals if multiple files

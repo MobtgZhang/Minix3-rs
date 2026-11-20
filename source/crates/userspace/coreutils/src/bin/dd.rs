@@ -100,8 +100,6 @@ struct DdConfig {
     count: usize,
     skip: usize,
     seek: usize,
-    skip_in: usize,
-    skip_out: usize,
     conv_lcase: bool,
     conv_ucase: bool,
     conv_ascii: bool,
@@ -130,8 +128,6 @@ impl DdConfig {
             count: 0,
             skip: 0,
             seek: 0,
-            skip_in: 0,
-            skip_out: 0,
             conv_lcase: false,
             conv_ucase: false,
             conv_ascii: false,
@@ -172,7 +168,6 @@ impl DdStats {
 fn parse_number(s: &str) -> Option<(u64, usize)> {
     let mut value: u64 = 0;
     let mut i = 0;
-    let mut multiplier: u64 = 1;
     
     while i < s.len() {
         let c = s.as_bytes()[i];
@@ -182,7 +177,7 @@ fn parse_number(s: &str) -> Option<(u64, usize)> {
         } else if c == b'*' || c == b'x' {
             // Multiplier follows
             let mult_str = &s[i+1..];
-            multiplier = parse_multiplier(mult_str)?;
+            let multiplier = parse_multiplier(mult_str)?;
             return Some((value * multiplier, i + 1));
         } else {
             // Could be a multiplier suffix
@@ -636,7 +631,7 @@ fn print_stats(stats: &DdStats, config: &DdConfig) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 512];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
     
     let config = parse_args(&payload);

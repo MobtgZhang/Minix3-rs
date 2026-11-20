@@ -31,7 +31,6 @@ extern crate alloc;
 extern crate ucoreutils;
 use alloc::vec::Vec;
 
-use common::message::callnr;
 use common::{Endpoint, RawMessage};
 
 const VFS: Endpoint = Endpoint::new(0x14);
@@ -274,7 +273,7 @@ fn head_stdin(n: usize) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 256];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
 
     let (lines, files) = parse_args(&payload);

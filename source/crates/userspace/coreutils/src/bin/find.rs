@@ -27,12 +27,12 @@ unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
 }
 
 use core::ffi::CStr;
-use log::{error, info};
+use log::error;
 
 extern crate alloc;
 // Pull in the crate lib so its `#[global_allocator]` is linked into this bin.
 extern crate ucoreutils;
-use alloc::{vec::Vec, string::String, format};
+use alloc::vec::Vec;
 
 use common::message::callnr;
 use common::{Endpoint, RawMessage};
@@ -63,30 +63,11 @@ fn write_line(s: &str) {
     write_byte(b'\n');
 }
 
-fn write_dec(mut n: u64) {
-    if n == 0 {
-        write_byte(b'0');
-        return;
-    }
-    let mut buf = [0u8; 24];
-    let mut i = 0;
-    while n > 0 {
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        i += 1;
-    }
-    while i > 0 {
-        i -= 1;
-        write_byte(buf[i]);
-    }
-}
 
 /// File metadata as returned by VFS_STAT.
 #[derive(Debug, Default)]
 struct FileStat {
     st_mode: u32,
-    st_size: u64,
-    st_mtime: u64,
 }
 
 /// Open a directory via VFS_OPEN.
@@ -144,8 +125,6 @@ fn get_stat(path: &[u8], _follow_links: bool) -> Result<FileStat, i32> {
     if r < 0 { return Err(r); }
     Ok(FileStat {
         st_mode: m.get_u32(12),
-        st_size: m.get_u64(32),
-        st_mtime: m.get_u64(64),
     })
 }
 
@@ -182,10 +161,6 @@ const MAX_DEPTH: usize = 256;
 enum FindAction {
     /// Print the filename
     Print,
-    /// Execute a command
-    Exec,
-    /// Print with format
-    PrintF,
 }
 
 /// Find options
@@ -197,8 +172,6 @@ struct FindOptions {
     ignore_case: bool,
     /// Max depth
     max_depth: usize,
-    /// Print directories
-    print_dirs: bool,
     /// Name pattern
     name: Option<Vec<u8>>,
     /// Type filter
@@ -213,7 +186,6 @@ impl FindOptions {
             follow_links: false,
             ignore_case: false,
             max_depth: MAX_DEPTH,
-            print_dirs: false,
             name: None,
             type_filter: None,
             action: FindAction::Print,

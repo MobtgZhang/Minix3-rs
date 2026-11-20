@@ -31,7 +31,6 @@ extern crate alloc;
 extern crate ucoreutils;
 use alloc::vec::Vec;
 
-use common::message::callnr;
 use common::{Endpoint, RawMessage};
 
 const VFS: Endpoint = Endpoint::new(0x14);
@@ -193,7 +192,7 @@ fn symlink(target: &str, link_path: &str) -> bool {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 512];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
 
     let (symbolic, files) = parse_args(&payload);
@@ -201,23 +200,7 @@ pub extern "C" fn _start() -> ! {
     if files.len() < 2 {
         write_line("ln: missing operand");
         write_line("Usage: ln [-s] source... dest");
-        loop {
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "aarch64")]
-unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "riscv64")]
-unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "loongarch64")]
-unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-        }
+        libsys::syscall::sys_exit(1);
     }
 
     let source = files[0];
@@ -229,21 +212,5 @@ unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
         link(source, dest)
     };
 
-    loop {
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "aarch64")]
-unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "riscv64")]
-unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
-#[cfg(target_arch = "loongarch64")]
-unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
-    }
+    libsys::syscall::sys_exit(i32::from(!success))
 }

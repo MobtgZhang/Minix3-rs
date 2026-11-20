@@ -34,46 +34,13 @@ use alloc::vec::Vec;
 use common::{Endpoint, RawMessage};
 
 const TTY: Endpoint = Endpoint::new(0x32);
-const NET: Endpoint = Endpoint::new(0x35);
 
 const NET_WRITE: u32 = 0x0004;
-const NET_READ: u32 = 0x0003;
 
 const ICMP_ECHO_REQUEST: u8 = 8;
-const ICMP_ECHO_REPLY: u8 = 0;
 
-/// ICMP header
-#[repr(C)]
-struct IcmpHeader {
-    icmp_type: u8,
-    code: u8,
-    checksum: u16,
-    identifier: u16,
-    sequence: u16,
-}
 
-/// Ethernet header
-#[repr(C)]
-struct EthHeader {
-    dst: [u8; 6],
-    src: [u8; 6],
-    ether_type: [u8; 2],
-}
 
-/// IPv4 header
-#[repr(C)]
-struct IpHeader {
-    version_ihl: u8,
-    tos: u8,
-    len: [u8; 2],
-    id: [u8; 2],
-    frag: [u8; 2],
-    ttl: u8,
-    proto: u8,
-    checksum: u16,
-    src: [u8; 4],
-    dst: [u8; 4],
-}
 
 fn write_byte(b: u8) {
     let mut m = RawMessage::zeroed();
@@ -178,32 +145,6 @@ fn parse_ip(s: &str) -> Option<[u8; 4]> {
     Some(addr)
 }
 
-/// Build ICMP echo request packet
-fn build_icmp_packet(id: u16, seq: u16, payload_size: usize) -> [u8; 64] {
-    let mut packet = [0u8; 64];
-    
-    packet[0] = ICMP_ECHO_REQUEST; // Type
-    packet[1] = 0; // Code
-    // Checksum will be filled later
-    packet[2] = 0;
-    packet[3] = 0;
-    packet[4] = (id >> 8) as u8;
-    packet[5] = (id & 0xFF) as u8;
-    packet[6] = (seq >> 8) as u8;
-    packet[7] = (seq & 0xFF) as u8;
-    
-    // Fill payload with pattern
-    for i in 8..payload_size.min(64) {
-        packet[i] = (i as u8) + b'A';
-    }
-    
-    // Calculate checksum
-    let checksum = icmp_checksum(&packet[..payload_size]);
-    packet[2] = (checksum >> 8) as u8;
-    packet[3] = (checksum & 0xFF) as u8;
-    
-    packet
-}
 
 /// Build Ethernet + IP + ICMP packet
 fn build_ping_packet(dst_ip: &[u8; 4], id: u16, seq: u16) -> [u8; 98] {
@@ -328,7 +269,7 @@ fn parse_args(payload: &[u8]) -> (Option<[u8; 4]>, usize) {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 256];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
 
     let (ip, count) = parse_args(&payload);

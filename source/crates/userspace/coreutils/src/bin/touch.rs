@@ -48,7 +48,6 @@ const PM: Endpoint = Endpoint::new(0x12);
 const TTY: Endpoint = Endpoint::new(0x32);
 
 // File access flags (Minix/ush convention).
-const O_RDONLY: u32 = 0;
 const O_WRONLY: u32 = 1;
 const O_CREAT: u32 = 0o100;
 const O_TRUNC: u32 = 0o200;
@@ -138,12 +137,12 @@ fn parse_touch_time(s: &str) -> Option<Timestamp> {
     let (year, month, day, hour, minute) = match main.len() {
         8 => {
             // MMDDhhmm – use the current year.
-            let (y, mo, d) = civil_from_days(now as i64 / 86400);
+            let (year, ..) = civil_from_days(now as i64 / 86400);
             let month: u32 = main[0..2].parse().ok()?;
             let day: u32 = main[2..4].parse().ok()?;
             let hour: u32 = main[4..6].parse().ok()?;
             let minute: u32 = main[6..8].parse().ok()?;
-            (y, mo, d, hour, minute)
+            (year, month, day, hour, minute)
         }
         10 => {
             // YYMMDDhhmm – years 2000..2099.
@@ -291,11 +290,6 @@ fn write_err(s: &str) {
     write_str(s);
 }
 
-fn write_err_line(s: &str) {
-    write_err(s);
-    write_byte(b'\n');
-}
-
 fn write_byte(b: u8) {
     let mut m = RawMessage::zeroed();
     m.set_m_type(0x0004);
@@ -384,8 +378,8 @@ fn touch_file(path: &str, options: &TouchOptions<'_>) -> bool {
     // Resolve the timestamps to set.
     let mut actime = options.time.unwrap_or_else(time_now);
     let mut mtime = actime;
-    let mut set_atime = !options.mtime_only;
-    let mut set_mtime = !options.atime_only;
+    let set_atime = !options.mtime_only;
+    let set_mtime = !options.atime_only;
 
     if let Some(ref_file) = options.ref_file {
         match stat_times(ref_file) {
@@ -470,7 +464,7 @@ unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 512];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
 
     let options = match parse_args(&payload) {

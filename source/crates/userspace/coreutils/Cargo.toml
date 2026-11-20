@@ -5,19 +5,19 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "ls"
+name = "coreutils-ls"
 path = "src/bin/ls.rs"
 
 [[bin]]
-name = "cat"
+name = "coreutils-cat"
 path = "src/bin/cat.rs"
 
 [[bin]]
-name = "ps"
+name = "coreutils-ps"
 path = "src/bin/ps.rs"
 
 [[bin]]
-name = "mkdir"
+name = "coreutils-mkdir"
 path = "src/bin/mkdir.rs"
 
 [[bin]]
@@ -25,47 +25,47 @@ name = "mount"
 path = "src/bin/mount.rs"
 
 [[bin]]
-name = "kill"
+name = "coreutils-kill"
 path = "src/bin/kill.rs"
 
 [[bin]]
-name = "pwd"
+name = "coreutils-pwd"
 path = "src/bin/pwd.rs"
 
 [[bin]]
-name = "touch"
+name = "coreutils-touch"
 path = "src/bin/touch.rs"
 
 [[bin]]
-name = "ln"
+name = "coreutils-ln"
 path = "src/bin/ln.rs"
 
 [[bin]]
-name = "rmdir"
+name = "coreutils-rmdir"
 path = "src/bin/rmdir.rs"
 
 [[bin]]
-name = "head"
+name = "coreutils-head"
 path = "src/bin/head.rs"
 
 [[bin]]
-name = "tail"
+name = "coreutils-tail"
 path = "src/bin/tail.rs"
 
 [[bin]]
-name = "wc"
+name = "coreutils-wc"
 path = "src/bin/wc.rs"
 
 [[bin]]
-name = "cp"
+name = "coreutils-cp"
 path = "src/bin/cp.rs"
 
 [[bin]]
-name = "mv"
+name = "coreutils-mv"
 path = "src/bin/mv.rs"
 
 [[bin]]
-name = "rm"
+name = "coreutils-rm"
 path = "src/bin/rm.rs"
 
 [[bin]]
@@ -73,7 +73,7 @@ name = "dd"
 path = "src/bin/dd.rs"
 
 [[bin]]
-name = "chmod"
+name = "coreutils-chmod"
 path = "src/bin/chmod.rs"
 
 [[bin]]
@@ -114,10 +114,12 @@ path = "src/bin/awk.rs"
 
 [dependencies]
 common = { workspace = true }
-ipc = { workspace = true }
+crc32fast = { version = "1.5", default-features = false }
 libsys = { workspace = true }
 log = { workspace = true }
-cfg-if = { workspace = true }
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+rapplets = { path = "../applets" }
+ulib = { path = "../ulib" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

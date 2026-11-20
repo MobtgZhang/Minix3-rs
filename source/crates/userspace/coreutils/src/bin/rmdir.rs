@@ -31,7 +31,6 @@ extern crate alloc;
 extern crate ucoreutils;
 use alloc::{vec::Vec, string::String};
 
-use common::message::callnr;
 use common::{Endpoint, RawMessage};
 
 const VFS: Endpoint = Endpoint::new(0x14);
@@ -154,7 +153,7 @@ fn rmdir_parents(path: &str) -> bool {
         components.push(&path[start..]);
     }
 
-    let mut success = true;
+    let success = true;
 
     // Remove from deepest to shallowest
     for i in (0..components.len()).rev() {
@@ -180,7 +179,7 @@ fn rmdir_parents(path: &str) -> bool {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let mut payload = [0u8; 256];
-    let mut msg = RawMessage::zeroed();
+    let msg = RawMessage::zeroed();
     msg.read_bytes(0, &mut payload);
 
     let (parents, dirs) = parse_args(&payload);
