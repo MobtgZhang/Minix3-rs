@@ -10,7 +10,7 @@
 
 use common::info;
 use alloc::vec::Vec;
-use crate::{AudioDeviceType, AudioCaps, AudioDevice, AudioBuffer, AudioState, STATE};
+use crate::AudioBuffer;
 
 /// AC97 mixer registers
 mod ac97_reg {
@@ -345,7 +345,7 @@ pub mod hda_verb {
     
     // Pin EAPD
     pub const PIN_EAPD_BTL: u16 = 0x08;
-    pub const PIN_EAPD_LR_swap: u16 = 0x04;
+    pub const PIN_EAPD_LR_SWAP: u16 = 0x04;
 }
 
 /// Audio format configuration
@@ -579,10 +579,12 @@ pub enum DmaMode {
 }
 
 /// ISA DMA controller
+#[cfg(target_arch = "x86_64")]
 pub struct IsaDma {
     pub page_registers: [u8; 8],
 }
 
+#[cfg(target_arch = "x86_64")]
 impl IsaDma {
     /// Read DMA address for channel
     pub fn get_address(channel: u8) -> u32 {
@@ -646,7 +648,7 @@ impl IsaDma {
     }
 
     /// Set DMA mode
-    pub fn set_mode(channel: u8, mode: DmaMode, auto_init: bool, direction_read: bool) {
+    pub fn set_mode(channel: u8, mode: DmaMode, auto_init: bool) {
         let mode_bits = match mode {
             DmaMode::Read => 0x44,
             DmaMode::Write => 0x48,
@@ -686,6 +688,7 @@ impl IsaDma {
 
 // I/O port operations for DMA
 #[inline(always)]
+#[cfg(target_arch = "x86_64")]
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
     unsafe {
@@ -700,6 +703,7 @@ unsafe fn inb(port: u16) -> u8 {
 }
 
 #[inline(always)]
+#[cfg(target_arch = "x86_64")]
 unsafe fn outb(port: u16, value: u8) {
     unsafe {
     core::arch::asm!(

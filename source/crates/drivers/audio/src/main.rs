@@ -209,6 +209,7 @@ pub enum AudioDeviceType {
 }
 
 /// AC97 codec state
+#[cfg(target_arch = "x86_64")]
 #[derive(Debug)]
 pub struct Ac97Codec {
     pub base_io: u16,
@@ -219,6 +220,7 @@ pub struct Ac97Codec {
     pub supports_spdif: bool,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Ac97Codec {
     pub fn new(base_io: u16) -> Self {
         Self {
@@ -418,6 +420,7 @@ struct AudioState {
     device_type: AudioDeviceType,
     base_io: u16,
     present: bool,
+    #[cfg(target_arch = "x86_64")]
     ac97: Option<Ac97Codec>,
     hda: Option<HdaCodec>,
     buffers: [Option<AudioBuffer>; 16],
@@ -432,6 +435,7 @@ impl AudioState {
             device_type: AudioDeviceType::None,
             base_io: 0,
             present: false,
+            #[cfg(target_arch = "x86_64")]
             ac97: None,
             hda: None,
             buffers: [const { None }; 16],
@@ -439,6 +443,7 @@ impl AudioState {
     }
 
     /// Initialize audio subsystem - probe for audio controllers
+    #[cfg(target_arch = "x86_64")]
     fn init(&mut self) {
         // PCI configuration ports
         const PCI_ADDR: u16 = 0xCF8;
@@ -498,6 +503,7 @@ impl AudioState {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn detect_ac97(&mut self, base_io: u16) -> bool {
         let mut codec = Ac97Codec::new(base_io);
         if codec.detect() {
@@ -515,8 +521,6 @@ impl AudioState {
     }
 
     fn detect_hda(&mut self, mem_base: usize) -> bool {
-        let mut codec = HdaCodec::new(mem_base);
-        
         // Read HDA capabilities
         let gcap = hda_read(mem_base, HDA_GCAP);
         let num_codecs = (gcap >> 8) & 0x0F;
@@ -582,14 +586,17 @@ fn hda_read_codec(base: usize, codec: u8) -> u32 {
 
 // ─── PCI helper functions ─────────────────────────────────────────────────
 
+#[cfg(target_arch = "x86_64")]
 fn pci_read_config_default(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8) -> u32 {
     pci_read_config_reg(addr_port, data_port, bus, dev, func, 0)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn pci_read_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
     pci_read_config_reg(addr_port, data_port, bus, dev, func, reg)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn pci_read_config_reg(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
     let address = 0x80000000u32
         | ((bus as u32) << 16)
@@ -605,20 +612,7 @@ fn pci_read_config_reg(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u
 
 // ─── I/O Port Operations ─────────────────────────────────────────────────
 
-#[inline(always)]
-unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-    core::arch::asm!(
-        "inb %dx, %al",
-        out("al") value,
-        in("dx") port,
-        options(att_syntax, nomem, nostack, preserves_flags)
-    );
-    }
-    value
-}
-
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn inw(port: u16) -> u16 {
     let value: u16;
@@ -633,18 +627,7 @@ unsafe fn inw(port: u16) -> u16 {
     value
 }
 
-#[inline(always)]
-unsafe fn outb(port: u16, value: u8) {
-    unsafe {
-    core::arch::asm!(
-        "outb %al, %dx",
-        in("dx") port,
-        in("al") value,
-        options(att_syntax, nomem, nostack, preserves_flags)
-    );
-    }
-}
-
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn outw(port: u16, value: u16) {
     unsafe {
@@ -657,6 +640,7 @@ unsafe fn outw(port: u16, value: u16) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn outl(port: u16, value: u32) {
     unsafe {
@@ -669,6 +653,7 @@ unsafe fn outl(port: u16, value: u32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn inl(port: u16) -> u32 {
     let value: u32;
@@ -789,27 +774,21 @@ fn audio_getstat() -> RawMessage {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     info!("audio: audio driver starting (endpoint {:?})", AUDIO_ENDPOINT);
-    
-    // Probe for audio controllers
-    let mut state = STATE.lock();
-    state.init();
-    
-    if state.present {
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        init_allocator();
+        let mut state = STATE.lock();
+        state.init();
         match state.device_type {
-            AudioDeviceType::Ac97 => {
-                info!("audio: AC97 audio ready");
-            }
-            AudioDeviceType::Hda => {
-                info!("audio: HDA audio ready");
-            }
-            AudioDeviceType::None => {
-                info!("audio: no audio controller found");
-            }
+            AudioDeviceType::Ac97 => info!("audio: AC97 audio ready"),
+            AudioDeviceType::Hda => info!("audio: HDA audio ready"),
+            AudioDeviceType::None => info!("audio: no audio controller found"),
         }
-    } else {
-        info!("audio: no audio controller detected");
     }
-    
+    #[cfg(not(target_arch = "x86_64"))]
+    info!("audio: user-space PCI transport is not configured on this platform");
+
     run_server(handle)
 }
 
@@ -817,6 +796,10 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
     let call = msg.m_type();
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(call);
+    if !STATE.lock().present {
+        reply.set_u32(4, Error::NoDev.errno() as u32);
+        return Some(reply);
+    }
 
     match call {
         0x0001 => {

@@ -256,27 +256,30 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             reply.set_u32(4, val);
         }
         REQ_WRITE => {
-            // Write arbitrary PCI config register
-            let bus = msg.get_u32(4) as u8;
-            let dev = msg.get_u32(8) as u8;
-            let func = msg.get_u32(12) as u8;
-            let reg = msg.get_u32(16) as u8;
-            let val = msg.get_u32(20);
+            // Write arbitrary PCI config register (x86 ports only; other
+            // architectures reach the kernel PCI backend directly).
             #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-            unsafe { pci_write_config(bus, dev, func, reg, val); }
+            {
+                let bus = msg.get_u32(4) as u8;
+                let dev = msg.get_u32(8) as u8;
+                let func = msg.get_u32(12) as u8;
+                let reg = msg.get_u32(16) as u8;
+                let val = msg.get_u32(20);
+                unsafe { pci_write_config(bus, dev, func, reg, val); }
+            }
             reply.set_m_type(REQ_WRITE);
             reply.set_u32(4, 0);
         }
         REQ_FIRST => {
             // Find the first valid device
-            let mut found = false;
-            let mut result_bus = 0u8;
-            let mut result_dev = 0u8;
-            let mut result_func = 0u8;
-            let mut result_id = 0u32;
-
             #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-            {
+            let (found, result_bus, result_dev, result_func, result_id) = {
+                let mut found = false;
+                let mut result_bus = 0u8;
+                let mut result_dev = 0u8;
+                let mut result_func = 0u8;
+                let mut result_id = 0u32;
+
                 for bus in 0u8..255 {
                     for dev in 0u8..32 {
                         let id = pci_get_ids(bus, dev, 0);
@@ -293,7 +296,11 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                         break;
                     }
                 }
-            }
+                (found, result_bus, result_dev, result_func, result_id)
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+            let (found, result_bus, result_dev, result_func, result_id) =
+                (false, 0u8, 0u8, 0u8, 0u32);
 
             reply.set_m_type(REQ_FIRST);
             reply.set_u32(4, result_bus as u32);
@@ -334,16 +341,16 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
         }
         REQ_FIND_DEV => {
             // Find a specific vendor:device combination
-            let vendor = msg.get_u32(4) as u16;
-            let device = msg.get_u32(8) as u16;
-
-            let mut found = false;
-            let mut result_bus = 0u8;
-            let mut result_dev = 0u8;
-            let mut result_func = 0u8;
-
             #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-            {
+            let (found, result_bus, result_dev, result_func) = {
+                let vendor = msg.get_u32(4) as u16;
+                let device = msg.get_u32(8) as u16;
+
+                let mut found = false;
+                let mut result_bus = 0u8;
+                let mut result_dev = 0u8;
+                let mut result_func = 0u8;
+
                 'search: for bus in 0u8..255 {
                     for dev in 0u8..32 {
                         for func in 0u8..8 {
@@ -369,7 +376,10 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                         }
                     }
                 }
-            }
+                (found, result_bus, result_dev, result_func)
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+            let (found, result_bus, result_dev, result_func) = (false, 0u8, 0u8, 0u8);
 
             reply.set_m_type(REQ_FIND_DEV);
             reply.set_u32(4, result_bus as u32);
@@ -414,16 +424,19 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
             reply.set_u32(4, val);
         }
         ATTR_W32 => {
-            // Write a 32-bit BAR register
-            let bus = msg.get_u32(4) as u8;
-            let dev = msg.get_u32(8) as u8;
-            let func = msg.get_u32(12) as u8;
-            let bar_idx = msg.get_u32(16);
-            let val = msg.get_u32(20);
-
-            let reg = 0x10 + (bar_idx * 4) as u8;
+            // Write a 32-bit BAR register (x86 ports only; other
+            // architectures reach the kernel PCI backend directly).
             #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-            unsafe { pci_write_config(bus, dev, func, reg, val); }
+            {
+                let bus = msg.get_u32(4) as u8;
+                let dev = msg.get_u32(8) as u8;
+                let func = msg.get_u32(12) as u8;
+                let bar_idx = msg.get_u32(16);
+                let val = msg.get_u32(20);
+
+                let reg = 0x10 + (bar_idx * 4) as u8;
+                unsafe { pci_write_config(bus, dev, func, reg, val); }
+            }
 
             reply.set_m_type(ATTR_W32);
             reply.set_u32(4, 0);

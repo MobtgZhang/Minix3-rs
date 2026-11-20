@@ -21,14 +21,12 @@ use common::info;
 
 // Re-export constants from main
 pub use crate::{
-    USB_ENDPOINT, USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH, USB_SPEED_SUPER,
-    USB_XFER_CONTROL, USB_XFER_BULK, USB_XFER_INTERRUPT, USB_XFER_ISOCHRONOUS,
-    USB_REQUEST_TYPE_DIR_IN, USB_REQUEST_TYPE_DIR_OUT,
+    USB_SPEED_LOW, USB_SPEED_FULL, USB_SPEED_HIGH,
+    USB_REQUEST_TYPE_DIR_IN,
     USB_REQUEST_TYPE_TYPE_STANDARD, USB_REQUEST_TYPE_RECIP_DEVICE,
     USB_REQ_GET_DESCRIPTOR, USB_REQ_SET_ADDRESS, USB_REQ_SET_CONFIGURATION,
-    USB_DESC_TYPE_DEVICE, USB_DESC_TYPE_CONFIG, USB_DESC_TYPE_INTERFACE, USB_DESC_TYPE_ENDPOINT,
-    ControllerType, UsbDevice, UsbDeviceAddr, UsbSetup, UsbDeviceDesc, UsbConfigDesc,
-    UsbInterfaceDesc, UsbEndpointDesc, UsbRequest, UsbResult, STATE,
+    USB_DESC_TYPE_DEVICE, USB_DESC_TYPE_CONFIG, UsbDevice, UsbSetup, UsbDeviceDesc, UsbConfigDesc,
+    UsbInterfaceDesc, UsbEndpointDesc,
 };
 
 /// EHCI Transfer Descriptor (qTD) - 32 bytes, must be 32-byte aligned
@@ -191,7 +189,7 @@ impl EhciQh {
         // In QH, device info is in buffer_page_0
         let dev_bits = ((address as u32) & 0x7F) << 0;
         let ep_bits = ((endpoint as u32) & 0x0F) << 8;
-        let mps_bits = (((max_packet as u32) & 0x3FF) << 16);
+        let mps_bits = ((max_packet as u32) & 0x3FF) << 16;
         let nak_bits = ((nak_reload as u32) & 0x0F) << 28;
         self.buffer_page_0 = dev_bits | ep_bits | mps_bits | nak_bits;
     }
@@ -352,7 +350,7 @@ impl EhciTransferEngine {
         let frame_list = dma_base as *mut EhciFrameListEntry;
 
         // Async QH after frame list
-        let async_qh = unsafe { (dma_base + 4096) as *mut EhciQh };
+        let async_qh = (dma_base + 4096) as *mut EhciQh;
 
         Self {
             dma,
@@ -400,7 +398,7 @@ impl EhciTransferEngine {
         }
 
         let offset = 4096 + 64 + self.qh_count * 64; // After frame list and async QH
-        let ptr = unsafe { (self.dma_base + offset) as *mut EhciQh };
+        let ptr = (self.dma_base + offset) as *mut EhciQh;
 
         unsafe {
             core::ptr::write_volatile(ptr, EhciQh::new());
@@ -419,7 +417,7 @@ impl EhciTransferEngine {
         }
 
         let offset = 4096 + 64 + 32 * 64 + self.td_count * 32; // After QH pool
-        let ptr = unsafe { (self.dma_base + offset) as *mut EhciTd };
+        let ptr = (self.dma_base + offset) as *mut EhciTd;
 
         unsafe {
             core::ptr::write_volatile(ptr, EhciTd::new());
@@ -585,11 +583,8 @@ impl EhciTransferEngine {
     }
 
     /// Wait for transfer to complete
-    pub fn wait_completion(&self, qh: *const EhciQh, timeout_ms: u32) -> Result<u32, i32> {
-        let start = unsafe { core::ptr::read_volatile(&timeout_ms) };
-        let mut remaining = timeout_ms * 1000;
-
-        loop {
+    pub fn wait_completion(&self, qh: *const EhciQh, poll_budget: u32) -> Result<u32, i32> {
+        for _ in 0..poll_budget {
             unsafe {
                 let qh_ref = &*qh;
 
@@ -620,11 +615,9 @@ impl EhciTransferEngine {
                 }
             }
 
-            remaining -= 1000;
-            if remaining == 0 {
-                return Err(Error::TimedOut.errno() as i32);
-            }
+            core::hint::spin_loop();
         }
+        Err(Error::TimedOut.errno())
     }
 }
 

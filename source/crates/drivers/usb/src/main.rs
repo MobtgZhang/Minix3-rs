@@ -530,21 +530,7 @@ pub enum ControllerType {
 
 // ─── I/O Port Operations ─────────────────────────────────────────────────
 
-/// Read from I/O port
-#[inline(always)]
-unsafe fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        core::arch::asm!(
-            "inb %dx, %al",
-            out("al") value,
-            in("dx") port,
-            options(att_syntax, nomem, nostack, preserves_flags)
-        );
-    }
-    value
-}
-
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn inw(port: u16) -> u16 {
     let value: u16;
@@ -559,18 +545,7 @@ unsafe fn inw(port: u16) -> u16 {
     value
 }
 
-#[inline(always)]
-unsafe fn outb(port: u16, value: u8) {
-    unsafe {
-        core::arch::asm!(
-            "outb %al, %dx",
-            in("dx") port,
-            in("al") value,
-            options(att_syntax, nomem, nostack, preserves_flags)
-        );
-    }
-}
-
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn outw(port: u16, value: u16) {
     unsafe {
@@ -583,6 +558,7 @@ unsafe fn outw(port: u16, value: u16) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn inl(port: u16) -> u32 {
     unsafe {
@@ -597,6 +573,7 @@ unsafe fn inl(port: u16) -> u32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn outl(port: u16, value: u32) {
     unsafe {
@@ -742,6 +719,7 @@ impl UhciQh {
 // ─── USB Message Handlers ─────────────────────────────────────────────────
 
 /// Initialize USB subsystem - probe for controllers
+#[cfg(target_arch = "x86_64")]
 fn usb_init() {
     // PCI configuration ports
     const PCI_ADDR: u16 = 0xCF8;
@@ -862,9 +840,6 @@ fn ehci_init(io_base: u16) {
     let eecp = (hcc_params >> 8) & 0xFF;
     info!("usb:   extended capabilities: 0x{:02x}", eecp);
     
-    // Operational registers base
-    let op_base = io_base + cap_length as u16;
-    
     // Reset controller
     info!("usb:   resetting EHCI...");
     ehci_write_op(io_base, EHCI_USBCMD, EHCI_CMD_HCRESET);
@@ -983,9 +958,8 @@ fn xhci_init(mem_base: usize) {
     info!("usb:   doorbell base: 0x{:08x}", db_base);
     
     // Set USBCMD - Run/Stop
-    let usbcmd_off = (cap_length + 0x00) as usize;
     unsafe {
-        core::ptr::write_volatile((op_base + 0x00) as *mut u32, 0x00000001);
+        core::ptr::write_volatile(op_base as *mut u32, 0x00000001);
     }
     
     // Clear USBSTS
@@ -997,6 +971,7 @@ fn xhci_init(mem_base: usize) {
 }
 
 /// Initialize UHCI controller
+#[cfg(target_arch = "x86_64")]
 fn uhci_init(io_base: u16) {
     info!("usb: initializing UHCI at I/O 0x{:04x}", io_base);
     
@@ -1055,7 +1030,7 @@ fn uhci_init(io_base: u16) {
 static FRAME_LIST: [u32; 1024] = [0; 1024];
 
 /// Global USB driver state shared by the message handler and controllers.
-pub static STATE: spin::Mutex<UsbState> = spin::Mutex::new(UsbState::new());
+static STATE: spin::Mutex<UsbState> = spin::Mutex::new(UsbState::new());
 
 fn allocate_frame_list() -> u32 {
     FRAME_LIST.as_ptr() as u32
@@ -1072,12 +1047,12 @@ fn ehci_read_cap(io_base: u16, offset: u32) -> u32 {
 
 fn ehci_read_op(io_base: u16, offset: u32) -> u32 {
     // For simplicity, assume operational registers are after capability length
-    let cap_length = ehci_read_cap(io_base, EHCI_CAP_LENGTH) as usize;
-    ehci_read_cap(io_base, offset + cap_length as u32)
+    let cap_length = ehci_read_cap(io_base, EHCI_CAP_LENGTH) & 0xff;
+    ehci_read_cap(io_base, offset + cap_length)
 }
 
 fn ehci_write_op(io_base: u16, offset: u32, value: u32) {
-    let cap_length = ehci_read_cap(io_base, EHCI_CAP_LENGTH) as usize;
+    let cap_length = (ehci_read_cap(io_base, EHCI_CAP_LENGTH) & 0xff) as usize;
     let addr = io_base as usize + cap_length + offset as usize;
     unsafe {
         core::ptr::write_volatile(addr as *mut u32, value);
@@ -1086,14 +1061,17 @@ fn ehci_write_op(io_base: u16, offset: u32, value: u32) {
 
 // ─── PCI helper functions ─────────────────────────────────────────────────
 
+#[cfg(target_arch = "x86_64")]
 fn pci_read_config_default(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8) -> u32 {
     pci_read_config_extended(addr_port, data_port, bus, dev, func, 0)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn pci_read_config(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
     pci_read_config_extended(addr_port, data_port, bus, dev, func, reg)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn pci_read_config_extended(addr_port: u16, data_port: u16, bus: u8, dev: u8, func: u8, reg: u8) -> u32 {
     let address = 0x80000000u32
         | ((bus as u32) << 16)
@@ -1107,34 +1085,6 @@ fn pci_read_config_extended(addr_port: u16, data_port: u16, bus: u8, dev: u8, fu
     }
 }
 
-fn handle_open(_msg: &RawMessage) -> RawMessage {
-    let mut reply = RawMessage::zeroed();
-    reply.set_m_type(0x0001);
-    reply.set_u32(4, 0);
-    reply
-}
-
-fn handle_close(msg: &RawMessage) -> RawMessage {
-    let mut reply = RawMessage::zeroed();
-    reply.set_m_type(0x0002);
-    reply.set_u32(4, 0);
-    reply
-}
-
-fn handle_read(msg: &RawMessage) -> RawMessage {
-    let mut reply = RawMessage::zeroed();
-    reply.set_m_type(0x0003);
-    reply.set_u32(4, 0);
-    reply
-}
-
-fn handle_write(msg: &RawMessage) -> RawMessage {
-    let mut reply = RawMessage::zeroed();
-    reply.set_m_type(0x0004);
-    reply.set_u32(4, 0);
-    reply
-}
-
 fn handle_ioctl(msg: &RawMessage) -> RawMessage {
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(0x0005);
@@ -1144,14 +1094,14 @@ fn handle_ioctl(msg: &RawMessage) -> RawMessage {
     match request {
         0x100 => {
             // Get device count
-            let mut state = STATE.lock();
+            let state = STATE.lock();
             let count = state.devices.iter().filter(|d| d.is_some()).count() as u32;
             reply.set_u32(8, count);
         }
         0x101 => {
             // Get device info (by index)
             let idx = msg.get_u32(8) as usize;
-            let mut state = STATE.lock();
+            let state = STATE.lock();
             if idx < 128 {
                 if let Some(ref dev) = state.devices[idx] {
                     reply.set_u32(8, dev.address as u32);
@@ -1165,12 +1115,12 @@ fn handle_ioctl(msg: &RawMessage) -> RawMessage {
         }
         0x200 => {
             // Controller present
-            let mut state = STATE.lock();
+            let state = STATE.lock();
             reply.set_u32(8, if state.present { 1 } else { 0 });
         }
         0x201 => {
             // Controller type
-            let mut state = STATE.lock();
+            let state = STATE.lock();
             reply.set_u32(8, match state.controller_type {
                 ControllerType::None => 0,
                 ControllerType::Uhci => 1,
@@ -1186,42 +1136,29 @@ fn handle_ioctl(msg: &RawMessage) -> RawMessage {
         }
         0x300 => {
             // Reset controller
-            let mut state = STATE.lock();
+            let state = STATE.lock();
             match state.controller_type {
                 ControllerType::Ehci => {
                     ehci_init(state.base_io);
                 }
+                #[cfg(target_arch = "x86_64")]
                 ControllerType::Uhci => {
                     uhci_init(state.base_io);
                 }
-                _ => {}
+                _ => {
+                    reply.set_u32(4, Error::NoDev.errno() as u32);
+                    return reply;
+                }
             }
             reply.set_u32(8, 0);
         }
         0x301 => {
-            // Get port status
-            let port = msg.get_u32(8) as usize;
-            let state = STATE.lock();
-            if port < 16 {
-                // Simplified port status
-                reply.set_u32(8, 0x10001); // Connected + enabled
-            } else {
-                reply.set_u32(8, 0);
-            }
+            reply.set_u32(4, Error::NoSys.errno() as u32);
         }
         _ => {
             reply.set_u32(4, Error::Inval.errno() as u32);
         }
     }
-    
-    reply.set_u32(4, 0);
-    reply
-}
-
-fn handle_getstat(msg: &RawMessage) -> RawMessage {
-    let mut reply = RawMessage::zeroed();
-    reply.set_m_type(0x0006);
-    reply.set_u32(4, 0);
     reply
 }
 
@@ -1230,41 +1167,37 @@ fn handle_getstat(msg: &RawMessage) -> RawMessage {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     info!("usb: USB driver starting (endpoint {:?})", USB_ENDPOINT);
-    
-    // Initialize USB subsystem
-    usb_init();
-    
-    run_server(handle)
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        init_allocator();
+        usb_init();
+        run_server(handle)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        info!("usb: user-space PCI transport is not configured on this platform");
+        run_server(|msg| {
+            let mut reply = RawMessage::zeroed();
+            reply.set_m_type(msg.m_type());
+            reply.set_u32(4, Error::NoDev.errno() as u32);
+            Some(reply)
+        })
+    }
 }
 
 fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
     let call = msg.m_type();
+    if call == 0x0005 {
+        return Some(handle_ioctl(msg));
+    }
     let mut reply = RawMessage::zeroed();
     reply.set_m_type(call);
-
-    match call {
-        0x0001 => {
-            reply = handle_open(msg);
-        }
-        0x0002 => {
-            reply = handle_close(msg);
-        }
-        0x0003 => {
-            reply = handle_read(msg);
-        }
-        0x0004 => {
-            reply = handle_write(msg);
-        }
-        0x0005 => {
-            reply = handle_ioctl(msg);
-        }
-        0x0006 => {
-            reply = handle_getstat(msg);
-        }
-        _ => {
-            reply.set_u32(4, Error::NoSys.errno() as u32);
-        }
-    }
-    
+    let status = match call {
+        0x0001 | 0x0002 if STATE.lock().present => 0,
+        0x0001 | 0x0002 => Error::NoDev.errno(),
+        _ => Error::NoSys.errno(),
+    };
+    reply.set_u32(4, status as u32);
     Some(reply)
 }

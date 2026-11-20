@@ -15,21 +15,13 @@
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     loop {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-        unsafe { unsafe {
-core::arch::asm!("hlt", options(nomem, nostack, preserves_flags))
-    }; }
-    #[cfg(target_arch = "aarch64")]
-        unsafe { unsafe {
-core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
-    }; }
-    #[cfg(target_arch = "riscv64")]
-        unsafe { unsafe {
-core::arch::asm!("wfi", options(nomem, nostack, preserves_flags))
-    }; }
-    #[cfg(target_arch = "loongarch64")]
-        unsafe { unsafe {
-core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags))
-    }; }
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)); }
+        #[cfg(target_arch = "loongarch64")]
+        unsafe { core::arch::asm!("idle 0", options(nomem, nostack, preserves_flags)); }
     }
 }
 
@@ -668,7 +660,7 @@ fn e1000_init(io_base: u16, mem_base: usize, is_io: bool) -> Option<[u8; 6]> {
 
     // Initialize RX descriptors
     unsafe {
-        let rx_buf_ptr = RX_BUFFER.as_ptr() as u64;
+        let rx_buf_ptr = (&raw mut RX_BUFFER).cast::<u8>() as u64;
         for i in 0..E1000_RX_DESC_COUNT as usize {
             RX_DESCS[i].buf_addr = rx_buf_ptr + (i as u64 * 2048);
             RX_DESCS[i].length = 2048;
@@ -677,7 +669,7 @@ fn e1000_init(io_base: u16, mem_base: usize, is_io: bool) -> Option<[u8; 6]> {
         RX_HEAD = 0;
 
         // Set up RX descriptor base
-        let rx_desc_ptr = RX_DESCS.as_ptr() as u64;
+        let rx_desc_ptr = (&raw mut RX_DESCS).cast::<RxDescriptor>() as u64;
         if is_io {
             e1000_write_io(io_base, E1000_RDBAL, (rx_desc_ptr & 0xFFFFFFFF) as u32);
             e1000_write_io(io_base, E1000_RDBAH, (rx_desc_ptr >> 32) as u32);
@@ -701,7 +693,7 @@ fn e1000_init(io_base: u16, mem_base: usize, is_io: bool) -> Option<[u8; 6]> {
         }
 
         // Initialize TX descriptors
-        let tx_buf_ptr = TX_BUFFER.as_ptr() as u64;
+        let tx_buf_ptr = (&raw mut TX_BUFFER).cast::<u8>() as u64;
         for i in 0..E1000_TX_DESC_COUNT as usize {
             TX_DESCS[i].buf_addr = tx_buf_ptr + (i as u64 * 2048);
             TX_DESCS[i].cmd = 0;
@@ -710,7 +702,7 @@ fn e1000_init(io_base: u16, mem_base: usize, is_io: bool) -> Option<[u8; 6]> {
         TX_TAIL = 0;
 
         // Set up TX descriptor base
-        let tx_desc_ptr = TX_DESCS.as_ptr() as u64;
+        let tx_desc_ptr = (&raw mut TX_DESCS).cast::<TxDescriptor>() as u64;
         if is_io {
             e1000_write_io(io_base, E1000_TDBAL, (tx_desc_ptr & 0xFFFFFFFF) as u32);
             e1000_write_io(io_base, E1000_TDBAH, (tx_desc_ptr >> 32) as u32);
@@ -801,7 +793,7 @@ fn rtl8139_init(io_base: u16) -> Option<[u8; 6]> {
           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     
     // Configure RX buffer
-    let rx_buf_addr = unsafe { RTL_RX_BUFFER.as_ptr() as u32 };
+    let rx_buf_addr = (&raw mut RTL_RX_BUFFER).cast::<u8>() as u32;
     unsafe {
         // Write RX buffer address
         outb(io_base + RTL8139_COMMAND, RTL8139_CMD_RX_RESET);
@@ -1079,7 +1071,7 @@ fn probe_virtio_net(bus: u8, dev: u8, func: u8) -> Option<(u16, usize)> {
 }
 
 /// Initialize virtio-net NIC
-fn virtio_net_init(io_base: u16, mem_base: usize) -> Option<[u8; 6]> {
+fn virtio_net_init(io_base: u16, mem_base: usize) -> Option<([u8; 6], VirtioNet)> {
     let base = if io_base != 0 {
         io_base as usize
     } else {
@@ -1138,7 +1130,7 @@ fn virtio_net_init(io_base: u16, mem_base: usize) -> Option<[u8; 6]> {
           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
     // Setup TX/RX virtqueues
-    virtio_net_setup_queues(base);
+    let queues = virtio_net_setup_queues(base);
 
     // Set DRIVER_OK
     unsafe {
@@ -1147,7 +1139,7 @@ fn virtio_net_init(io_base: u16, mem_base: usize) -> Option<[u8; 6]> {
 
     info!("net: virtio-net initialized successfully");
 
-    Some(mac)
+    Some((mac, queues))
 }
 
 // ─── virtio-net Virtqueue Implementation ───────────────────────────────────
@@ -1170,7 +1162,6 @@ const VIRTQ_DESC_F_INDIRECT: u16 = 0x04;  // indirect buffer
 const VIRTQ_USED_F_NO_NOTIFY: u16 = 0x01; // don't notify on this queue
 
 /// virtio-net interrupt status
-const VIRTIO_PCI_ISR: usize = 0x1F;
 
 /// virtio-net PCI capability offset for config
 const VIRTIO_PCI_CONFIG: usize = 0x1C;
@@ -1243,10 +1234,11 @@ struct Virtqueue {
     buffer_count: usize,
 }
 
-/// virtio-net TX/RX virtqueue state
-static mut VIRTIO_NET_TX_VQ: Option<Virtqueue> = None;
-static mut VIRTIO_NET_RX_VQ: Option<Virtqueue> = None;
-static mut VIRTIO_NET_BASE: usize = 0;
+struct VirtioNet {
+    base: usize,
+    receive: Option<Virtqueue>,
+    transmit: Option<Virtqueue>,
+}
 
 /// Initialize virtqueue with proper alignment and DMA requirements
 fn virtqueue_init(q_num: u16, size: u16) -> Option<Virtqueue> {
@@ -1273,7 +1265,7 @@ fn virtqueue_init(q_num: u16, size: u16) -> Option<Virtqueue> {
         return None; // Buffer too small
     }
     
-    let vq_ptr = unsafe { VQ_BUFFER.as_ptr() };
+    let vq_ptr = (&raw mut VQ_BUFFER).cast::<u8>();
 
     let desc = vq_ptr as *mut VirtqDesc;
     let avail = ((vq_ptr as usize) + desc_size) as *mut VirtqAvail;
@@ -1431,19 +1423,12 @@ fn virtqueue_get_used(vq: &Virtqueue) -> Option<(u16, u32)> {
 }
 
 /// Receive packet using virtio-net RX virtqueue
-fn virtio_net_receive(buf: &mut [u8]) -> Option<usize> {
-    let base = unsafe { VIRTIO_NET_BASE };
-    if base == 0 {
-        return None;
-    }
-    
-    let mut rx_vq = match unsafe { VIRTIO_NET_RX_VQ.take() } {
-        Some(vq) => vq,
-        None => return None,
-    };
+fn virtio_net_receive(device: &mut VirtioNet, buf: &mut [u8]) -> Option<usize> {
+    let base = device.base;
+    let rx_vq = device.receive.as_mut()?;
     
     // Check if any buffers have been used
-    if let Some((desc_idx, len)) = virtqueue_get_used(&rx_vq) {
+    if let Some((desc_idx, len)) = virtqueue_get_used(rx_vq) {
         if len as usize <= buf.len() {
             // Copy data from the buffer
             unsafe {
@@ -1453,12 +1438,11 @@ fn virtio_net_receive(buf: &mut [u8]) -> Option<usize> {
                     
                     // Re-add the buffer for future receives
                     let data = core::slice::from_raw_parts_mut(src, VIRTIO_NET_BUF_SIZE);
-                    let _ = virtqueue_add_rx_buffer(&mut rx_vq, data);
+                    let _ = virtqueue_add_rx_buffer(rx_vq, data);
                     
                     // Notify device
                     virtqueue_notify(base, VIRTIO_NET_Q_RX);
                     
-                    VIRTIO_NET_RX_VQ = Some(rx_vq);
                     return Some(len as usize);
                 }
             }
@@ -1469,79 +1453,44 @@ fn virtio_net_receive(buf: &mut [u8]) -> Option<usize> {
             let src = rx_vq.buffers[desc_idx as usize];
             if !src.is_null() {
                 let data = core::slice::from_raw_parts_mut(src, VIRTIO_NET_BUF_SIZE);
-                let _ = virtqueue_add_rx_buffer(&mut rx_vq, data);
+                let _ = virtqueue_add_rx_buffer(rx_vq, data);
                 virtqueue_notify(base, VIRTIO_NET_Q_RX);
             }
         }
     }
     
-    unsafe { VIRTIO_NET_RX_VQ = Some(rx_vq); }
     None
 }
 
 /// Transmit packet using virtio-net TX virtqueue
-fn virtio_net_transmit(buf: &[u8]) -> bool {
-    let base = unsafe { VIRTIO_NET_BASE };
-    if base == 0 {
+fn virtio_net_transmit(device: &mut VirtioNet, buf: &[u8]) -> bool {
+    let base = device.base;
+    let Some(tx_vq) = device.transmit.as_mut() else {
         return false;
-    }
-    
-    let mut tx_vq = match unsafe { VIRTIO_NET_TX_VQ.take() } {
-        Some(vq) => vq,
-        None => return false,
     };
     
     // Add buffer to TX queue
-    if let Some(_desc_idx) = virtqueue_add_tx_buffer(&mut tx_vq, buf) {
+    if virtqueue_add_tx_buffer(tx_vq, buf).is_some() {
         // Notify device
         virtqueue_notify(base, VIRTIO_NET_Q_TX);
         
         // Wait for TX completion (simplified - in real impl would use interrupt)
         let mut timeout = 1000;
         while timeout > 0 {
-            if let Some((_, _)) = virtqueue_get_used(&tx_vq) {
+            if virtqueue_get_used(tx_vq).is_some() {
                 break;
             }
             timeout -= 1;
         }
         
-        unsafe { VIRTIO_NET_TX_VQ = Some(tx_vq); }
         return true;
     }
     
-    unsafe { VIRTIO_NET_TX_VQ = Some(tx_vq); }
     false
 }
 
-/// Handle virtio-net interrupt
-fn virtio_net_handle_interrupt() {
-    let base = unsafe { VIRTIO_NET_BASE };
-    if base == 0 {
-        return;
-    }
-    
-    // Read interrupt status
-    let isr = unsafe { core::ptr::read_volatile((base + VIRTIO_PCI_ISR) as *const u8) };
-    
-    if isr & 0x01 != 0 {
-        // RX available buffers were used
-        let mut packet_buf = [0u8; 2048];
-        while let Some(len) = virtio_net_receive(&mut packet_buf) {
-            unsafe { RX_BYTES += len as u64; }
-            info!("net: virtio-net RX {} bytes", len);
-        }
-    }
-    
-    if isr & 0x02 != 0 {
-        // TX completed
-        info!("net: virtio-net TX complete");
-    }
-}
-
 /// Setup virtio-net TX/RX queues with proper initialization
-fn virtio_net_setup_queues(base: usize) {
-    unsafe { VIRTIO_NET_BASE = base; }
-    
+fn virtio_net_setup_queues(base: usize) -> VirtioNet {
     // Get queue sizes
     let rx_size = virtqueue_get_size(base, VIRTIO_NET_Q_RX);
     let tx_size = virtqueue_get_size(base, VIRTIO_NET_Q_TX);
@@ -1549,13 +1498,14 @@ fn virtio_net_setup_queues(base: usize) {
     info!("net: virtio-net queue sizes - RX: {}, TX: {}", rx_size, tx_size);
     
     // Initialize RX virtqueue
-    if let Some(mut rx_vq) = virtqueue_init(VIRTIO_NET_Q_RX, rx_size) {
+    let mut receive = virtqueue_init(VIRTIO_NET_Q_RX, rx_size);
+    if let Some(rx_vq) = receive.as_mut() {
         // Pre-allocate receive buffers using fixed array
         let num_bufs = VIRTIO_NET_NUM_BUFS.min(rx_size as usize);
         let mut rx_buffers: [[u8; VIRTIO_NET_BUF_SIZE]; 16] = [[0; VIRTIO_NET_BUF_SIZE]; 16];
         
         for buf in rx_buffers[..num_bufs].iter_mut() {
-            if virtqueue_add_rx_buffer(&mut rx_vq, buf).is_none() {
+            if virtqueue_add_rx_buffer(rx_vq, buf).is_none() {
                 break;
             }
         }
@@ -1565,18 +1515,18 @@ fn virtio_net_setup_queues(base: usize) {
         virtqueue_config(base, VIRTIO_NET_Q_RX, pfn);
         virtqueue_notify(base, VIRTIO_NET_Q_RX);
         
-        unsafe { VIRTIO_NET_RX_VQ = Some(rx_vq); }
     }
 
     // Initialize TX virtqueue
-    if let Some(tx_vq) = virtqueue_init(VIRTIO_NET_Q_TX, tx_size) {
+    let transmit = virtqueue_init(VIRTIO_NET_Q_TX, tx_size);
+    if let Some(tx_vq) = transmit.as_ref() {
         let pfn = (tx_vq.desc as usize / 4096) as u32;
         virtqueue_config(base, VIRTIO_NET_Q_TX, pfn);
         
-        unsafe { VIRTIO_NET_TX_VQ = Some(tx_vq); }
     }
 
     info!("net: virtio-net TX/RX queues configured");
+    VirtioNet { base, receive, transmit }
 }
 
 /// Receive a packet.
@@ -1672,6 +1622,7 @@ pub extern "C" fn _start() -> ! {
 
     // Scan PCI bus for network controllers
     let mut nic_found = false;
+    let mut virtio_net = None;
     
     for bus in 0..=255 {
         for dev in 0..31 {
@@ -1716,7 +1667,8 @@ pub extern "C" fn _start() -> ! {
                 
                 // Check for virtio-net
                 if let Some((io_base, mem_base)) = probe_virtio_net(bus, dev, func) {
-                    if let Some(mac) = virtio_net_init(io_base, mem_base) {
+                    if let Some((mac, device)) = virtio_net_init(io_base, mem_base) {
+                        virtio_net = Some(device);
                         unsafe {
                             NIC_PRESENT = true;
                             NIC_INITIALIZED = true;
@@ -1791,10 +1743,10 @@ pub extern "C" fn _start() -> ! {
             m
         },
     );
-    run_server(handle)
+    run_server(|msg| handle(msg, virtio_net.as_mut()))
 }
 
-fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
+fn handle(msg: &mut RawMessage, virtio_net: Option<&mut VirtioNet>) -> Option<RawMessage> {
     let mut reply = RawMessage::zeroed();
     let call = msg.m_type();
     
@@ -1830,7 +1782,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                     rtl8139_receive(&mut packet_buf, io_base)
                 }
                 NicType::VirtioNet => {
-                    virtio_net_receive(&mut packet_buf)
+                    virtio_net.and_then(|device| virtio_net_receive(device, &mut packet_buf))
                 }
                 NicType::None => None,
             };
@@ -1872,7 +1824,7 @@ fn handle(msg: &mut RawMessage) -> Option<RawMessage> {
                     rtl8139_transmit(packet_buf, io_base)
                 }
                 NicType::VirtioNet => {
-                    virtio_net_transmit(packet_buf)
+                    virtio_net.is_some_and(|device| virtio_net_transmit(device, packet_buf))
                 }
                 NicType::None => false,
             };

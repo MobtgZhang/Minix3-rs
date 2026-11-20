@@ -295,15 +295,17 @@ impl Virtqueue {
         static mut DMA_REGION: [u8; 65536] = [0; 65536];
 
         unsafe {
-            let base = DMA_REGION.as_ptr() as usize;
+            let base = (&raw mut DMA_REGION).cast::<u8>() as usize;
 
             // Align base address
-            let aligned_base = (base + 15) & !15;
-            let offset = aligned_base - base;
+            let aligned_base = base.next_multiple_of(VIRTQ_ALIGN);
+            if aligned_base - base + total_size > 65536 {
+                return None;
+            }
 
             let desc = aligned_base as *mut VirtqDesc;
             let avail = (aligned_base + desc_size) as *mut VirtqAvail;
-            let used = ((aligned_base + desc_size + avail_size) as *mut VirtqUsed);
+            let used = (aligned_base + desc_size + avail_size) as *mut VirtqUsed;
 
             // Initialize descriptor table
             for i in 0..size {
@@ -459,9 +461,7 @@ impl Virtqueue {
                 return Some(result);
             }
             // Yield to other processing
-            unsafe {
-                core::hint::spin_loop();
-            }
+            core::hint::spin_loop();
         }
         None
     }

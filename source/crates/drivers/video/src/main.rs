@@ -1,8 +1,7 @@
 //! Video/Graphics Driver Framework
 //!
-//! This module provides video driver support for:
-//! - VBE (VESA BIOS Extensions)
-//! - DRM/KMS (Direct Rendering Manager / Kernel Mode Setting)
+//! The server provides a virtio-gpu text console and reports its geometry.
+//! The VBE and DRM/KMS types are not active backends.
 //!
 //! # Graphics Architecture
 //!
@@ -290,7 +289,7 @@ impl VideoDevice {
         self.width = width;
         self.height = height;
         self.bpp = bpp;
-        self.pitch = ((width * ((bpp + 7) / 8) + 3) & !3u32);
+        self.pitch = (width * ((bpp + 7) / 8) + 3) & !3u32;
     }
 
     pub fn set_framebuffer(&mut self, fb: u32) {
@@ -538,191 +537,6 @@ pub fn draw_rect(fb: &mut [u8], width: u32, height: u32, bpp: u32,
     draw_vline(fb, width, height, bpp, x2, y1, y2 + 1, color);
 }
 
-// ─── Video State ────────────────────────────────────────────────────────
-
-/// Global video state
-static STATE: spin::Mutex<VideoState> = spin::Mutex::new(VideoState::new());
-
-struct VideoState {
-    device: VideoDevice,
-    initialized: bool,
-    mode: u16,
-    vbe_present: bool,
-    vbe_version: (u8, u8),
-    lfb: u32,
-    vbe_info: VbeControllerInfo,
-    current_mode_info: VbeModeInfo,
-}
-
-impl VideoState {
-    const fn new() -> Self {
-        Self {
-            device: VideoDevice::new(),
-            initialized: false,
-            mode: 0,
-            vbe_present: false,
-            vbe_version: (0, 0),
-            lfb: 0,
-            vbe_info: VbeControllerInfo {
-                vbe_signature: *b"VESA",
-                vbe_version: 0,
-                oem_string_ptr: 0,
-                capabilities: 0,
-                mode_ptr: 0,
-                total_memory: 0,
-                oem_software_rev: 0,
-                oem_vendor_name_ptr: 0,
-                oem_product_name_ptr: 0,
-                oem_product_rev_ptr: 0,
-                reserved: [0; 222],
-                oem_data: [0; 256],
-            },
-            current_mode_info: VbeModeInfo {
-                mode_attributes: 0,
-                window_a_attributes: 0,
-                window_b_attributes: 0,
-                window_granularity: 0,
-                window_size: 0,
-                window_a_segment: 0,
-                window_b_segment: 0,
-                window_func_ptr: 0,
-                bytes_per_scanline: 0,
-                x_resolution: 0,
-                y_resolution: 0,
-                x_char_size: 0,
-                y_char_size: 0,
-                number_of_planes: 0,
-                bits_per_pixel: 0,
-                number_of_banks: 0,
-                memory_model: 0,
-                bank_size: 0,
-                number_of_image_pages: 0,
-                reserved1: 0,
-                linear_red_mask: 0,
-                linear_green_mask: 0,
-                linear_blue_mask: 0,
-                linear_rsvd_mask: 0,
-                linear_direct_color_mode_info: 0,
-                linear_base_address: 0,
-                linear_bytes_per_scanline: 0,
-                linear_number_of_image_pages: 0,
-                linear_red_mask_size: 0,
-                linear_red_field_position: 0,
-                linear_green_mask_size: 0,
-                linear_green_field_position: 0,
-                linear_blue_mask_size: 0,
-                linear_blue_field_position: 0,
-                linear_rsvd_mask_size: 0,
-                linear_rsvd_field_position: 0,
-                max_pixel_clock: 0,
-                reserved2: [0; 189],
-            },
-        }
-    }
-
-    /// Initialize VBE - probe for VESA BIOS extensions
-    fn init(&mut self) {
-        // Call VBE function 0x4F00 to get controller info
-        let result = vbe_call(VBE_MODE_PRESENT, 0, 0);
-        
-        if result == VBE_OK {
-            self.vbe_present = true;
-            info!("video: VBE detected");
-            
-            // Get VBE version
-            let version = self.vbe_info.version();
-            self.vbe_version = version;
-            info!("video: VBE version {}.{}", version.0, version.1);
-            
-            // Get total memory
-            let mem_64k = self.vbe_info.total_memory as u32 * 64;
-            info!("video: total memory: {} KB", mem_64k);
-            
-            // Check capabilities
-            if self.vbe_info.has_linear_framebuffer() {
-                info!("video: linear framebuffer supported");
-            }
-            if self.vbe_info.has_vbe_dac() {
-                info!("video: DAC palette control supported");
-            }
-            
-            // Try to set a standard mode (0x118 = 800x600x24, 0x11B = 800x600x32)
-            if self.set_mode(0x118) {
-                info!("video: mode 0x118 (800x600x32) set successfully");
-            } else if self.set_mode(0x115) {
-                info!("video: mode 0x115 (640x480x32) set successfully");
-            } else {
-                info!("video: could not set graphics mode");
-            }
-            
-            self.initialized = true;
-        } else {
-            info!("video: VBE not available");
-            // Use default VGA text mode
-            self.vbe_present = false;
-            self.initialized = true;
-        }
-    }
-
-    /// Set video mode
-    fn set_mode(&mut self, mode: u16) -> bool {
-        let result = vbe_call(VBE_SET_MODE, mode | 0x4000, 0); // Linear framebuffer flag
-        
-        if result == VBE_OK {
-            self.mode = mode;
-            
-            // Get mode info
-            let info_result = vbe_call(VBE_MODE_INFO, mode, 0);
-            if info_result == VBE_OK {
-                // VBE mode info has the same layout prefix as controller info;
-                // copy the raw bytes instead of a struct assignment.
-                self.current_mode_info = unsafe { core::mem::transmute_copy(&self.vbe_info) };
-                self.lfb = self.current_mode_info.linear_base_address;
-                
-                // Update device info
-                self.device.width = self.current_mode_info.width() as u32;
-                self.device.height = self.current_mode_info.height() as u32;
-                self.device.bpp = self.current_mode_info.bpp() as u32;
-                self.device.pitch = self.current_mode_info.pitch() as u32;
-                self.device.framebuffer = self.lfb;
-                self.device.mode = mode;
-                
-                info!("video: {}x{}x{} @ 0x{:08x}", 
-                      self.device.width, self.device.height, self.device.bpp, self.lfb);
-            }
-            
-            true
-        } else {
-            info!("video: failed to set mode 0x{:04x}", mode);
-            false
-        }
-    }
-}
-
-// ─── VBE BIOS Functions ─────────────────────────────────────────────────
-
-/// Call VBE BIOS interrupt
-fn vbe_call(function: u16, _bx: u16, _di: u16) -> u16 {
-    // In a real implementation, this would call VBE BIOS interrupt 0x10
-    // For now, return not supported as we're likely in long mode without BIOS
-    VBE_NOT_SUPPORTED
-}
-
-/// Get VBE controller information
-fn vbe_get_controller_info() -> Option<VbeControllerInfo> {
-    // Would use VBE function 0x4F00
-    // For now, return None
-    None
-}
-
-/// Get VBE mode information
-fn vbe_get_mode_info(mode: u16) -> Option<VbeModeInfo> {
-    // Would use VBE function 0x4F01
-    // For now, return None
-    let _ = mode;
-    None
-}
-
 // ─── Video Message Handlers ─────────────────────────────────────────────
 
 fn video_open() -> RawMessage {
@@ -763,7 +577,6 @@ fn video_ioctl(msg: &RawMessage) -> RawMessage {
     
     match request {
         VIDEO_GET_INFO => {
-            // Return real geometry when the virtio-gpu is present.
             if let Some(dev) = VGPU.lock().as_ref() {
                 reply.set_u32(8, dev.width);   // width
                 reply.set_u32(12, dev.height); // height
@@ -771,44 +584,12 @@ fn video_ioctl(msg: &RawMessage) -> RawMessage {
                 reply.set_u32(20, dev.width * 4); // pitch
                 reply.set_u32(24, 0);          // framebuffer (shadow-backed)
             } else {
-                reply.set_u32(8, 800);   // width
-                reply.set_u32(12, 600);   // height
-                reply.set_u32(16, 32);   // bpp
-                reply.set_u32(20, 3200);  // pitch
-                reply.set_u32(24, 0);     // framebuffer
+                reply.set_u32(4, Error::NoDev.errno() as u32);
             }
         }
-        VIDEO_SET_MODE => {
-            reply.set_u32(4, 0);
-        }
-        VIDEO_GET_MODE => {
-            reply.set_u32(8, 0x118);  // 800x600x32
-        }
-        VIDEO_SET_PALETTE => {
-            reply.set_u32(4, 0);
-        }
-        VIDEO_GET_PALETTE => {
-            reply.set_u32(4, 0);
-        }
-        VIDEO_FB_COPY => {
-            // Copy framebuffer region
-            reply.set_u32(4, 0);
-        }
-        VIDEO_FB_FILL => {
-            // Fill framebuffer region
-            reply.set_u32(4, 0);
-        }
-        VIDEO_FB_LINE => {
-            // Draw line
-            reply.set_u32(4, 0);
-        }
-        VIDEO_FB_RECT => {
-            // Draw rectangle
-            reply.set_u32(4, 0);
-        }
-        VIDEO_FB_SYNC => {
-            // Sync to display
-            reply.set_u32(4, 0);
+        VIDEO_SET_MODE | VIDEO_GET_MODE | VIDEO_SET_PALETTE | VIDEO_GET_PALETTE
+        | VIDEO_FB_COPY | VIDEO_FB_FILL | VIDEO_FB_LINE | VIDEO_FB_RECT | VIDEO_FB_SYNC => {
+            reply.set_u32(4, Error::NoSys.errno() as u32);
         }
         _ => {
             reply.set_u32(4, Error::Inval.errno() as u32);
@@ -854,17 +635,6 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
-    // Initialize video subsystem
-    let mut state = STATE.lock();
-    state.init();
-
-    if state.vbe_present {
-        info!("video: VBE initialized ({}x{}x{})", 
-              state.device.width, state.device.height, state.device.bpp);
-    } else {
-        info!("video: running in text mode");
-    }
-    
     run_server(handle)
 }
 

@@ -11,11 +11,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use crate::{
-    VideoDevice, VideoMode, Color, Rect, Point, DirtyRect, VideoState, STATE,
-    VbeControllerInfo, VbeModeInfo,
-    VIDEO_GET_INFO, VIDEO_SET_MODE, VIDEO_GET_MODE,
-    VIDEO_FB_COPY, VIDEO_FB_FILL, VIDEO_FB_LINE, VIDEO_FB_RECT,
-    VBE_MODE_PRESENT, VBE_MODE_INFO, VBE_SET_MODE, VBE_GET_MODE,
+    DirtyRect, VbeModeInfo,
 };
 
 /// DRM device state
@@ -249,7 +245,7 @@ pub struct DrmFramebuffer {
 impl DrmFramebuffer {
     pub fn new(id: u32, width: u32, height: u32, format: DrmFormat) -> Self {
         let bpp = format.bytes_per_pixel();
-        let pitch = ((width * bpp + 3) & !3u32);
+        let pitch = (width * bpp + 3) & !3u32;
         
         Self {
             id,
@@ -662,7 +658,7 @@ pub struct DoubleBuffer {
 impl DoubleBuffer {
     pub fn new(width: u32, height: u32, bpp: u32) -> Self {
         let bytes_per_pixel = bpp / 8;
-        let stride = ((width * bytes_per_pixel + 3) & !3u32);
+        let stride = (width * bytes_per_pixel + 3) & !3u32;
         let buffer_size = (stride * height) as usize;
         
         Self {
@@ -696,7 +692,7 @@ impl DoubleBuffer {
             for y in y1..y2 {
                 let src_row = y * self.stride as usize;
                 let dst_row = y * self.stride as usize;
-                let width = ((x2 - x1) * self.bpp as usize / 8);
+                let width = (x2 - x1) * self.bpp as usize / 8;
                 
                 if src_row + width <= self.back.len() && 
                    dst_row + width <= self.front.len() {

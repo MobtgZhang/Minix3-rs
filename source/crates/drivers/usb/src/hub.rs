@@ -8,10 +8,9 @@
 
 #![allow(dead_code)]
 
-use alloc::vec;
 use alloc::vec::Vec;
 
-use common::info;
+use common::error::Error;
 
 /// Hub status and change bits
 #[derive(Debug, Clone, Copy)]
@@ -27,7 +26,7 @@ pub struct HubStatus {
 }
 
 impl HubStatus {
-    pub fn from_wValue(value: u16) -> Self {
+    pub fn from_w_value(value: u16) -> Self {
         Self {
             local_power: (value & 0x0001) != 0,
             over_current: (value & 0x0002) != 0,
@@ -132,7 +131,7 @@ impl HubDriver {
         Self {
             num_ports,
             power_mask: 0,
-            status: HubStatus::from_wValue(0),
+            status: HubStatus::from_w_value(0),
             port_states,
         }
     }
@@ -154,7 +153,7 @@ impl HubDriver {
     /// Get port status
     pub fn get_port_status(&self, port: u8) -> HubStatus {
         if (port as usize) < self.port_states.len() {
-            HubStatus::from_wValue(match self.port_states[port as usize] {
+            HubStatus::from_w_value(match self.port_states[port as usize] {
                 HubPortState::Connected => 0x0001,
                 HubPortState::Enabled => 0x0003,
                 HubPortState::Suspended => 0x0007,
@@ -163,7 +162,7 @@ impl HubDriver {
                 HubPortState::Disconnected => 0,
             })
         } else {
-            HubStatus::from_wValue(0)
+            HubStatus::from_w_value(0)
         }
     }
 }
@@ -212,6 +211,7 @@ pub enum HidItemTag {
     StringMinimum,
     StringMaximum,
     Delimiter,
+    Unknown(u8),
 }
 
 /// HID Report types
@@ -233,33 +233,61 @@ pub struct HidReportItem {
 
 impl HidReportItem {
     pub fn parse(data: &[u8]) -> Option<Self> {
-        if data.is_empty() {
+        let (&prefix, payload) = data.split_first()?;
+        if prefix == 0xfe {
             return None;
         }
-
-        let size = match data[0] & 0x03 {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            3 => 4,
-            _ => 0,
+        let size = if prefix & 3 == 3 {
+            4
+        } else {
+            usize::from(prefix & 3)
         };
-
-        let report_size = ((data[0] >> 2) & 0x03) as u8;
-        let report_type = (data[0] >> 4) & 0x03;
-
-        let item_type = match report_type {
+        let mut value = [0u8; 4];
+        value[..size].copy_from_slice(payload.get(..size)?);
+        let item_type = match (prefix >> 2) & 3 {
             0 => HidItemType::Main,
             1 => HidItemType::Global,
             2 => HidItemType::Local,
             _ => HidItemType::Reserved,
         };
+        use HidItemTag::*;
+        use HidItemType::*;
+        let tag = match (item_type, prefix >> 4) {
+            (Main, 8) => Input,
+            (Main, 9) => Output,
+            (Main, 10) => Collection,
+            (Main, 11) => Feature,
+            (Main, 12) => EndCollection,
+            (Global, 0) => UsagePage,
+            (Global, 1) => LogicalMinimum,
+            (Global, 2) => LogicalMaximum,
+            (Global, 3) => PhysicalMinimum,
+            (Global, 4) => PhysicalMaximum,
+            (Global, 5) => UnitExponent,
+            (Global, 6) => Unit,
+            (Global, 7) => ReportSize,
+            (Global, 8) => ReportId,
+            (Global, 9) => ReportCount,
+            (Global, 10) => Push,
+            (Global, 11) => Pop,
+            (Local, 0) => Usage,
+            (Local, 1) => UsageMinimum,
+            (Local, 2) => UsageMaximum,
+            (Local, 3) => DesignatorIndex,
+            (Local, 4) => DesignatorMinimum,
+            (Local, 5) => DesignatorMaximum,
+            (Local, 7) => StringIndex,
+            (Local, 8) => StringMinimum,
+            (Local, 9) => StringMaximum,
+            (Local, 10) => Delimiter,
+            (_, tag) => Unknown(tag),
+        };
 
         Some(Self {
             item_type,
-            tag: HidItemTag::Usage,
-            data: 0,
-            size: report_size,
+            tag,
+            data: u32::from_le_bytes(value),
+            size: size as u8,
         })
     }
 }
@@ -351,61 +379,27 @@ impl MsdDevice {
 
     /// Initialize the mass storage device
     pub fn init(&mut self) -> Result<(), i32> {
-        // Get max LUN
-        info!("msd: getting max lun");
-        // In real implementation, would send GetMaxLUN command
-        self.max_lun = 0;
-        Ok(())
+        Err(Error::NoSys.errno())
     }
 
     /// Perform SCSI inquiry
-    pub fn inquiry(&mut self, page_code: u8) -> Result<Vec<u8>, i32> {
-        let mut cdb = [0u8; 6];
-        cdb[0] = 0x12; // SCSI INQUIRY
-        cdb[1] = (page_code & 0x03) << 5;
-        cdb[2] = page_code;
-        cdb[3] = 0;
-        cdb[4] = 36; // Allocation length
-        cdb[5] = 0;
-
-        let mut response = vec![0u8; 36];
-        // In real implementation, would send CBW + Inquiry + CSW
-        // Return default inquiry data
-        response[0] = 0x00; // Direct access device
-        response[1] = 0x80; // RMB = 1 (removable)
-        response[2] = 0x00; // Version (no conformance)
-        response[3] = 0x01; // Response data format
-
-        Ok(response)
+    pub fn inquiry(&mut self, _: u8) -> Result<Vec<u8>, i32> {
+        Err(Error::NoSys.errno())
     }
 
     /// Perform SCSI test unit ready
     pub fn test_unit_ready(&mut self) -> Result<bool, i32> {
-        let cdb = [0u8; 6];
-        // In real implementation, would send CBW + TestUnitReady + CSW
-        Ok(true)
+        Err(Error::NoSys.errno())
     }
 
     /// Perform SCSI read capacity
     pub fn read_capacity(&mut self) -> Result<(u32, u32), i32> {
-        let mut cdb = [0u8; 10];
-        cdb[0] = 0x25; // READ CAPACITY (10)
-        // In real implementation, would send CBW + ReadCapacity + CSW
-        Ok((0, 512)) // Last block = 0, block size = 512
+        Err(Error::NoSys.errno())
     }
 
     /// Get sense data
     pub fn request_sense(&mut self) -> Result<Vec<u8>, i32> {
-        let mut cdb = [0u8; 6];
-        cdb[0] = 0x03; // REQUEST SENSE
-        cdb[4] = 18; // Allocation length
-
-        // Return "no sense" sense data
-        let mut sense = vec![0u8; 18];
-        sense[0] = 0x70; // Valid, current error
-        sense[2] = 0x00; // No sense
-
-        Ok(sense)
+        Err(Error::NoSys.errno())
     }
 }
 
