@@ -7,9 +7,6 @@ license.workspace = true
 [dependencies]
 arch = { workspace = true }
 common = { workspace = true }
-ipc = { workspace = true }
-bitflags = { workspace = true }
-cfg-if = { workspace = true }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

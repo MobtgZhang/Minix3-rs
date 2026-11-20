@@ -10,12 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 common = { workspace = true }
-ipc = { workspace = true }
 libsys = { workspace = true }
 servers-common = { workspace = true }
-log = { workspace = true }
 bitflags = { workspace = true }
-cfg-if = { workspace = true }
 spin = { workspace = true }
 
 [lints.rust]

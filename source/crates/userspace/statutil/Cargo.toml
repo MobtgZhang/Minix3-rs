@@ -5,15 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "stat"
+name = "legacy-stat"
 path = "src/main.rs"
 
 [dependencies]
 common = { workspace = true }
-ipc = { workspace = true }
 libsys = { workspace = true }
-log = { workspace = true }
-cfg-if = { workspace = true }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

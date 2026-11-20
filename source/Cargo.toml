@@ -136,7 +136,6 @@ fatfs = "0.3"
 # Local
 arch = { path = "crates/arch" }
 fontlib = { path = "crates/fontlib" }
-ipc = { path = "crates/ipc" }
 common = { path = "crates/common" }
 libsys = { path = "crates/libsys" }
 servers-common = { path = "crates/servers/common" }

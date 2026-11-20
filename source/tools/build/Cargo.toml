@@ -9,6 +9,3 @@ name = "build-orchestrator"
 path = "src/main.rs"
 
 [dependencies]
-common = { workspace = true }
-ipc = { workspace = true }
-log = "0.4"
