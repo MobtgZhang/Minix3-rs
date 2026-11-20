@@ -12,7 +12,6 @@
 //! - Ethernet frame handling
 
 #![no_std]
-#![feature(vecdeque_binary_search)]
 
 #[macro_use]
 extern crate alloc;
@@ -24,8 +23,10 @@ pub mod socket;
 use common::info;
 
 pub use net_types::*;
+pub use net_types::{IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP};
 pub use protocol::*;
 pub use socket::*;
+pub use socket::{ConnectionState, SocketType};
 
 // Re-export smoltcp types for user convenience
 pub use smoltcp::phy;

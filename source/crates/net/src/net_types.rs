@@ -18,7 +18,6 @@
 //! - Transport layer: TCP/UDP segments
 //! - Application layer: Socket API
 
-#![no_std]
 
 use core::fmt;
 use spin::Mutex;
@@ -1130,6 +1129,7 @@ impl Default for DhcpState {
 pub const DHCP_OPTION_SUBNET_MASK: u8 = 1;
 pub const DHCP_OPTION_ROUTER: u8 = 3;
 pub const DHCP_OPTION_DNS_SERVER: u8 = 6;
+pub const DHCP_OPTION_REQUESTED_IP: u8 = 50;
 pub const DHCP_OPTION_LEASE_TIME: u8 = 51;
 pub const DHCP_OPTION_MESSAGE_TYPE: u8 = 53;
 pub const DHCP_OPTION_SERVER_ID: u8 = 54;
@@ -1199,7 +1199,7 @@ impl DhcpClient {
     /// Start DHCP negotiation
     pub fn start(&mut self) {
         self.state = DhcpState::Init;
-        self.xid = rand_xid();
+        self.generate_xid();
         self.transaction_start = 0; // Would use real time
         info!("net: DHCP client starting (xid={:08x})", self.xid);
     }
@@ -1217,9 +1217,12 @@ impl DhcpClient {
     /// Build DHCP Request message
     pub fn build_request(&self, server_ip: [u8; 4], requested_ip: [u8; 4]) -> DhcpMessage {
         let mut msg = DhcpMessage::new(self.xid, DhcpMessageType::Request);
-        // Add requested IP option
+        msg.options.pop();
+        msg.options.extend_from_slice(&[DHCP_OPTION_REQUESTED_IP, 4]);
+        msg.options.extend_from_slice(&requested_ip);
         msg.options.extend_from_slice(&[DHCP_OPTION_SERVER_ID, 4]);
         msg.options.extend_from_slice(&server_ip);
+        msg.options.push(255);
         msg
     }
 
@@ -1507,7 +1510,7 @@ pub struct PendingDnsQuery {
 
 /// Pending DNS query table
 pub struct PendingDnsQueryTable {
-    queries: [Option<PendingDnsQuery>; 16],
+    queries: [Option<(u16, PendingDnsQuery)>; 16],
 }
 
 impl PendingDnsQueryTable {
@@ -1519,9 +1522,12 @@ impl PendingDnsQueryTable {
 
     /// Add a pending query
     pub fn add(&mut self, id: u16, query: PendingDnsQuery) -> Option<usize> {
+        if self.queries.iter().flatten().any(|(pending_id, _)| *pending_id == id) {
+            return None;
+        }
         for (i, slot) in self.queries.iter_mut().enumerate() {
             if slot.is_none() {
-                *slot = Some(query);
+                *slot = Some((id, query));
                 return Some(i);
             }
         }
@@ -1530,14 +1536,9 @@ impl PendingDnsQueryTable {
 
     /// Remove a completed query
     pub fn remove(&mut self, id: u16) -> Option<PendingDnsQuery> {
-        for slot in &mut self.queries {
-            if let Some(ref q) = slot {
-                if q.timestamp == id as u64 {
-                    return slot.take();
-                }
-            }
-        }
-        None
+        let slot = self.queries.iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|(pending_id, _)| *pending_id == id))?;
+        slot.take().map(|(_, query)| query)
     }
 }
 
@@ -1704,7 +1705,7 @@ impl DnsClient {
         0
     }
 
-    /// Resolve a domain name (blocking for now)
+    /// Look up a domain name without sending a network request.
     pub fn resolve(&mut self, name: &str) -> Option<[u8; 4]> {
         // Check cache first
         {
@@ -1717,16 +1718,6 @@ impl DnsClient {
             }
         }
 
-        // Build and send query
-        let query = self.build_query(name);
-        info!("net: DNS query for {} (id={})", name, self.transaction_id);
-
-        // In a full implementation, this would:
-        // 1. Send the query via UDP
-        // 2. Wait for response
-        // 3. Parse and cache result
-        // For now, return None (would need async support)
-        
         None
     }
 }

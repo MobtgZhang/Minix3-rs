@@ -3,8 +3,6 @@
 //! This module provides integration between smoltcp and Minix3-Rust.
 //! It handles packet processing, interface management, and socket coordination.
 
-#![allow(unused_variables)]
-
 use spin::Mutex;
 
 use common::info;
@@ -229,33 +227,12 @@ static TCP_CONNECTIONS: Mutex<TcpConnectionTable> = Mutex::new(TcpConnectionTabl
 #[derive(Debug, Default)]
 struct TcpConnectionTable {
     connections: [Option<TcpConnection>; MAX_SOCKET_SET_SIZE],
-    next_index: usize,
 }
 
 impl TcpConnectionTable {
     const fn new() -> Self {
         Self {
             connections: [const { None }; MAX_SOCKET_SET_SIZE],
-            next_index: 0,
-        }
-    }
-
-    fn add(&mut self, conn: TcpConnection) -> Option<usize> {
-        // First try to find an empty slot
-        for (i, slot) in self.connections.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(conn);
-                return Some(i);
-            }
-        }
-        None
-    }
-
-    fn remove(&mut self, index: usize) -> Option<TcpConnection> {
-        if index < MAX_SOCKET_SET_SIZE {
-            self.connections[index].take()
-        } else {
-            None
         }
     }
 
@@ -271,16 +248,6 @@ impl TcpConnectionTable {
         None
     }
 
-    fn find_by_local(&self, addr: [u8; 4], port: u16) -> Option<usize> {
-        for (i, conn) in self.connections.iter().enumerate() {
-            if let Some(ref c) = conn {
-                if c.local_addr == addr && c.local_port == port {
-                    return Some(i);
-                }
-            }
-        }
-        None
-    }
 }
 
 /// Initialize the network stack
@@ -381,6 +348,9 @@ fn handle_ipv4_packet(packet: &[u8]) {
     }
 
     let total_len = ((packet[2] as usize) << 8) | (packet[3] as usize);
+    let Some(payload) = packet.get(header_len..total_len) else {
+        return;
+    };
     let protocol = packet[9];
 
     // Source and destination IP
@@ -397,18 +367,12 @@ fn handle_ipv4_packet(packet: &[u8]) {
         return;  // Not for us
     }
 
-    let payload = if packet.len() > header_len {
-        &packet[header_len..]
-    } else {
-        &[]
-    };
-
     drop(iface);
 
     match protocol {
         1 => {
             // ICMP
-            handle_icmp_packet(src_ip, dst_ip, payload);
+            handle_icmp_packet(src_ip, payload);
         }
         6 => {
             // TCP
@@ -425,20 +389,19 @@ fn handle_ipv4_packet(packet: &[u8]) {
 }
 
 /// Handle ICMP packet
-fn handle_icmp_packet(src_ip: [u8; 4], dst_ip: [u8; 4], packet: &[u8]) {
-    if packet.len() < 8 {
+fn handle_icmp_packet(src_ip: [u8; 4], packet: &[u8]) {
+    if packet.len() < 8 || calculate_icmp_checksum(packet) != 0 {
         return;  // ICMP header is 8 bytes minimum
     }
 
     let icmp_type = packet[0];
     let icmp_code = packet[1];
-    let checksum = ((packet[2] as u16) << 8) | (packet[3] as u16);
 
     match icmp_type {
         8 => {
             // Echo request - respond with echo reply
             if icmp_code == 0 {
-                handle_icmp_echo_request(src_ip, dst_ip, &packet[4..]);
+                handle_icmp_echo_request(src_ip, packet);
             }
         }
         0 => {
@@ -459,18 +422,9 @@ fn handle_icmp_packet(src_ip: [u8; 4], dst_ip: [u8; 4], packet: &[u8]) {
 }
 
 /// Handle ICMP echo request
-fn handle_icmp_echo_request(src_ip: [u8; 4], dst_ip: [u8; 4], data: &[u8]) {
-    // Build echo reply packet
-    let mut reply = vec![0u8; 8 + data.len()];
-
-    reply[0] = 0;  // Echo reply
-    reply[1] = 0;  // Code 0
-    reply[2] = 0;  // Checksum placeholder
-    reply[3] = 0;
-    reply[4] = data.get(0).copied().unwrap_or(0);  // Identifier
-    reply[5] = data.get(1).copied().unwrap_or(0);  // Sequence
-    let copy_len = data.len().min(reply.len().saturating_sub(6));
-    reply[6..].copy_from_slice(&data[..copy_len]);
+fn handle_icmp_echo_request(src_ip: [u8; 4], request: &[u8]) {
+    let mut reply = request.to_vec();
+    reply[..4].fill(0);
 
     // Calculate checksum
     let checksum = calculate_icmp_checksum(&reply);
@@ -513,7 +467,7 @@ fn send_icmp_reply(target_ip: [u8; 4], icmp_data: &[u8]) {
     ipv4_packet[20..].copy_from_slice(icmp_data);
 
     // Build ethernet frame
-    let mut frame = build_ethernet_frame(target_ip, src_mac, &ipv4_packet);
+    let frame = build_ethernet_frame(target_ip, src_mac, &ipv4_packet);
 
     // Transmit
     drop(iface);
@@ -538,42 +492,29 @@ fn handle_tcp_packet(src_ip: [u8; 4], dst_ip: [u8; 4], packet: &[u8]) {
         | (packet[11] as u32);
     let data_offset = ((packet[12] >> 4) as usize) * 4;
     let flags = packet[13];
-    let window = ((packet[14] as u16) << 8) | (packet[15] as u16);
-
-    let header_len = data_offset.min(packet.len());
-    let payload = if packet.len() > header_len {
-        &packet[header_len..]
-    } else {
-        &[]
+    let Some(payload) = packet.get(data_offset..) else {
+        return;
     };
+    if data_offset < 20 {
+        return;
+    }
 
     // Parse flags
     let fin = (flags & 0x01) != 0;
     let syn = (flags & 0x02) != 0;
-    let rst = (flags & 0x04) != 0;
-    let psh = (flags & 0x08) != 0;
     let ack = (flags & 0x10) != 0;
 
     // Find or create connection
     let mut connections = TCP_CONNECTIONS.lock();
-    let mut conn_idx = connections.find((dst_ip, dst_port), (src_ip, src_port));
+    let conn_idx = connections.find((dst_ip, dst_port), (src_ip, src_port));
 
     // Handle incoming connection for listening sockets
     if conn_idx.is_none() && (syn && !ack) {
-        // New connection - check if we're listening on this port
-        // We need to find the listening socket by local port
         drop(connections);
-        
-        // Try to find listening socket and add pending connection
-        let pending_conn = crate::PendingConnection::new(src_ip, src_port, seq_num + 1);
-        
-        // Search for listening socket with matching port
-        // For now, we need to handle this via the socket layer
-        handle_incoming_connection(dst_ip, dst_port, src_ip, src_port, seq_num);
+        handle_incoming_connection(dst_port, src_ip, src_port, seq_num);
         return;
     }
 
-    let mut connections = TCP_CONNECTIONS.lock();
     if let Some(idx) = conn_idx {
         if let Some(ref mut conn) = connections.connections[idx] {
             // Update connection state
@@ -611,7 +552,7 @@ fn handle_tcp_packet(src_ip: [u8; 4], dst_ip: [u8; 4], packet: &[u8]) {
                     // Deliver data to socket if any
                     if !payload.is_empty() {
                         drop(connections);
-                        deliver_tcp_data_to_socket(dst_ip, dst_port, src_ip, src_port, payload);
+                        deliver_tcp_data_to_socket(src_ip, src_port, payload);
                     }
                 }
                 _ => {}
@@ -621,33 +562,19 @@ fn handle_tcp_packet(src_ip: [u8; 4], dst_ip: [u8; 4], packet: &[u8]) {
 }
 
 /// Handle incoming TCP connection
-fn handle_incoming_connection(local_ip: [u8; 4], local_port: u16, 
-                              remote_ip: [u8; 4], remote_port: u16, seq_num: u32) {
-    // Create a pending connection entry
-    let pending = crate::PendingConnection::new(remote_ip, remote_port, seq_num);
-    
-    // Find listening socket and add pending connection
-    // This would be handled via the socket layer in a full implementation
+fn handle_incoming_connection(local_port: u16, remote_ip: [u8; 4], remote_port: u16, seq_num: u32) {
     info!("net: TCP incoming connection from {:}.{:}.{:}.{:}:{} to port {} (seq={})",
           remote_ip[0], remote_ip[1], remote_ip[2], remote_ip[3], remote_port, local_port, seq_num);
 }
 
 /// Deliver TCP data to socket layer
-fn deliver_tcp_data_to_socket(local_ip: [u8; 4], local_port: u16, 
-                             remote_ip: [u8; 4], remote_port: u16, data: &[u8]) {
+fn deliver_tcp_data_to_socket(remote_ip: [u8; 4], remote_port: u16, data: &[u8]) {
     // Try to deliver via socket layer
     let delivered = crate::socket::deliver_tcp_data_to((remote_ip, remote_port), data);
     if !delivered {
         info!("net: no socket found for TCP data from {:}.{:}.{:}.{:}:{}",
               remote_ip[0], remote_ip[1], remote_ip[2], remote_ip[3], remote_port);
     }
-}
-
-/// Deliver TCP data to socket
-fn deliver_tcp_data(conn_idx: usize, data: &[u8]) {
-    // In a full implementation, this would wake up the socket
-    // waiting to receive data
-    info!("net: TCP delivered {} bytes to connection {}", data.len(), conn_idx);
 }
 
 /// Handle UDP packet
@@ -658,17 +585,14 @@ fn handle_udp_packet(src_ip: [u8; 4], dst_ip: [u8; 4], packet: &[u8]) {
 
     let src_port = ((packet[0] as u16) << 8) | (packet[1] as u16);
     let dst_port = ((packet[2] as u16) << 8) | (packet[3] as u16);
-    let udp_len = ((packet[4] as u16) << 8) | (packet[5] as u16);
-
-    let payload = if packet.len() > 8 {
-        &packet[8..]
-    } else {
-        &[]
+    let udp_len = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let Some(payload) = packet.get(8..udp_len) else {
+        return;
     };
 
     // Check for DHCP (port 67/68)
     if dst_port == 67 || dst_port == 68 {
-        handle_dhcp(src_ip, dst_ip, src_port, dst_port, payload);
+        handle_dhcp(src_ip, payload);
         return;
     }
 
@@ -696,13 +620,10 @@ fn deliver_udp_packet(src_ip: [u8; 4], src_port: u16, dst_ip: [u8; 4], dst_port:
 }
 
 /// Handle DHCP packet
-fn handle_dhcp(src_ip: [u8; 4], dst_ip: [u8; 4], src_port: u16, dst_port: u16, packet: &[u8]) {
-    if packet.len() < 240 {
-        return;  // DHCP minimum size
-    }
-
-    let op = packet[0];  // 1 = request, 2 = reply
-    let msg_type = packet[242];  // DHCP message type
+fn handle_dhcp(src_ip: [u8; 4], packet: &[u8]) {
+    let Some(&msg_type) = packet.get(242) else {
+        return;
+    };
 
     match msg_type {
         1 => info!("net: DHCP discover from {:}.{:}.{:}.{:}",
@@ -908,10 +829,10 @@ fn send_tcp_packet(dst_ip: [u8; 4], dst_port: u16,
     tcp_header[19] = 0;
 
     // Build IPv4 packet
-    let mut ipv4_packet = build_ipv4_packet(src_ip, dst_ip, 6, &tcp_header);
+    let ipv4_packet = build_ipv4_packet(src_ip, dst_ip, 6, &tcp_header);
 
     // Build ethernet frame
-    let mut frame = build_ethernet_frame_from_ip(src_ip, dst_ip, &ipv4_packet);
+    let frame = build_ethernet_frame_from_ip(dst_ip, &ipv4_packet);
 
     let _ = transmit_packet(&frame);
 }
@@ -947,13 +868,8 @@ fn build_ipv4_packet(src_ip: [u8; 4], dst_ip: [u8; 4], protocol: u8, payload: &[
 }
 
 /// Build ethernet frame for given IPv4 packet
-fn build_ethernet_frame_from_ip(src_ip: [u8; 4], dst_ip: [u8; 4], ipv4_packet: &[u8]) -> Vec<u8> {
-    // Look up destination MAC
-    let dst_mac = arp_lookup(dst_ip).unwrap_or([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
-    let iface = INTERFACE.lock();
-    let src_mac = iface.mac_addr;
-    drop(iface);
-
+fn build_ethernet_frame_from_ip(dst_ip: [u8; 4], ipv4_packet: &[u8]) -> Vec<u8> {
+    let src_mac = INTERFACE.lock().mac_addr;
     build_ethernet_frame(dst_ip, src_mac, ipv4_packet)
 }
 
@@ -1021,13 +937,6 @@ pub fn current_time_ms() -> u64 {
     *c
 }
 
-/// Network driver endpoint for IPC communication
-const NET_DRIVER_ENDPOINT: u16 = 0x35;
-
-/// Message types for driver communication
-const DRIVER_NET_READ: u32 = 0x0003;
-const DRIVER_NET_WRITE: u32 = 0x0004;
-
 /// Transmit a packet via network driver
 /// Returns the number of bytes transmitted, or error
 pub fn transmit_packet(packet: &[u8]) -> Result<usize, ()> {
@@ -1052,8 +961,8 @@ pub fn transmit_packet(packet: &[u8]) -> Result<usize, ()> {
 /// Receive a packet from network driver
 /// Returns the number of bytes received, or None if no data available
 pub fn receive_packet(buf: &mut [u8]) -> Result<usize, ()> {
-    if !is_up() {
-        return Err(());
+    if is_up() && buf.is_empty() {
+        return Ok(0);
     }
 
     // In a full implementation, this would poll the network driver
@@ -1079,15 +988,12 @@ pub fn process_rx_packet(packet: &[u8]) {
 /// Send packet via socket layer
 pub fn send_socket_packet(dst_ip: [u8; 4], protocol: u8, payload: &[u8]) -> Result<usize, ()> {
     // Build IPv4 header
-    let iface = INTERFACE.lock();
-    let src_ip = iface.ip_addr;
-    let src_mac = iface.mac_addr;
-    drop(iface);
+    let src_ip = INTERFACE.lock().ip_addr;
 
-    let mut ipv4_packet = build_ipv4_packet(src_ip, dst_ip, protocol, payload);
+    let ipv4_packet = build_ipv4_packet(src_ip, dst_ip, protocol, payload);
     
     // Build ethernet frame
-    let mut frame = build_ethernet_frame_from_ip(src_ip, dst_ip, &ipv4_packet);
+    let frame = build_ethernet_frame_from_ip(dst_ip, &ipv4_packet);
 
     transmit_packet(&frame)
 }
@@ -1106,10 +1012,7 @@ pub fn queue_tx_packet(packet: &[u8]) -> Result<(), ()> {
 
 /// Send raw packet (for socket usage)
 pub fn send_packet(dst_mac: [u8; 6], ethertype: u16, payload: &[u8]) -> Result<usize, ()> {
-    let iface = INTERFACE.lock();
-    let src_mac = iface.mac_addr;
-    let src_ip = iface.ip_addr;
-    drop(iface);
+    let src_mac = INTERFACE.lock().mac_addr;
 
     let mut frame = vec![0u8; 14 + payload.len()];
     frame[0..6].copy_from_slice(&dst_mac);
