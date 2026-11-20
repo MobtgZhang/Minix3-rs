@@ -3,11 +3,5 @@ name = "tests-integration"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-
-[dependencies]
-common.workspace = true
-ipc.workspace = true
-vm-testing = { path = "../vm-testing" }
-
-[dev-dependencies]
-proptest.workspace = true
+license.workspace = true
+authors.workspace = true
